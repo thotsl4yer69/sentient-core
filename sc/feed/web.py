@@ -193,17 +193,32 @@ def create_app(settings: FeedSettings, store: FeedStore, tokens: TokenStore, *,
                 cursor = (float(ts_s), int(id_s) if id_s else None)
             except ValueError:
                 raise ApiError(400, "bad_cursor", "before must be '<ts>:<id>'") from None
-        for _ in range(5):                         # skip past muted pages
-            rows = await asyncio.to_thread(store.posts_between, 0.0, cursor[0], limit * 2, cursor[1])
+        # The account filter runs in SQL; keyword/account mutes are applied here,
+        # scanning at most a few pages per request. If that budget runs out
+        # before the data does, hand back the scan position so the client
+        # carries on, rather than reporting the end of the timeline.
+        exhausted = False
+        for _ in range(5):
+            rows = await asyncio.to_thread(store.posts_between, 0.0, cursor[0], limit * 2, cursor[1], account)
+            if len(rows) < limit * 2:
+                exhausted = True
             if not rows:
                 break
-            out.extend(p for p in rows if visible(p, muted_a, muted_w, account))
-            cursor = (rows[-1]["ts"], rows[-1]["id"])
-            if len(out) >= limit or len(rows) < limit * 2:
+            for p in rows:
+                cursor = (p["ts"], p["id"])
+                if visible(p, muted_a, muted_w, None):
+                    out.append(p)
+                    if len(out) == limit:
+                        break
+            if len(out) == limit or exhausted:
                 break
-        out = out[:limit]
         reactions = await asyncio.to_thread(store.reactions_for, who.user, [p["id"] for p in out])
-        nxt = f"{out[-1]['ts']!r}:{out[-1]['id']}" if len(out) == limit else None
+        if len(out) == limit:
+            nxt = f"{out[-1]['ts']!r}:{out[-1]['id']}"
+        elif not exhausted:
+            nxt = f"{cursor[0]!r}:{cursor[1]}"
+        else:
+            nxt = None
         return {"mode": "latest", "posts": [post_json(p, reactions) for p in out], "next_before": nxt}
 
     @app.get("/api/catchup")

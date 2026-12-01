@@ -291,9 +291,11 @@ class FeedStore:
         return int(cur.lastrowid)
 
     # ── reading the timeline ──────────────────────────────────────────────
-    def posts_between(self, since: float, before: float, limit: int, before_id: int | None = None) -> list[dict]:
+    def posts_between(self, since: float, before: float, limit: int, before_id: int | None = None,
+                      account: str | None = None) -> list[dict]:
         """Posts with ``since <= ts`` strictly before the cursor ``(before, before_id)``,
-        newest first. ``before_id=None`` means every post at ``ts == before`` is excluded too."""
+        newest first, optionally from one account. ``before_id=None`` means every
+        post at ``ts == before`` is excluded too."""
         bid = -1 if before_id is None else before_id
         with self._lock:
             rows = self._db.execute(
@@ -303,9 +305,9 @@ class FeedStore:
                        (SELECT COUNT(DISTINCT source) FROM items WHERE story_id = p.story_id) AS story_sources,
                        (SELECT COUNT(*) FROM posts q WHERE q.story_id = p.story_id) AS story_posts
                 FROM posts p JOIN items i ON i.id = p.item_id JOIN stories s ON s.id = p.story_id
-                WHERE p.ts >= ? AND (p.ts < ? OR (p.ts = ? AND p.id < ?))
+                WHERE p.ts >= ? AND (p.ts < ? OR (p.ts = ? AND p.id < ?)) AND (? IS NULL OR p.account = ?)
                 ORDER BY p.ts DESC, p.id DESC LIMIT ?
-                """, (since, before, before, bid, limit)).fetchall()
+                """, (since, before, before, bid, account, account, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def post(self, post_id: int) -> dict | None:

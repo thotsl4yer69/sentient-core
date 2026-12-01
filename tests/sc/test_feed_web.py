@@ -188,3 +188,38 @@ async def test_healthz_degraded_without_cycles(world):
     c, _, _ = world
     r = await c.get("/healthz")
     assert r.status_code == 503 and r.json()["last_cycle"] is None
+
+
+async def walk(c, who: str, **params) -> tuple[list[dict], int]:
+    seen, before, pages = [], None, 0
+    while pages < 100:
+        q = dict(params) | ({"before": before} if before else {})
+        body = (await c.get("/api/feed", params=q, headers=h(who))).json()
+        seen += body["posts"]
+        pages += 1
+        before = body["next_before"]
+        if before is None:
+            return seen, pages
+    raise AssertionError("pagination never ended")
+
+
+async def test_filtered_timelines_reach_old_posts(world):
+    """250 newer posts from another account (or matching a muted word) must not
+    hide older matching posts behind a 'timeline ended' cursor."""
+    c, store, _ = world
+    old = [add_story(store, n, ts=T - 10_000 - n)[1] for n in range(3)]
+    for n in range(3, 253):
+        add_story(store, n, source="ABC", account="world_wire", ts=T - n, text=f"budget news {n}")
+
+    only, _ = await walk(c, "jack", account="arxiv_drop", limit=25)
+    assert [p["id"] for p in only] == old
+
+    await c.post("/api/mutes", json={"kind": "keyword", "value": "budget"}, headers=h("jack"))
+    first = (await c.get("/api/feed", params={"limit": 25}, headers=h("jack"))).json()
+    assert first["posts"] == [] and first["next_before"] is not None      # scan budget, not the end
+    seen, pages = await walk(c, "jack", limit=25)
+    assert [p["id"] for p in seen] == old and pages > 1
+
+    everyone, _ = await walk(c, "partner", limit=25)                       # no mutes: all 253, no dupes
+    ids = [p["id"] for p in everyone]
+    assert len(ids) == len(set(ids)) == 253

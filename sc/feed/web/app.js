@@ -146,6 +146,9 @@
       }
       if (first) { store.set(cacheKey(), JSON.stringify(posts.slice(0, 25))); setNet(true); }
       for (const p of posts) timeline.appendChild(renderPost(p));
+      // A short page that isn't the end (mutes filtered most of it) won't move
+      // the scroll sentinel, so ask for the next page straight away.
+      if (!state.done && posts.length < 25) setTimeout(load, 0);
       if (first && posts.length === 0) {
         $("#empty").textContent = state.tab === "saved" ? "Nothing saved yet." : "No posts yet. The first fetch runs a "
           + "minute after sc-feed starts; tap ⟳ to run one now.";
