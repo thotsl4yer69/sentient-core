@@ -1,6 +1,6 @@
 [Unit]
-Description=Sentient Core v3 (model server, brain, voice)
-Wants=sc-llm.service sc-core.service sc-stt.service sc-voice.service
+Description=Sentient Core v3 (model server, brain, voice, feed)
+Wants=sc-llm.service sc-core.service sc-stt.service sc-voice.service sc-feed.service
 After=network-online.target
 
 [Install]

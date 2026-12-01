@@ -1,0 +1,47 @@
+[Unit]
+Description=Sentient Core feed (sc-feed: private news + AI timeline)
+PartOf=sc.target
+Wants=sc-core.service network-online.target
+After=sc-core.service network-online.target
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+Environment=SCF_CONFIG=/etc/sc/feed.toml PYTHONUNBUFFERED=1
+ExecStart=/opt/sc/venv/bin/python -m sc.feed
+# The model work runs inside sc-core's background lane, so voice and chat always
+# pre-empt it. Here: fetch, MiniLM on the CPU, SQLite, HTTP. Keep it polite.
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+MemoryMax=450M
+CPUQuota=150%
+Nice=10
+IOSchedulingClass=idle
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/sc
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+SyslogIdentifier=sc-feed
+
+[Install]
+WantedBy=sc.target

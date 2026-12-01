@@ -100,8 +100,13 @@ class LLMClient:
         total_s: float,
         cancel: asyncio.Event,
         stats: StreamStats | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
-        """Yield text deltas. Raises LLMUnavailable, LLMTimeout or LLMCancelled."""
+        """Yield text deltas. Raises LLMUnavailable, LLMTimeout or LLMCancelled.
+
+        ``extra`` adds request fields llama-server understands (e.g.
+        ``response_format`` for grammar-constrained JSON); it can't override
+        the fields this client controls."""
         stats = stats if stats is not None else StreamStats()
         stats.started = time.monotonic()
         deadline = stats.started + total_s
@@ -113,6 +118,8 @@ class LLMClient:
             "temperature": temperature,
             "cache_prompt": True,
         }
+        if extra:
+            payload.update({k: v for k, v in extra.items() if k not in payload})
         http = await self._http()
         # llama-server may hold the response headers while it processes the
         # prompt, so race the request itself against cancellation too.

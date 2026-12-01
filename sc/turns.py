@@ -9,7 +9,10 @@ serialises generations and enforces the turn rules:
   not produced any text yet is retried once automatically; otherwise (and for
   an older voice turn) the reply ends early;
 * any turn can be cancelled by id (barge-in, client disconnect);
-* first-token and total deadlines come from the LLM client.
+* first-token and total deadlines come from the LLM client;
+* ``background`` turns (sc-feed writing posts) run only when nobody is talking:
+  a voice or chat turn pre-empts one at once, and it starts over afterwards
+  (up to ``background_retries`` times). They never stream to a person.
 """
 
 from __future__ import annotations
@@ -26,8 +29,8 @@ from sc.llm import LLMCancelled, LLMClient, StreamStats
 
 logger = logging.getLogger("sc.turns")
 
-KINDS = ("voice", "chat")
-_PRIORITY = {"voice": 0, "chat": 1}
+KINDS = ("voice", "chat", "background")
+_PRIORITY = {"voice": 0, "chat": 1, "background": 2}
 
 
 class TurnRejected(Exception):
@@ -68,13 +71,15 @@ class Limits:
 
 
 class TurnEngine:
-    def __init__(self, llm: LLMClient, limits: dict[str, Limits], *, temperature: float):
-        missing = set(KINDS) - set(limits)
+    def __init__(self, llm: LLMClient, limits: dict[str, Limits], *, temperature: float,
+                 background_retries: int = 4):
+        missing = {"voice", "chat"} - set(limits)
         if missing:
             raise ValueError(f"limits missing for {sorted(missing)}")
         self.llm = llm
         self.limits = limits
         self.temperature = temperature
+        self.background_retries = background_retries
         self._cond = asyncio.Condition()
         self._active: Turn | None = None
         self._waiting: list[tuple[int, int, Turn]] = []
@@ -112,8 +117,11 @@ class TurnEngine:
             # A new voice turn wins: over chat (which retries if it hadn't
             # replied yet) and over an older voice turn (the person has spoken
             # again, so the old one was abandoned, e.g. after a barge-in).
-            if turn.kind == "voice" and active is not None:
-                logger.info("voice turn %s pre-empts %s turn %s", turn.id, active.kind, active.id)
+            # Any person's turn also wins over background work.
+            if active is not None and (
+                turn.kind == "voice" or _PRIORITY[active.kind] > _PRIORITY[turn.kind]
+            ):
+                logger.info("%s turn %s pre-empts %s turn %s", turn.kind, turn.id, active.kind, active.id)
                 active.stop("preempted")
             try:
                 while True:
@@ -144,15 +152,22 @@ class TurnEngine:
             self._cond.notify_all()
 
     # ── running a turn ────────────────────────────────────────────────────
-    async def run(self, turn: Turn, messages: list[dict[str, str]]) -> AsyncIterator[str]:
-        """Yield reply text. Raises TurnRejected, TurnPreempted, LLMCancelled,
-        LLMTimeout or LLMUnavailable. ``turn.status`` is final afterwards."""
+    def _register(self, turn: Turn) -> Limits:
+        if turn.kind not in self.limits:
+            raise ValueError(f"no limits configured for {turn.kind} turns")
         self._turns[turn.id] = turn
         if len(self._turns) > 512:
             for old in list(self._turns)[:256]:
                 if self._turns[old].status not in {"queued", "running"}:
                     del self._turns[old]
-        lim = self.limits[turn.kind]
+        return self.limits[turn.kind]
+
+    async def run(self, turn: Turn, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        """Yield reply text. Raises TurnRejected, TurnPreempted, LLMCancelled,
+        LLMTimeout or LLMUnavailable. ``turn.status`` is final afterwards."""
+        if turn.kind == "background":
+            raise ValueError("background turns use complete(), not run()")
+        lim = self._register(turn)
         retried = False
         try:
             while True:
@@ -190,6 +205,70 @@ class TurnEngine:
                         turn.status = "cancelled"
                         raise TurnPreempted("a spoken request took priority") from None
                     turn.status = "cancelled"
+                    raise
+                finally:
+                    await self._release(turn)
+        except BaseException:
+            if turn.status in {"queued", "running"}:
+                turn.status = "failed"
+            raise
+
+    async def complete(
+        self,
+        turn: Turn,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        extra: dict | None = None,
+    ) -> str:
+        """Run a ``background`` turn to the end and return the whole reply.
+
+        A voice or chat turn pre-empts it at any point; the partial text is
+        thrown away and the turn queues again, up to ``background_retries``
+        times, then raises TurnPreempted. Raises TurnRejected if it can't start
+        within its queue deadline, and LLMTimeout / LLMUnavailable / LLMError
+        like :meth:`run`.
+        """
+        if turn.kind != "background":
+            raise ValueError("complete() is for background turns")
+        lim = self._register(turn)
+        tokens = lim.max_tokens if max_tokens is None else max(1, min(max_tokens, lim.max_tokens))
+        temp = self.temperature if temperature is None else temperature
+        attempts = 0
+        try:
+            while True:
+                try:
+                    await self._acquire(turn)
+                except TurnRejected:
+                    turn.status = "rejected"
+                    raise
+                parts: list[str] = []
+                try:
+                    async for delta in self.llm.stream(
+                        messages,
+                        max_tokens=tokens,
+                        temperature=temp,
+                        first_token_s=lim.first_token_s,
+                        total_s=lim.total_s,
+                        cancel=turn.cancel,
+                        stats=turn.stats,
+                        extra=extra,
+                    ):
+                        parts.append(delta)
+                    turn.status = "completed"
+                    return "".join(parts)
+                except LLMCancelled:
+                    if turn.reason == "preempted" and attempts < self.background_retries:
+                        attempts += 1
+                        turn.reason = None
+                        turn.cancel = asyncio.Event()
+                        turn.stats = StreamStats()
+                        turn.status = "queued"
+                        continue
+                    turn.status = "cancelled"
+                    if turn.reason == "preempted":
+                        raise TurnPreempted("pre-empted too many times") from None
                     raise
                 finally:
                     await self._release(turn)

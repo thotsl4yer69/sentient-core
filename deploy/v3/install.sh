@@ -5,6 +5,7 @@
 #   sudo deploy/v3/install.sh --users jack,partner      # install, don't start
 #   sudo deploy/v3/install.sh --users jack,partner --enable
 #   sudo deploy/v3/install.sh --users jack --voice      # also speech: STT, TTS, wake word
+#   sudo deploy/v3/install.sh --feed                    # also sc-feed (news + AI timeline PWA)
 #   sudo deploy/v3/install.sh --wheelhouse /path/wheelhouse ...   # offline
 #
 # Idempotent. Never stops, disables or edits any sentient-* or orin-* unit,
@@ -22,7 +23,7 @@ MODEL_REPO_DEFAULT="google/gemma-4-E2B-it-qat-q4_0-gguf"
 MODEL_FILE_DEFAULT="gemma-4-E2B_q4_0-it.gguf"
 MODEL_SEARCH=(/mnt/orin-ai/hf-cache /root/.cache/huggingface /opt/sc/models)
 
-DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0
+DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0; FEED=0
 # whisper.cpp pinned to the commit tested with this release
 WHISPER_REPO="https://github.com/ggml-org/whisper.cpp"
 WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
@@ -50,6 +51,7 @@ Options:
   --image REF        llama.cpp container (default: pinned L4T R36.4 / CUDA 12.6 build)
   --model-repo R --model-file F   GGUF to use (default Gemma 4 E2B QAT q4_0)
   --voice            also install speech: whisper.cpp (built for CUDA), Piper, wake word
+  --feed             also install sc-feed: news + AI timeline on :8771, posts written in sc-core's background lane
   --skip-model --skip-image       don't fetch the model / container
   --allow-non-jetson              test on a non-Jetson host (no CUDA container)
 EOF
@@ -60,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY=1 ;;
     --enable) ENABLE=1 ;;
     --voice) VOICE=1 ;;
+    --feed) FEED=1 ;;
     --users) USERS=${2:?}; shift ;;
     --wheelhouse) WHEELHOUSE=${2:?}; shift ;;
     --image) IMAGE=${2:?}; shift ;;
@@ -128,13 +131,18 @@ port_owner() {
   fi
 }
 command -v ss >/dev/null || warn "ss not found (iproute2); port ownership checks are coarse"
-for port in 8770 18080; do
+PORTS=(8770 18080)
+(( FEED )) && PORTS+=(8771)
+for port in "${PORTS[@]}"; do
   owner=$(port_owner "$port")
   if [[ -n "$owner" ]]; then
     if [[ "$port" == 18080 ]] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx sc-llm; then
       continue
     fi
     if [[ "$port" == 8770 ]] && systemctl is-active -q sc-core.service 2>/dev/null; then
+      continue
+    fi
+    if [[ "$port" == 8771 ]] && systemctl is-active -q sc-feed.service 2>/dev/null; then
       continue
     fi
     (( ENABLE )) && die "port $port is already used by $owner. Stop that deliberately first (e.g. the legacy sentient-jetson-llm container), then re-run."
@@ -337,9 +345,35 @@ if (( VOICE )); then
   run "$PREFIX/venv/bin/python" -c "import piper, openwakeword.model, sc.voice.loop"
 fi
 
+# ── feed (optional) ─────────────────────────────────────────────────────
+RESTART_CORE=0
+if (( FEED )); then
+  run "$PREFIX/venv/bin/python" -c "import sc.feed.service, sc.feed.web"
+  if [[ ! -f "$ETC/feed.toml" ]]; then
+    run install -m 0640 -o root -g sc "$REPO/deploy/v3/feed.toml.example" "$ETC/feed.toml"
+  fi
+  # sc-feed's service account: may only use the background lane, never chat.
+  if (( DRY )); then
+    run write "$ETC/tokens" "+ feed background <token> (if missing)"
+  elif ! awk '$1=="feed"{found=1} END{exit !found}' "$ETC/tokens"; then
+    tok=$("$PY" -c 'import secrets;print(secrets.token_urlsafe(32))')
+    printf 'feed background %s\n' "$tok" >> "$ETC/tokens"
+    if [[ -f /root/sc-tokens.txt ]]; then printf 'feed background %s\n' "$tok" >> /root/sc-tokens.txt; fi
+    RESTART_CORE=1
+    say "added a 'feed background' service token to $ETC/tokens"
+  fi
+  if [[ ! -f "$ETC/feed.token" ]] && (( ! DRY )); then
+    tok=$(awk '$1=="feed"{print $3}' "$ETC/tokens")
+    [[ -n "$tok" ]] || die "no 'feed' line in $ETC/tokens; add: feed background <token>"
+    (umask 027; printf '%s\n' "$tok" > "$ETC/feed.token")
+    chown root:sc "$ETC/feed.token"; chmod 0640 "$ETC/feed.token"
+  fi
+fi
+
 # ── systemd ─────────────────────────────────────────────────────────────
 UNITS=(sc.target sc-llm.service sc-core.service)
 (( VOICE )) && UNITS+=(sc-stt.service sc-voice.service)
+(( FEED )) && UNITS+=(sc-feed.service)
 for unit in "${UNITS[@]}"; do
   run install -m 0644 "$REPO/deploy/v3/units/$unit" "$UNIT_DIR/$unit"
 done
@@ -347,6 +381,12 @@ run systemctl daemon-reload
 if command -v systemd-analyze >/dev/null && (( ! DRY )); then
   (cd "$UNIT_DIR" && systemd-analyze verify "${UNITS[@]}" 2>&1) \
     | grep -v -e 'docker.service' -e 'Unknown key name' || true
+fi
+
+# sc-core reads the token file at start: a new feed token needs a restart.
+if (( RESTART_CORE )) && systemctl is-active -q sc-core.service 2>/dev/null; then
+  say "restarting sc-core so it accepts the new feed token"
+  run systemctl restart sc-core.service
 fi
 
 if (( ENABLE )); then

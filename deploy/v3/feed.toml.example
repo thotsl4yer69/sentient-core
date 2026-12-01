@@ -1,0 +1,170 @@
+# /etc/sc/feed.toml — sc-feed (private news + AI timeline). SCF_<KEY> env vars
+# override the scalar settings. Edit the sources freely; restart sc-feed after.
+
+title = "1312 WIRE"
+
+# Loopback by default. For your phone, either use an SSH/Tailscale tunnel to
+# 127.0.0.1:8771, or bind to the LAN with sc-core's certificate:
+#   bind_host = "0.0.0.0"
+#   tls_cert = "/etc/sc/tls/server.crt"
+#   tls_key  = "/etc/sc/tls/server.key"
+bind_host = "127.0.0.1"
+bind_port = 8771
+
+db_path = "/var/lib/sc/feed.db"
+tokens_file = "/etc/sc/tokens"          # people sign in with their sc-core token
+core_url = "http://127.0.0.1:8770"      # sc-core background lane writes the posts
+core_token_file = "/etc/sc/feed.token"
+models_dir = "/opt/sc/models"
+timezone = "Australia/Melbourne"
+
+cycle_s = 900                 # fetch every 15 min (failing sources back off up to 6 h)
+item_max_age_h = 72           # ignore anything older on ingest
+cluster_threshold = 0.60      # higher = fewer merges (see sc/feed/cluster.py)
+story_window_h = 48
+update_new_sources = 2        # quote-post an UPDATE when 2+ new outlets join a story
+breaking_sources = 4          # BREAKING when 4+ outlets cover it within breaking_window_h
+breaking_window_h = 3
+
+write_with_llm = true         # false = source headlines only, no model use at all
+max_posts_per_cycle = 12      # model-written posts per cycle; the rest wait or use headlines
+write_budget_s = 600
+title_backlog_after_h = 3     # an unwritten story older than this gets its headline
+half_life_h = 8               # "Top" recency decay
+retention_days = 30           # bookmarked stories are kept
+
+# Breaking pushes to a self-hosted ntfy topic (leave empty to disable).
+# ntfy_url = "http://127.0.0.1:8082/wire"
+
+# ── accounts: how each synthetic account sounds ────────────────────────────
+[accounts.model_release]
+name = "Model Release"
+voice = "terse release-notes tone; say what shipped and what is new"
+[accounts.paper_drop]
+name = "Paper Drop"
+voice = "one-line research summary in plain English, no hype"
+[accounts.lab_wire]
+name = "Lab Wire"
+voice = "neutral, like a wire service reporting a company announcement"
+[accounts.hn_frontpage]
+name = "HN Front Page"
+voice = "dry, technical, a little sceptical"
+[accounts.world_wire]
+name = "World Wire"
+voice = "calm wire-service tone, facts first"
+[accounts.home_wire]
+name = "Home Wire"
+voice = "calm wire-service tone, Australian spelling"
+[accounts.weird_world]
+name = "Weird World"
+voice = "deadpan; let the facts be the joke"
+
+# ── AI ─────────────────────────────────────────────────────────────────────
+[[sources]]
+name = "HF Daily Papers"
+kind = "hf_papers"
+account = "paper_drop"
+weight = 1.2
+
+[[sources]]
+name = "Hacker News"
+kind = "hn"
+account = "hn_frontpage"
+weight = 0.9
+
+[[sources]]
+name = "OpenAI"
+url = "https://openai.com/news/rss.xml"
+account = "lab_wire"
+
+[[sources]]
+name = "Google DeepMind"
+url = "https://deepmind.google/blog/rss.xml"
+account = "lab_wire"
+
+[[sources]]
+name = "Hugging Face blog"
+url = "https://huggingface.co/blog/feed.xml"
+account = "model_release"
+
+[[sources]]
+name = "Mistral"
+url = "https://mistral.ai/news/rss"
+account = "lab_wire"
+
+[[sources]]
+name = "Simon Willison"
+url = "https://simonwillison.net/atom/everything/"
+account = "model_release"
+weight = 1.1
+
+[[sources]]
+name = "Ollama releases"
+url = "https://github.com/ollama/ollama/releases.atom"
+account = "model_release"
+max_items = 10
+
+[[sources]]
+name = "vLLM releases"
+url = "https://github.com/vllm-project/vllm/releases.atom"
+account = "model_release"
+max_items = 10
+
+# Anthropic publishes no feed. This community-scraped one exists [VERIFY path]:
+[[sources]]
+name = "Anthropic (scraped)"
+url = "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml"
+account = "lab_wire"
+enabled = false
+
+# Raw arXiv lists every submission (hundreds a day). HF Daily Papers is the
+# curated version; turn this on only if you want the firehose.
+[[sources]]
+name = "arXiv cs.CL"
+url = "https://rss.arxiv.org/rss/cs.CL"
+account = "paper_drop"
+weight = 0.6
+max_items = 25
+enabled = false
+
+[[sources]]
+name = "Bluesky: Simon Willison"
+kind = "bsky"
+handle = "simonwillison.net"
+account = "model_release"
+weight = 0.8
+
+# ── world ──────────────────────────────────────────────────────────────────
+[[sources]]
+name = "ABC Top Stories"
+url = "https://www.abc.net.au/news/feed/10719986/rss.xml"
+account = "home_wire"
+weight = 1.1
+
+[[sources]]
+name = "SBS Latest"
+url = "https://www.sbs.com.au/news/topic/latest/feed"
+account = "home_wire"
+
+[[sources]]
+name = "Guardian World"
+url = "https://www.theguardian.com/world/rss"
+account = "world_wire"
+
+[[sources]]
+name = "BBC World"
+url = "https://feeds.bbci.co.uk/news/world/rss.xml"
+account = "world_wire"
+
+[[sources]]
+name = "Al Jazeera"
+url = "https://www.aljazeera.com/xml/rss/all.xml"
+account = "world_wire"
+
+# ── weird ──────────────────────────────────────────────────────────────────
+# Reddit sometimes refuses non-browser clients; sc-feed backs off if it does.
+[[sources]]
+name = "r/nottheonion"
+url = "https://www.reddit.com/r/nottheonion/top/.rss?t=day"
+account = "weird_world"
+max_items = 15

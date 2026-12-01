@@ -8,6 +8,7 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 | `sc-core` | turns, persona, memory (SQLite), OpenAI-compatible API for AIRI and sc-voice | 127.0.0.1:8770 (LAN only with TLS) |
 | `sc-stt` | whisper.cpp `whisper-server`, base.en, CUDA | 127.0.0.1:18081 |
 | `sc-voice` | USB mic/speaker, wake word, VAD, Piper TTS, barge-in | — |
+| `sc-feed` (optional, `--feed`) | news + AI timeline PWA; posts written in sc-core's background lane | 127.0.0.1:8771 |
 
 The old `sentient-*` units, Redis, mosquitto and Ollama are **not touched** by the
 installer. They are stopped (not disabled) for the trial and retired one at a
@@ -154,3 +155,36 @@ sudo systemctl disable --now sc-voice sc-stt sc-core sc-llm sc.target
 sudo systemctl start sentient-core.target orin-voice.service
 ```
 `/var/lib/sc` (memory), `/etc/sc` (config, tokens) and `/opt/sc` stay in place.
+
+## 9. Feed: private news + AI timeline (optional)
+
+sc-feed fetches the sources in `/etc/sc/feed.toml` every 15 minutes, clusters
+them into stories with the same MiniLM sc-core uses (CPU), and posts each story
+from a synthetic account. The text is written by Gemma through sc-core's
+**background lane**: the lowest priority, pre-empted at once by any voice or
+chat turn and retried later. Each post is checked against its sources: any
+number or name that isn't in them throws the post away, and the source
+headline is used instead. With the model busy or down, you still get headlines.
+
+```sh
+sudo deploy/v3/install.sh --feed --dry-run
+sudo deploy/v3/install.sh --feed          # adds a 'feed background' token, restarts sc-core if running
+sudo systemctl enable --now sc-feed
+sudo -u sc env SCF_CONFIG=/etc/sc/feed.toml /opt/sc/venv/bin/python -m sc.feed --once   # one cycle, prints stats
+journalctl -fu sc-feed                    # "cycle: N due, N ok, ... llm posts, ... title posts"
+curl -s http://127.0.0.1:8771/healthz     # "ok" once a cycle has run
+```
+
+Open it from your phone over an SSH tunnel (`ssh -L 8771:127.0.0.1:8771 nanob`,
+then http://127.0.0.1:8771) or Tailscale, or put it on the LAN with sc-core's
+certificate (`bind_host = "0.0.0.0"` plus `tls_cert`/`tls_key` in
+`/etc/sc/feed.toml`, then `python3 tools/sc_acceptance.py exposure --allow 22
+--allow 8771`). Sign in with your own line's token from `/root/sc-tokens.txt`.
+Service tokens (`voice`, `feed`) are refused. "Add to Home Screen" installs it as
+an app; the shell and the last timeline work offline.
+
+Breaking push: set `ntfy_url` to a self-hosted ntfy topic. Rollback:
+`sudo systemctl disable --now sc-feed` (sc-core keeps working; the feed token
+just goes unused). The feed database is `/var/lib/sc/feed.db`, separate from
+memory.
+
