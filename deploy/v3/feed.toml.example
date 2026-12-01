@@ -16,7 +16,6 @@ tokens_file = "/etc/sc/tokens"          # people sign in with their sc-core toke
 core_url = "http://127.0.0.1:8770"      # sc-core background lane writes the posts
 core_token_file = "/etc/sc/feed.token"
 models_dir = "/opt/sc/models"
-timezone = "Australia/Melbourne"
 
 cycle_s = 900                 # fetch every 15 min (failing sources back off up to 6 h)
 item_max_age_h = 72           # ignore anything older on ingest

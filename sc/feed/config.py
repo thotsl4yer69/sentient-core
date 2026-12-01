@@ -62,7 +62,6 @@ class FeedSettings:
     core_url: str = "http://127.0.0.1:8770"          # sc-core, for the background model lane
     core_token_file: Path = Path("/etc/sc/feed.token")
     models_dir: Path | None = None
-    timezone: str = "Australia/Melbourne"
     title: str = "1312 WIRE"
 
     # Ingest

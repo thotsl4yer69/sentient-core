@@ -18,7 +18,11 @@ PREFIX=/opt/sc
 ETC=/etc/sc
 DATA=/var/lib/sc
 UNIT_DIR=/etc/systemd/system
-IMAGE_DEFAULT="ghcr.io/nvidia-ai-iot/llama_cpp:b8708-r36.4-tegra-aarch64-cu126-22.04"
+# b8708 (Apr 2026) can't load the Gemma 4 QAT GGUF published in Jun/Jul 2026
+# ("missing tensor 'blk.15.attn_k.weight'"); b9066 loads it (tested on x86).
+# The tag really is spelled "r36.4.tegra". It ships CUDA 12.9 user space on
+# L4T R36.4: if CUDA init fails on the Orin, pass --image with a cu126 build.
+IMAGE_DEFAULT="ghcr.io/nvidia-ai-iot/llama_cpp:b9066-r36.4.tegra-aarch64-cu129-22.04"
 MODEL_REPO_DEFAULT="google/gemma-4-E2B-it-qat-q4_0-gguf"
 MODEL_FILE_DEFAULT="gemma-4-E2B_q4_0-it.gguf"
 MODEL_SEARCH=(/mnt/orin-ai/hf-cache /root/.cache/huggingface /opt/sc/models)
