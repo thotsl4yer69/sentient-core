@@ -259,9 +259,12 @@ class FeedStore:
         return out
 
     def sources_since(self, story_id: int, since: float) -> int:
+        """Distinct outlets that *published* on this story since ``since``. Publication
+        time, not fetch time: a first fetch (or a newly added source) ingests up to
+        item_max_age_h of backlog at once, which must not look like fresh coverage."""
         with self._lock:
             return int(self._db.execute(
-                "SELECT COUNT(DISTINCT source) FROM items WHERE story_id=? AND fetched >= ?",
+                "SELECT COUNT(DISTINCT source) FROM items WHERE story_id=? AND published >= ?",
                 (story_id, since)).fetchone()[0])
 
     def mark_breaking(self, story_id: int, now: float) -> bool:

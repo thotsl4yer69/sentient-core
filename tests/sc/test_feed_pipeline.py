@@ -300,3 +300,29 @@ async def test_model_down_falls_back_to_headline(tmp_path, encoder, sources):
         await fetcher.close()
         await client.close()
         store.close()
+
+
+async def test_backlog_on_first_fetch_is_not_breaking(tmp_path, encoder, sources):
+    """Four outlets covering a two-day-old quake, all ingested in one first cycle:
+    widely covered, but not breaking, and no push."""
+    old = T - 48 * 3600
+    sources.put("/a.xml", rss(("Earthquake of magnitude 7.1 strikes off the coast of Japan", "https://a.example/q", old)))
+    sources.put("/b.atom", atom(("Japan hit by powerful 7.1 quake, tsunami warning issued", "https://b.example/q",
+                                 old + 600)))
+    sources.put("/c.xml", rss(("Tsunami warning after 7.1 earthquake near Japan", "https://c.example/q", old + 900)))
+    sources.put("/d.xml", rss(("Japan earthquake: 7.1 magnitude quake triggers tsunami alert", "https://d.example/q",
+                               old + 1200)))
+    sources.put("/hn.json", b'{"hits": []}', ctype="application/json")
+    sources.put("/broken.xml", rss())
+    sources.put("/evil.xml", rss())
+    settings = feed_settings(tmp_path, sources.url, write_with_llm=False)
+    pipe, store, fetcher, _ = make_pipeline(settings, encoder, None, lambda: T)
+    try:
+        s = await pipe.cycle()
+        assert s.new_stories == 1 and s.posts_title == 1
+        assert s.breaking == 0 and sources.ntfy == []
+        (post,) = store.posts_between(0, float("inf"), 10)
+        assert post["story_sources"] == 4 and post["breaking_at"] is None
+    finally:
+        await fetcher.close()
+        store.close()

@@ -125,20 +125,25 @@
     const gen = state.gen;
     const first = timeline.childElementCount === 0;
     try {
-      let data, posts;
-      if (state.tab === "saved") {
-        data = await api("/api/bookmarks"); posts = data.posts; state.done = true;
+      // Everything this request depends on is captured now, and a response that
+      // arrives after a tab/filter switch (gen changed) touches no state at all.
+      const tab = state.tab;
+      let posts;
+      if (tab === "saved") {
+        const data = await api("/api/bookmarks");
+        if (gen !== state.gen) return;
+        posts = data.posts; state.done = true;
       } else {
-        const q = new URLSearchParams({ mode: state.tab, limit: "25" });
+        const q = new URLSearchParams({ mode: tab, limit: "25" });
         if (state.account) q.set("account", state.account);
-        if (state.tab === "latest" && state.cursor) q.set("before", state.cursor);
-        if (state.tab === "top") q.set("offset", String(state.offset));
-        data = await api(`/api/feed?${q}`);
+        if (tab === "latest" && state.cursor) q.set("before", state.cursor);
+        if (tab === "top") q.set("offset", String(state.offset));
+        const data = await api(`/api/feed?${q}`);
+        if (gen !== state.gen) return;
         posts = data.posts;
-        if (state.tab === "latest") { state.cursor = data.next_before; state.done = !data.next_before; }
+        if (tab === "latest") { state.cursor = data.next_before; state.done = !data.next_before; }
         else { state.offset = data.next_offset || 0; state.done = data.next_offset == null; }
       }
-      if (gen !== state.gen) return;
       if (first) { store.set(cacheKey(), JSON.stringify(posts.slice(0, 25))); setNet(true); }
       for (const p of posts) timeline.appendChild(renderPost(p));
       if (first && posts.length === 0) {
