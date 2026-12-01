@@ -44,6 +44,7 @@ async def test_background_completes_and_passes_extra(fake_llm):
     req = fake_llm.requests[0]
     assert req["response_format"] == {"type": "json_object"}
     assert req["stream"] is True            # extra can't override client-owned fields
+    assert req["chat_template_kwargs"] == {"enable_thinking": False}   # reasoning models answer directly
     assert req["max_tokens"] == 64          # capped at the background limit
     assert req["temperature"] == 0.2
     await eng.llm.close()

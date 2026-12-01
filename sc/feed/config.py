@@ -84,6 +84,7 @@ class FeedSettings:
 
     # Writing
     write_with_llm: bool = True
+    write_skeptic: bool = True        # the "skeptic" reply; turn off if your model's are poor
     max_posts_per_cycle: int = 12
     write_budget_s: float = 600.0
     write_timeout_s: float = 1200.0

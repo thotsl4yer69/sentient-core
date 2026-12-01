@@ -17,6 +17,9 @@ bind_port = 8770
 
 llm_url = "http://127.0.0.1:18080"
 llm_model = "gemma-4-E2B_q4_0-it.gguf"
+# Gemma 4 can "think" before answering; llama-server turns it on by default and
+# it eats a voice turn's whole token budget. Off unless you want it.
+llm_thinking = false
 
 db_path = "/var/lib/sc/sc.db"
 tokens_file = "/etc/sc/tokens"

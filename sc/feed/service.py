@@ -64,7 +64,7 @@ async def serve(argv: list[str] | None = None) -> int:
     core = CoreClient.from_file(settings.core_url, settings.core_token_file, timeout_s=settings.write_timeout_s) \
         if settings.write_with_llm else None
     fetcher = Fetcher(settings)
-    pipeline = Pipeline(settings, store, encoder, fetcher, Writer(core, temperature=settings.post_temperature),
+    pipeline = Pipeline(settings, store, encoder, fetcher, Writer(core, temperature=settings.post_temperature, skeptic=settings.write_skeptic),
                         Notifier(settings.ntfy_url))
     llm_enabled = core is not None and core.enabled
     try:

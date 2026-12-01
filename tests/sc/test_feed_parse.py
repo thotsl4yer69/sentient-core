@@ -215,3 +215,38 @@ def test_shipped_example_config_loads():
     assert len(enabled) >= 10 and {x.kind for x in enabled} == {"rss", "hn", "hf_papers", "bsky"}
     handles = {a.handle for a in s.accounts}
     assert all(x.account in handles for x in s.sources)
+
+
+def test_tidy_and_skeptic_rules():
+    from sc.feed.writer import skeptic_ok, tidy_sentences
+    # cut-off tail dropped, repeated sentence dropped (both seen from a real 0.5B model)
+    assert tidy_sentences("A magnitude 7.1 earthquake struck off Japan's northeast coast. "
+                          "The earthquake occurred off the coast of Japan's northeast coast.") == \
+        "A magnitude 7.1 earthquake struck off Japan's northeast coast."
+    assert tidy_sentences("Gemma 4 ships in three sizes for laptops and phones. The 27B model sco") == \
+        "Gemma 4 ships in three sizes for laptops and phones."
+    assert tidy_sentences("Short one.") == "Short one."
+    post = "Google DeepMind released Gemma 4, claiming a 12.5% MMLU gain."
+    assert skeptic_ok("The 12.5% gain is self-reported.", post, SRC)
+    assert skeptic_ok("Only one outlet reports it so far.", post, SRC)
+    assert not skeptic_ok("Gemma 4 was released by Google DeepMind.", post, SRC)      # no doubt, restates
+    assert not skeptic_ok("SQLite is a widely-used database engine. The 80", post, SRC)  # cut off, no doubt
+    assert not skeptic_ok("The 40% gain is self-reported.", post, SRC)                   # invented number
+
+
+async def test_writer_skeptic_switch():
+    from sc.feed.config import Account
+    from sc.feed.writer import Writer
+
+    class Core:
+        enabled = True
+
+        async def complete(self, *a, **k):
+            return json.dumps({"post": "Google DeepMind released Gemma 4 in 2B and 27B sizes.",
+                               "skeptic": "The 12.5% MMLU gain is self-reported."}), "ok"
+
+    item = ItemRow(1, "https://e.com", "Gemma 4", SRC, "", "", "blog", "lab_wire", 1.0, 1)
+    on = await Writer(Core()).write(Account("lab_wire", "Lab"), [item], previous=None, n_sources=1)
+    off = await Writer(Core(), skeptic=False).write(Account("lab_wire", "Lab"), [item], previous=None, n_sources=1)
+    assert on.via == off.via == "llm" and on.text == off.text
+    assert on.skeptic == "The 12.5% MMLU gain is self-reported." and off.skeptic == ""

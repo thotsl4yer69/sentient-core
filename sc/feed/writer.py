@@ -20,6 +20,7 @@ import aiohttp
 
 from sc.feed.config import Account
 from sc.feed.store import ItemRow
+from sc.feed.text import overlap, salient_tokens
 
 logger = logging.getLogger("sc.feed.writer")
 
@@ -110,6 +111,47 @@ def clean_post(text: str, limit: int) -> str:
         cut = text[: limit - 1].rsplit(" ", 1)[0].rstrip(",;:-")
         text = cut + "…"
     return text
+
+
+# Split after . ! ? … (optionally followed by a closing quote/bracket) + whitespace,
+# so decimals ("7.1") and versions ("v0.12") stay inside their sentence.
+_SPLIT = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…][\"'’”)])\s+")
+_ENDS = (".", "!", "?", "…", '"', "'", "’", "”", ")")
+# A skeptic reply has to point at a reason for doubt, not restate the news.
+_DOUBT = re.compile(
+    r"\b(only|single|one outlet|one source|self[- ]reported|own (?:testing|benchmark|tests|numbers|data)|"
+    r"unverified|not (?:yet )?(?:independently|verified|confirmed|peer[- ]reviewed|released|available|public)|"
+    r"no (?:code|weights|data|paper|details|independent|evidence|confirmation|benchmarks?)|unnamed|anonymous|"
+    r"press release|claims?|claimed|according to|forecast|prediction|predicts?|preliminary|early|unclear|"
+    r"yet to|alleged|reportedly|rumou?r|may|might|could|preprint|marketing|sponsored)\b",
+    re.IGNORECASE)
+
+
+def tidy_sentences(text: str, *, min_len: int = 40) -> str:
+    """Drop a cut-off last sentence and sentences that repeat an earlier one."""
+    sentences = [part.strip() for part in _SPLIT.split(text.strip()) if part.strip()]
+    if not sentences:
+        return text
+    if len(sentences) > 1 and not sentences[-1].endswith(_ENDS):
+        sentences = sentences[:-1]
+    kept: list[str] = []
+    seen: list[frozenset[str]] = []
+    for sent in sentences:
+        toks = salient_tokens(sent)
+        if any(overlap(toks, prev) >= 0.75 for prev in seen):
+            continue
+        kept.append(sent)
+        seen.append(toks)
+    out = " ".join(kept)
+    return out if len(out) >= min_len or len(out) == len(text.strip()) else text
+
+
+def skeptic_ok(skeptic: str, post: str, sources: str) -> bool:
+    if len(skeptic) < 12 or not skeptic.endswith(_ENDS) or not _DOUBT.search(skeptic):
+        return False
+    if overlap(salient_tokens(skeptic), salient_tokens(post)) >= 0.8:
+        return False                       # restates the post
+    return not ungrounded(skeptic, sources)
 
 
 def title_post(item: ItemRow) -> str:
@@ -206,9 +248,10 @@ class CoreClient:
 
 
 class Writer:
-    def __init__(self, core: CoreClient | None, *, temperature: float = 0.3):
+    def __init__(self, core: CoreClient | None, *, temperature: float = 0.3, skeptic: bool = True):
         self.core = core
         self.temperature = temperature
+        self.skeptic = skeptic
 
     async def write(self, account: Account, items: list[ItemRow], *, previous: str | None,
                     n_sources: int, use_llm: bool = True) -> Written:
@@ -225,17 +268,18 @@ class Writer:
             return fallback
         try:
             data = json.loads(raw)
-            post = clean_post(str(data["post"]), POST_MAX)
-            skeptic = clean_post(str(data.get("skeptic") or ""), SKEPTIC_MAX)
+            post = tidy_sentences(clean_post(str(data["post"]), POST_MAX))
+            skeptic = tidy_sentences(clean_post(str(data.get("skeptic") or ""), SKEPTIC_MAX), min_len=12)
         except (ValueError, KeyError, TypeError):
             fallback.reason = "bad_json"
             return fallback
         sources_text = "\n".join(f"{i.source} {i.title} {i.summary} {i.extra}" for i in items)
         bad = ungrounded(post, sources_text)
-        if len(post) < 10 or bad:
-            fallback.reason = f"ungrounded:{','.join(bad[:5])}" if bad else "too_short"
+        if len(post) < 10 or bad or not post.endswith(_ENDS):
+            fallback.reason = (f"ungrounded:{','.join(bad[:5])}" if bad
+                               else "too_short" if len(post) < 10 else "cut_off")
             logger.info("post for story rejected (%s): %r", fallback.reason, post[:120])
             return fallback
-        if skeptic and (ungrounded(skeptic, sources_text) or len(skeptic) < 12):
+        if skeptic and not (self.skeptic and skeptic_ok(skeptic, post, sources_text)):
             skeptic = ""
         return Written(post, skeptic, "llm")

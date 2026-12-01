@@ -27,6 +27,7 @@ breaking_sources = 4          # BREAKING when 4+ outlets cover it within breakin
 breaking_window_h = 3
 
 write_with_llm = true         # false = source headlines only, no model use at all
+write_skeptic = true          # the "skeptic" reply under posts; small models write weak ones
 max_posts_per_cycle = 12      # model-written posts per cycle; the rest wait or use headlines
 write_budget_s = 600
 title_backlog_after_h = 3     # an unwritten story older than this gets its headline

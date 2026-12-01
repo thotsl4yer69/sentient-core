@@ -40,6 +40,8 @@ class Settings:
     llm_url: str = "http://127.0.0.1:18080"
     llm_model: str = "local"
     llm_connect_timeout_s: float = 3.0
+    # Let reasoning models think before answering (slow; spends max_tokens on it).
+    llm_thinking: bool = False
 
     # Turn deadlines
     voice_queue_s: float = 2.0

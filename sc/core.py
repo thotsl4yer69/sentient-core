@@ -44,7 +44,8 @@ async def serve(argv: list[str] | None = None) -> int:
     tokens = load_tokens(settings.tokens_file)
     encoder = MiniLMEncoder(models_dir=str(settings.models_dir) if settings.models_dir else None)
     store = MemoryStore(settings.db_path, encoder)
-    llm = LLMClient(settings.llm_url, settings.llm_model, connect_timeout_s=settings.llm_connect_timeout_s)
+    llm = LLMClient(settings.llm_url, settings.llm_model, connect_timeout_s=settings.llm_connect_timeout_s,
+                    thinking=settings.llm_thinking)
     brain = Brain(settings, store, llm, voice_enabled=args.voice)
     app = create_app(settings, brain, tokens)
 
