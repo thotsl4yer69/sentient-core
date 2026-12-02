@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="referrer" content="no-referrer">
+<title>1312 WIRE</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="bar">
+    <h1 id="title">1312 WIRE</h1>
+    <span id="net" class="net" hidden>offline</span>
+    <button id="refresh" class="icon" title="Fetch now" aria-label="Fetch now">⟳</button>
+    <button id="settings-btn" class="icon" title="Settings" aria-label="Settings">⚙</button>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="latest" aria-selected="true">Latest</button>
+    <button role="tab" data-tab="top" aria-selected="false">Top</button>
+    <button role="tab" data-tab="saved" aria-selected="false">Saved</button>
+  </nav>
+  <div id="account-filter" class="filter" hidden>
+    <span id="account-filter-label"></span>
+    <button id="account-filter-clear" class="link">clear</button>
+  </div>
+</header>
+
+<main>
+  <section id="login" hidden>
+    <h2>Sign in</h2>
+    <p>Paste your token: the same line Cortana gave you (from <code>/root/sc-tokens.txt</code>, the last field).</p>
+    <form id="login-form" autocomplete="off">
+      <input id="token" type="password" minlength="32" required placeholder="token" aria-label="token">
+      <button type="submit">Open the wire</button>
+    </form>
+    <p id="login-error" class="error" hidden></p>
+  </section>
+
+  <section id="catchup" class="catchup" hidden>
+    <span id="catchup-text"></span>
+    <button id="catchup-open">Catch up</button>
+    <button id="catchup-dismiss" class="link" aria-label="Dismiss">✕</button>
+  </section>
+
+  <section id="timeline" aria-live="polite"></section>
+  <div id="more" class="more" hidden>Loading…</div>
+  <p id="empty" class="empty" hidden></p>
+  <div id="sentinel" aria-hidden="true"></div>
+
+  <section id="thread" class="sheet" hidden>
+    <div class="sheet-bar"><button id="thread-back" class="link">← Back</button><span id="thread-title">Thread</span></div>
+    <div id="thread-posts"></div>
+    <h3 class="sub">Sources</h3>
+    <ul id="thread-items" class="items"></ul>
+  </section>
+
+  <section id="settings" class="sheet" hidden>
+    <div class="sheet-bar"><button id="settings-back" class="link">← Back</button><span>Settings</span></div>
+    <p id="who"></p>
+    <h3 class="sub">Muted</h3>
+    <ul id="mutes" class="mutes"></ul>
+    <form id="mute-form" class="row">
+      <input id="mute-word" minlength="2" maxlength="60" placeholder="mute a word or phrase" aria-label="keyword">
+      <button type="submit">Mute</button>
+    </form>
+    <h3 class="sub">Sources</h3>
+    <p id="cycle" class="dim"></p>
+    <ul id="sources" class="sources"></ul>
+    <button id="logout" class="danger">Sign out on this device</button>
+  </section>
+</main>
+
+<template id="post-tpl">
+  <article class="post">
+    <div class="avatar" aria-hidden="true"></div>
+    <div class="body">
+      <div class="meta">
+        <button class="name link"></button>
+        <span class="handle"></span>
+        <span class="dot">·</span>
+        <time class="when"></time>
+        <span class="badge breaking" hidden>BREAKING</span>
+        <span class="badge update" hidden>UPDATE</span>
+      </div>
+      <p class="text"></p>
+      <a class="source" target="_blank" rel="noopener noreferrer"></a>
+      <div class="skeptic" hidden><span class="skeptic-label">skeptic</span><span class="skeptic-text"></span></div>
+      <div class="actions">
+        <button class="act thread-btn" title="Thread and sources"></button>
+        <button class="act like" title="Like" aria-pressed="false">♡</button>
+        <button class="act save" title="Save" aria-pressed="false">⚑</button>
+        <button class="act mute" title="Mute this account">mute</button>
+        <span class="via"></span>
+      </div>
+    </div>
+  </article>
+</template>
+
+<script src="/app.js"></script>
+</body>
+</html>

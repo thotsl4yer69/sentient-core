@@ -40,6 +40,8 @@ class Settings:
     llm_url: str = "http://127.0.0.1:18080"
     llm_model: str = "local"
     llm_connect_timeout_s: float = 3.0
+    # Let reasoning models think before answering (slow; spends max_tokens on it).
+    llm_thinking: bool = False
 
     # Turn deadlines
     voice_queue_s: float = 2.0
@@ -51,6 +53,13 @@ class Settings:
     voice_max_tokens: int = 160
     chat_max_tokens: int = 1024
     temperature: float = 0.7
+    # Background work (sc-feed). Runs only while no person is waiting; any
+    # voice or chat turn pre-empts it.
+    background_queue_s: float = 900.0
+    background_first_token_s: float = 90.0
+    background_total_s: float = 150.0
+    background_max_tokens: int = 320
+    background_retries: int = 4
 
     # Storage and identity
     db_path: Path = Path("/var/lib/sc/sc.db")
@@ -133,8 +142,11 @@ def _validate(s: Settings) -> None:
         if origin == "*" or not origin.startswith(("http://", "https://")):
             raise ValueError(f"cors_origins must be exact http(s) origins, got {origin!r}")
     for name in ("voice_queue_s", "chat_queue_s", "voice_first_token_s", "chat_first_token_s",
-                 "voice_total_s", "chat_total_s", "session_idle_s"):
+                 "voice_total_s", "chat_total_s", "session_idle_s", "background_queue_s",
+                 "background_first_token_s", "background_total_s", "background_max_tokens"):
         if getattr(s, name) <= 0:
             raise ValueError(f"{name} must be positive")
     if not 0.0 <= s.temperature <= 2.0:
         raise ValueError("temperature must be 0-2")
+    if s.background_retries < 0:
+        raise ValueError("background_retries must be 0 or more")

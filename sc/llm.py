@@ -54,10 +54,16 @@ class StreamStats:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, model: str, *, connect_timeout_s: float = 3.0):
+    def __init__(self, base_url: str, model: str, *, connect_timeout_s: float = 3.0, thinking: bool = False):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.connect_timeout_s = connect_timeout_s
+        # Reasoning models (Gemma 4, Qwen 3) "think" into reasoning_content
+        # first when the template allows it, and llama-server enables it by
+        # default. That spends the whole token budget of a voice turn before a
+        # word is said, so it is off unless asked for. Templates without the
+        # variable ignore it.
+        self.thinking = thinking
         self._session: aiohttp.ClientSession | None = None
 
     async def _http(self) -> aiohttp.ClientSession:
@@ -100,8 +106,13 @@ class LLMClient:
         total_s: float,
         cancel: asyncio.Event,
         stats: StreamStats | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
-        """Yield text deltas. Raises LLMUnavailable, LLMTimeout or LLMCancelled."""
+        """Yield text deltas. Raises LLMUnavailable, LLMTimeout or LLMCancelled.
+
+        ``extra`` adds request fields llama-server understands (e.g.
+        ``response_format`` for grammar-constrained JSON); it can't override
+        the fields this client controls."""
         stats = stats if stats is not None else StreamStats()
         stats.started = time.monotonic()
         deadline = stats.started + total_s
@@ -112,7 +123,10 @@ class LLMClient:
             "max_tokens": max_tokens,
             "temperature": temperature,
             "cache_prompt": True,
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
         }
+        if extra:
+            payload.update({k: v for k, v in extra.items() if k not in payload})
         http = await self._http()
         # llama-server may hold the response headers while it processes the
         # prompt, so race the request itself against cancellation too.

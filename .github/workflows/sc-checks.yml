@@ -39,7 +39,7 @@ jobs:
           python -m pytest -q -rs tests/unit/test_orin_backup.py
           sudo -E env "PATH=$PATH" python -m pytest -q -rs -p no:cacheprovider tests/unit/test_orin_backup.py
       - name: Installer dry run
-        run: sudo bash deploy/v3/install.sh --dry-run --allow-non-jetson --skip-model --skip-image --users jack,partner --voice
+        run: sudo bash deploy/v3/install.sh --dry-run --allow-non-jetson --skip-model --skip-image --users jack,partner --voice --feed
 
   end-to-end:
     runs-on: ubuntu-24.04

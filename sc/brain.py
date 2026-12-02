@@ -64,8 +64,11 @@ class Brain:
                                 settings.voice_total_s, settings.voice_max_tokens),
                 "chat": Limits(settings.chat_queue_s, settings.chat_first_token_s,
                                settings.chat_total_s, settings.chat_max_tokens),
+                "background": Limits(settings.background_queue_s, settings.background_first_token_s,
+                                     settings.background_total_s, settings.background_max_tokens),
             },
             temperature=settings.temperature,
+            background_retries=settings.background_retries,
         )
 
     async def prepare(self, req: TurnRequest) -> tuple[Turn, Session, list[dict[str, str]], int]:
@@ -143,6 +146,29 @@ class Brain:
             logger.info(
                 "turn %s kind=%s speaker=%s session=%s recalled=%d status=%s first_token=%s total=%.2fs tokens=%d",
                 turn.id, req.kind, turn.user, session.id, recalled, turn.status,
+                f"{turn.stats.first_token_s:.2f}s" if turn.stats.first_token_s is not None else "-",
+                time.monotonic() - started, turn.stats.tokens,
+            )
+
+    async def background(
+        self,
+        turn: Turn,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        extra: dict | None = None,
+    ) -> str:
+        """A low-priority completion for a service (sc-feed): no persona, no
+        memory, nothing logged. Raises like :meth:`TurnEngine.complete`."""
+        started = time.monotonic()
+        try:
+            return await self.engine.complete(turn, messages, max_tokens=max_tokens,
+                                              temperature=temperature, extra=extra)
+        finally:
+            logger.info(
+                "turn %s kind=background caller=%s status=%s first_token=%s total=%.2fs tokens=%d",
+                turn.id, turn.user, turn.status,
                 f"{turn.stats.first_token_s:.2f}s" if turn.stats.first_token_s is not None else "-",
                 time.monotonic() - started, turn.stats.tokens,
             )

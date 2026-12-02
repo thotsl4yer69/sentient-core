@@ -6,6 +6,10 @@ is talking. Client system prompts are ignored: the persona lives here.
 
 sc-voice: same endpoint with a ``speaker``-scoped token plus extension fields
 ``sc_kind: "voice"``, ``sc_speaker`` and ``sc_participants``.
+
+sc-feed: ``POST /v1/background/completions`` with a ``background``-scoped token.
+The messages go to the model as given (no persona, no memory, nothing logged),
+at the lowest priority: any voice or chat turn pre-empts it.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from sc.auth import AuthError, Principal, TokenStore, authenticate
 from sc.brain import Brain, TurnRequest
 from sc.config import Settings
 from sc.llm import LLMCancelled, LLMError, LLMTimeout, LLMUnavailable
-from sc.turns import TurnRejected
+from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.api")
 
@@ -60,6 +64,15 @@ class ChatRequest(BaseModel):
     sc_kind: str | None = None
     sc_speaker: str | None = None
     sc_participants: list[str] | None = None
+
+
+class BackgroundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[ChatMessage] = Field(min_length=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=4096)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    # A JSON Schema; llama-server constrains the reply to it with a grammar.
+    json_schema: dict[str, Any] | None = None
 
 
 def _text(content: Any) -> str:
@@ -124,6 +137,8 @@ def to_turn_request(body: ChatRequest, who: Principal, known_users: frozenset[st
 def _status_for(exc: Exception) -> ApiError:
     if isinstance(exc, TurnRejected):
         return ApiError(429, "busy", "Cortana is busy with another reply. Try again shortly.", "rate_limit_error")
+    if isinstance(exc, TurnPreempted):
+        return ApiError(429, "preempted", "People kept needing the model; try again later.", "rate_limit_error")
     if isinstance(exc, LLMUnavailable):
         return ApiError(503, "llm_unavailable", "The local language model isn't running.", "server_error")
     if isinstance(exc, LLMTimeout):
@@ -149,7 +164,7 @@ async def _until_first(request: Request, step: asyncio.Future, turn) -> Any:
             turn.stop("client-gone")
             try:
                 await step
-            except (StopAsyncIteration, LLMCancelled, LLMError, TurnRejected):
+            except (StopAsyncIteration, LLMCancelled, LLMError, TurnRejected, TurnPreempted):
                 pass
             raise ClientGone
 
@@ -207,6 +222,52 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore) -> FastAPI:
         if turn.user != who.user and not (who.can("speaker") or who.can("admin")):
             raise ApiError(403, "not_your_turn", "You can only cancel your own turns.", "permission_error")
         return {"cancelled": brain.engine.cancel(turn_id, "client"), "turn_id": turn_id}
+
+    @app.post("/v1/background/completions")
+    async def background(request: Request):
+        who = principal(request)
+        if not who.can("background"):
+            raise ApiError(403, "background_scope_required", "This token can't run background work.",
+                           "permission_error")
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            raise ApiError(413, "body_too_large", "Request body too large.")
+        try:
+            body = BackgroundRequest.model_validate_json(raw)
+        except ValueError as exc:
+            raise ApiError(400, "invalid_body", f"Invalid request body: {str(exc)[:200]}") from None
+        if len(body.messages) > MAX_MESSAGES:
+            raise ApiError(400, "too_many_messages", f"At most {MAX_MESSAGES} messages per request.")
+        messages: list[dict[str, str]] = []
+        for m in body.messages:
+            if m.role not in ("system", "user", "assistant"):
+                raise ApiError(400, "invalid_role", f"Unknown role {m.role!r}.")
+            text = _text(m.content)
+            if len(text) > MAX_MESSAGE_CHARS:
+                raise ApiError(400, "message_too_large", f"A message is over {MAX_MESSAGE_CHARS} characters.")
+            messages.append({"role": m.role, "content": text})
+        if messages[-1]["role"] != "user" or not messages[-1]["content"].strip():
+            raise ApiError(400, "no_user_message", "The last message must be a non-empty user message.")
+        extra = None
+        if body.json_schema is not None:
+            extra = {"response_format": {"type": "json_schema",
+                                         "json_schema": {"name": "reply", "schema": body.json_schema}}}
+        turn = Turn(kind="background", user=who.user)
+        job = asyncio.ensure_future(brain.background(turn, messages, max_tokens=body.max_tokens,
+                                                     temperature=body.temperature, extra=extra))
+        try:
+            text = await _until_first(request, job, turn)
+        except ClientGone:
+            return Response(status_code=499)
+        except (TurnRejected, TurnPreempted, LLMError) as exc:
+            raise _status_for(exc) from None
+        except LLMCancelled:
+            raise ApiError(409, "cancelled", "The turn was cancelled.") from None
+        return JSONResponse(
+            {"text": text, "turn_id": turn.id, "tokens": turn.stats.tokens,
+             "first_token_s": turn.stats.first_token_s, "finish_reason": turn.stats.finish_reason},
+            headers={"X-SC-Turn-Id": turn.id},
+        )
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):

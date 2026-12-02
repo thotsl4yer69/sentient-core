@@ -8,7 +8,11 @@ Token file (``/etc/sc/tokens``, root-owned, not group/world writable), one per l
     voice    chat+speaker  <...>   # sc-voice: may say which user is speaking
 
 ``chat`` may talk as the token's own user. ``speaker`` may additionally name the
-speaking user(s) per request (only sc-voice should hold it). Tokens are compared
+speaking user(s) per request (only sc-voice should hold it). ``background``
+may run low-priority completions with no persona or memory (only sc-feed
+should hold it)::
+
+    feed     background    <...>   # sc-feed Tokens are compared
 by SHA-256 digest with ``hmac.compare_digest`` across every entry, and the raw
 token is never stored on the principal or logged.
 """
@@ -25,7 +29,8 @@ from pathlib import Path
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{32,256}")
 _USER = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-SCOPES = frozenset({"chat", "speaker", "admin"})
+SCOPES = frozenset({"chat", "speaker", "admin", "background"})
+SERVICE_SCOPES = frozenset({"speaker", "background"})
 
 
 class AuthError(Exception):
@@ -59,8 +64,9 @@ class TokenStore:
 
     @property
     def users(self) -> frozenset[str]:
-        """People, i.e. principals that aren't service accounts (``speaker``)."""
-        return frozenset(p.user for _, p in self.entries if not p.can("speaker"))
+        """People, i.e. principals that aren't service accounts (``speaker``,
+        ``background``)."""
+        return frozenset(p.user for _, p in self.entries if not (p.scopes & SERVICE_SCOPES))
 
 
 def parse_tokens(text: str) -> TokenStore:

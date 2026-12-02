@@ -32,10 +32,14 @@ dev = ["pytest>=7.0", "pytest-asyncio>=0.21", "ruff>=0.1"]
 
 [project.scripts]
 sc-core = "sc.core:main"
+sc-feed = "sc.feed.service:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["sentient*", "sc*"]
+
+[tool.setuptools.package-data]
+"sc.feed" = ["web/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
