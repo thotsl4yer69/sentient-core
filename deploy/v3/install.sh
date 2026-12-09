@@ -119,8 +119,11 @@ PY=$(command -v python3.10 || command -v python3) || die "python3 not found"
 "$PY" -c 'import venv' 2>/dev/null || die "python3-venv missing: apt install python3-venv"
 say "Python: $("$PY" -V)"
 
-free_kb=$(df -Pk "$(dirname "$PREFIX")" | awk 'NR==2{print $4}')
-(( free_kb > 6000000 )) || die "need 6 GB free under $(dirname "$PREFIX") (have $((free_kb/1024)) MB)"
+# Measure the filesystem $PREFIX will really live on: on nanob /opt/sc is a bind
+# mount of the NVMe while / (eMMC) has only a few GB free.
+space_dir=$PREFIX; [[ -d "$space_dir" ]] || space_dir=$(dirname "$PREFIX")
+free_kb=$(df -Pk "$space_dir" | awk 'NR==2{print $4}')
+(( free_kb > 6000000 )) || die "need 6 GB free under $space_dir (have $((free_kb/1024)) MB)"
 
 port_owner() {
   # Prints the process listening on TCP port $1, "unknown" if something listens
