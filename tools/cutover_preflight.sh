@@ -36,8 +36,9 @@ h "units: state, memory, links (no command lines)"
 for u in $(systemctl list-unit-files --no-pager --no-legend "${UNIT_GLOBS[@]}" 2>/dev/null | awk '{print $1}'); do
   [[ "$u" == *@.service ]] && continue
   printf '%s | ' "$u"
-  systemctl show "$u" -p ActiveState -p MainPID -p MemoryCurrent -p User -p FragmentPath \
-    -p DropInPaths -p WantedBy -p RequiredBy -p PartOf -p BindsTo 2>/dev/null | grep -v '=$' | paste -sd' ' -
+  systemctl show "$u" -p ActiveState -p ActiveEnterTimestamp -p MainPID -p MemoryCurrent -p CPUUsageNSec \
+    -p User -p WorkingDirectory -p FragmentPath -p DropInPaths -p WantedBy -p RequiredBy -p Requires -p Wants \
+    -p PartOf -p BindsTo 2>/dev/null | grep -v -e '=$' -e '=\[not set\]' | paste -sd' ' -
 done
 
 h "other ways the old stack can start"
@@ -63,6 +64,28 @@ done
 h "memory and swap"
 free -m | sed -n '1,3p'
 swapon --show 2>/dev/null
+for u in display-manager.service user.slice system.slice; do
+  printf '%-24s %s\n' "$u" "$(systemctl show "$u" -p MemoryCurrent --value 2>/dev/null)"
+done
+
+h "apps to keep (Gods Eye, T3MP3ST): CPU, memory, ports, and what they connect to"
+# All processes in each unit's cgroup, their lifetime CPU and resident memory, then the
+# local TCP ports they listen on and the ports they talk to. A connection to a port the
+# cutover removes (ATHENA's model or ORACLE) means the app breaks unless it is repointed.
+for u in $(systemctl list-unit-files --no-pager --no-legend 'gods-eye*' 'godseye*' 'tempest*' 't3mp3st*' 2>/dev/null | awk '{print $1}'); do
+  cg=$(systemctl show "$u" -p ControlGroup --value 2>/dev/null)
+  echo "-- $u (cgroup ${cg:-none})"
+  pids=$(cat "/sys/fs/cgroup${cg}/cgroup.procs" 2>/dev/null | paste -sd, -)
+  [[ -n "$pids" ]] || { echo "   not running"; continue; }
+  ps -o pid=,pcpu=,rss=,comm= -p "$pids" 2>/dev/null | awk '{printf "   pid %-7s cpu %5s%%  rss %6d MB  %s\n", $1, $2, $3/1024, $4}'
+  re="pid=($(tr ',' '|' <<<"$pids")),"
+  ss -Htlnp 2>/dev/null | grep -E "$re" | awk '{print "   listens " $4}' | sort -u
+  # Outbound only: skip connections whose local port is one this app listens on.
+  lports=$(ss -Htlnp 2>/dev/null | grep -E "$re" | awk '{n=split($4, a, ":"); print a[n]}' | sort -u | paste -sd'|' -)
+  ss -Htnp state established 2>/dev/null | grep -E "$re" \
+    | awk -v lp="^(${lports:-none})$" '{n=split($3, a, ":"); if (a[n] ~ lp) next; print "   talks to " $4}' \
+    | sort | uniq -c | sort -rn | head -12
+done
 
 h "disks"
 df -h / /mnt/orin-ai 2>/dev/null
@@ -77,6 +100,8 @@ if have docker && docker info >/dev/null 2>&1; then
   echo "root=$root default_runtime=$(docker info -f '{{.DefaultRuntime}}' 2>/dev/null) runtimes=$(docker info -f '{{range $k, $v := .Runtimes}}{{$k}} {{end}}' 2>/dev/null)"
   [[ -n "$root" ]] && df -h "$root" | tail -1
   docker ps -a --format '{{.Names}} | {{.Image}} | {{.Status}}'
+  echo "-- running containers: cpu, memory"
+  docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' 2>/dev/null
   echo "-- images"
   docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -40
   if docker image inspect "$image" >/dev/null 2>&1; then echo "v3 image present: $image"; else echo "v3 image NOT pulled: $image"; fi
