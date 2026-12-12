@@ -1,6 +1,8 @@
 [Unit]
 Description=Sentient Core v3 (model server, brain, voice, feed)
-Wants=sc-llm.service sc-core.service sc-stt.service sc-voice.service sc-feed.service
+# sc-feed is optional: install.sh --feed enables it (its WantedBy=sc.target). Listing it here as well
+# started it with the target even after "systemctl disable sc-feed" (nano-desktop, 2026-12-13).
+Wants=sc-llm.service sc-core.service sc-stt.service sc-voice.service
 After=network-online.target
 
 [Install]
