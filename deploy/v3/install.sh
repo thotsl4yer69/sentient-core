@@ -269,8 +269,9 @@ if [[ ! -f "$ETC/llm.env" ]]; then
   if (( DRY )); then
     run write "$ETC/llm.env"
   else
-    umask 027
-    cat > "$ETC/llm.env" <<EOF
+    # umask only in a subshell: a bare one leaked into every later step (pip
+    # installed piper-tts root-only and sc-voice could not import it).
+    (umask 027; cat > "$ETC/llm.env") <<EOF
 SC_LLM_IMAGE=$IMAGE
 SC_LLM_MODEL_FILE=$MODEL_FILE
 SC_LLM_CTX=4096
@@ -283,14 +284,16 @@ if [[ ! -f "$ETC/tokens" ]]; then
   if (( DRY )); then
     run write "$ETC/tokens" "for ${PEOPLE[*]} + voice"
   else
-    umask 077
     out=/root/sc-tokens.txt
-    {
-      echo "# Sentient Core tokens — created $(date -Is). Give each person only their own line."
-      for u in "${PEOPLE[@]}"; do echo "$u chat $("$PY" -c 'import secrets;print(secrets.token_urlsafe(32))')"; done
-      echo "voice chat+speaker $("$PY" -c 'import secrets;print(secrets.token_urlsafe(32))')"
-    } > "$out"
-    grep -v '^#' "$out" > "$ETC/tokens"
+    (
+      umask 077
+      {
+        echo "# Sentient Core tokens — created $(date -Is). Give each person only their own line."
+        for u in "${PEOPLE[@]}"; do echo "$u chat $("$PY" -c 'import secrets;print(secrets.token_urlsafe(32))')"; done
+        echo "voice chat+speaker $("$PY" -c 'import secrets;print(secrets.token_urlsafe(32))')"
+      } > "$out"
+      grep -v '^#' "$out" > "$ETC/tokens"
+    )
     chown root:sc "$ETC/tokens"; chmod 0640 "$ETC/tokens"; chmod 0600 "$out"
     say "tokens written to $ETC/tokens; your copy is $out (root only)"
   fi

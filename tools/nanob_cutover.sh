@@ -68,14 +68,14 @@ guard() {
 # "port address unit" for every listening TCP socket; the unit comes from the
 # owning process's cgroup (docker containers show as docker-<id>.scope).
 listeners() {
-  local st rq sq local peer rest pid unit
-  while read -r st rq sq local peer rest; do
+  local laddr rest pid unit
+  while read -r _ _ _ laddr _ rest; do
     pid=$(grep -o 'pid=[0-9]*' <<<"$rest" | head -1 | cut -d= -f2)
     unit=-
     if [[ -n "$pid" && -r $PROC/$pid/cgroup ]]; then
       unit=$(sed -n 's#.*/\([^/]*\.\(service\|scope\)\)$#\1#p' "$PROC/$pid/cgroup" | tail -1)
     fi
-    printf '%s %s %s\n' "${local##*:}" "${local%:*}" "${unit:--}"
+    printf '%s %s %s\n' "${laddr##*:}" "${laddr%:*}" "${unit:--}"
   done < <(ss -Htlnp 2>/dev/null) | sort -n -u
 }
 old_listeners() { listeners | awk 'NR==FNR{old[$1]; next} ($3 in old)' <(printf '%s\n' "${OLD_UNITS[@]}") -; }
@@ -141,7 +141,12 @@ stop_old() {
 
   local present=()
   for u in "${OLD_UNITS[@]}"; do exists "$u" && present+=("$u"); done
-  (( ${#present[@]} )) || die "none of the old units exist; has the cutover already run? See: sudo bash $0 status"
+  if (( ${#present[@]} == 0 )); then
+    if systemctl is-active -q sc-core.service; then
+      die "the old stack is already gone and v3 is running: the cutover is done. Check it with: sudo bash $0 verify"
+    fi
+    die "none of the old units exist; has the cutover already run? See: sudo bash $0 status"
+  fi
 
   say "Will stop, disable and block"
   for u in "${present[@]}"; do
@@ -340,6 +345,7 @@ rest() {
     date > "$dir/INSTALLED"
   fi
   say "4/5 start the model server and the brain"
+  sync; echo 1 > /proc/sys/vm/drop_caches   # the downloads fill the page cache; Tegra needs it free for the model
   systemctl start sc-llm.service sc-core.service || die "systemctl start sc-llm sc-core failed"
   code=000
   for i in $(seq 1 180); do
@@ -348,7 +354,8 @@ rest() {
     restarts=$(systemctl show sc-llm.service -p NRestarts --value 2>/dev/null)
     if (( ${restarts:-0} >= 3 )); then
       journalctl -u sc-llm.service -n 60 --no-pager
-      die "sc-llm (the llama.cpp CUDA container) keeps failing to start ($restarts restarts); its log is above"
+      dmesg 2>/dev/null | grep -iE 'nvmap|out of memory|oom' | tail -8
+      die "sc-llm (the llama.cpp CUDA container) keeps failing to start ($restarts restarts); its log and any kernel memory errors are above"
     fi
     (( i % 12 == 0 )) && printf '  still loading (%d s, healthz %s)\n' $((i * 5)) "$code"
     sleep 5
@@ -371,10 +378,11 @@ rest() {
 
 verify() {
   guard
-  local dir u en act s fail=0 code i missing
+  local dir u en act s fail=0 code i missing removed=0
   dir=$(readlink -f "$STATE_ROOT/latest" 2>/dev/null) || die "no cutover state under $STATE_ROOT"
   say "After reboot: checks against $dir"
   while IFS=$'\t' read -r u en act; do
+    if ! exists "$u"; then ok "$u removed"; removed=$((removed + 1)); continue; fi
     s=$(systemctl is-active "$u"); en=$(systemctl is-enabled "$u" 2>/dev/null)
     if [[ "$en" == masked && "$s" != active ]]; then ok "$u blocked ($s)"; else warn "$u is $s / $en"; fail=1; fi
   done < "$dir/units.tsv"
@@ -385,8 +393,14 @@ verify() {
     sleep 5
   done
   if [[ "$code" == 200 ]]; then ok "v3 healthy"; else warn "v3 healthz $code after 5 min"; fail=1; fi
+  local n
   for u in "${V3_UNITS[@]}"; do
-    s=$(systemctl is-active "$u"); [[ "$s" == active ]] && ok "$u active" || { warn "$u is $s"; fail=1; }
+    s=$(systemctl is-active "$u")
+    if [[ "$s" == active ]]; then ok "$u active"; continue; fi
+    n=$(systemctl show "$u" -p NRestarts --value 2>/dev/null)
+    if (( ${n:-0} > 0 )); then warn "$u is $s and crash-looping ($n restarts): journalctl -u $u -n 40"
+    else warn "$u is $s"; fi
+    fail=1
   done
   while IFS=$'\t' read -r u s; do
     [[ "$s" == active ]] || continue
@@ -406,7 +420,11 @@ verify() {
   printf ' RAM available: %s MB\n' "$(mem_avail)"
   if (( fail )); then say "Result: FAIL (see the !! lines)"; exit 1; fi
   date -Is > "$dir/VERIFIED"
-  say "Result: PASS. The cutover holds across a reboot. Next: send this output to Claude for the delete step."
+  if (( removed == $(wc -l < "$dir/units.tsv") )); then
+    say "Result: PASS. v3 is running and the old stack is gone."
+  else
+    say "Result: PASS. The cutover holds across a reboot. Next: send this output to Claude for the delete step."
+  fi
 }
 
 rollback() {

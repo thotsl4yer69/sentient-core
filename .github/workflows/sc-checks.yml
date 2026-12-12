@@ -30,7 +30,7 @@ jobs:
       - name: Lint
         run: |
           python -m ruff check sc tests/sc tools/sc_acceptance.py
-          shellcheck -S warning deploy/v3/install.sh deploy/v3/make-cert.sh
+          shellcheck -S warning deploy/v3/install.sh deploy/v3/make-cert.sh tools/nanob_cutover.sh tools/cutover_preflight.sh
           bash -n deploy/v3/install.sh
       - name: Tests (sc)
         run: python -m pytest -q -rs tests/sc --ignore=tests/sc/test_voice_loop.py

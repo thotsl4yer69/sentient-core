@@ -44,8 +44,10 @@ done
 h "other ways the old stack can start"
 echo "default target: $(systemctl get-default 2>/dev/null)"
 systemctl list-timers --all --no-pager --no-legend 2>/dev/null | grep -Ei 'orin|athena|oracle|kiosk|sentient|airi' || echo "timers: none matching"
-ls -1 /home/*/.config/autostart /etc/xdg/autostart 2>/dev/null | grep -Ei 'orin|athena|kiosk|oracle|chrom|firefox|airi' || echo "autostart: none matching"
-ls -1 /home/*/.config/systemd/user/ 2>/dev/null | grep -Ei 'orin|athena|kiosk|oracle|airi' || echo "user units: none matching"
+find /home/*/.config/autostart /etc/xdg/autostart -maxdepth 1 -type f -printf '%p\n' 2>/dev/null \
+  | grep -Ei 'orin|athena|kiosk|oracle|chrom|firefox|airi' || echo "autostart: none matching"
+find /home/*/.config/systemd/user -maxdepth 1 -printf '%p\n' 2>/dev/null \
+  | grep -Ei 'orin|athena|kiosk|oracle|airi' || echo "user units: none matching"
 for u in $(ls /home 2>/dev/null) root; do
   n=$(crontab -l -u "$u" 2>/dev/null | grep -civE '^\s*#' ; true)
   m=$(crontab -l -u "$u" 2>/dev/null | grep -ciE 'orin|athena|oracle|kiosk|sentient' ; true)
