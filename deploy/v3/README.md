@@ -188,3 +188,32 @@ Breaking push: set `ntfy_url` to a self-hosted ntfy topic. Rollback:
 just goes unused). The feed database is `/var/lib/sc/feed.db`, separate from
 memory.
 
+
+On nano-desktop the feed is **off** (2026-12-13): KEEP in Home Assistant is the
+one dashboard there, and `tools/nanob_cutover.sh verify` fails if sc-feed is
+switched back on.
+
+## 10. Nightly backup of v3's own state
+
+`/var/lib/sc` (memory, feed) and `/etc/sc` (config, tokens) are not covered by
+`tools/orin_backup.py`. `sc-backup.timer` makes an age-encrypted copy every
+night at 03:40: SQLite online backups (integrity-checked, taken as the `sc`
+user so the live databases are never touched by root), `/etc/sc` and the sc
+unit files, with a SHA256SUMS manifest inside. The newest 14 are kept.
+
+```sh
+sudo install -m 755 deploy/v3/sc-backup.sh /usr/local/sbin/sc-backup
+sudo install -m 644 deploy/v3/units/sc-backup.service deploy/v3/units/sc-backup.timer /etc/systemd/system/
+age-keygen -y identity.txt | sudo tee /etc/sc/backup.recipients     # public key only; keep identity.txt off the Orin
+printf 'SC_BACKUP_DIR=/mnt/orin-ai/backups/sc-v3\nSC_BACKUP_REQUIRE_MOUNT=/mnt/orin-ai\n' | sudo tee /etc/sc/backup.env
+sudo systemctl daemon-reload && sudo systemctl enable --now sc-backup.timer
+sudo systemctl start sc-backup && journalctl -u sc-backup -n 3
+```
+
+Restore (on a machine holding the identity):
+```sh
+age -d -i identity.txt sc-<stamp>.tar.age | tar -x && (cd sc && sha256sum -c SHA256SUMS)
+sudo systemctl stop sc.target
+sudo cp -a sc/etc-sc/. /etc/sc/ && sudo install -o sc -g sc -m 600 sc/var-lib-sc/*.db /var/lib/sc/
+sudo rm -f /var/lib/sc/*.db-wal /var/lib/sc/*.db-shm && sudo systemctl start sc.target
+```

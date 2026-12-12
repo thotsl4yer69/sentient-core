@@ -33,9 +33,17 @@ OLD_UNITS=(orin-watchdog.timer orin-watchdog.service orin-kiosk.service orin-das
            coretana-console.service ollama.service voice-companion.service)
 # Kept. Each one that was running before "stop" must still be running after it.
 KEEP_UNITS=(gods-eye.service tempest.service iptv-fileserver.service mosquitto.service
-            redis-server.service docker.service orin-ha-cert-renew.timer)
-# orin-* units that are deliberately not part of the cutover.
-KEEP_ORIN=(orin-ha-cert-renew.timer orin-ha-cert-renew.service)
+            redis-server.service docker.service)
+# orin-* units that are deliberately not part of the cutover (none left).
+KEEP_ORIN=()
+# Kept through the cutover, retired after it on purpose: verify accepts them gone.
+# orin-ha-cert-renew only renewed the TLS cert of orin-dashboard (ATHENA's dashboard).
+RETIRED_KEEP=(orin-ha-cert-renew.timer orin-ha-cert-renew.service)
+# After the clean-up: KEEP in Home Assistant is the one dashboard, so v3's own feed app stays off,
+# and v3's state is backed up every night.
+ONE_DASHBOARD_OFF=(sc-feed.service)
+BACKUP_TIMER=sc-backup.timer
+BACKUP_DIR=${SC_BACKUP_DIR:-/mnt/orin-ai/backups/sc-v3}
 ATHENA_DBS=(/mnt/orin-ai/data/memory.db /mnt/orin-ai/data/explicit-memory-v1.sqlite3)
 CRON_OLD_RE='orin-(core|llm|oracle|voice|dashboard|kiosk|watchdog)|athena|oracle|kiosk|coretana|sentient|ollama|airi'
 CRON_KEEP_RE='iptv|m3u|playlist'
@@ -89,7 +97,7 @@ status() {
     printf '  %-28s %-10s %s\n' "$u" "$(systemctl is-active "$u")" "$(systemctl is-enabled "$u" 2>/dev/null)"
   done
   say "kept (unit, active, enabled)"
-  for u in "${KEEP_UNITS[@]}" orin-ha-cert-renew.service; do
+  for u in "${KEEP_UNITS[@]}"; do
     exists "$u" || continue
     printf '  %-28s %-10s %s\n' "$u" "$(systemctl is-active "$u")" "$(systemctl is-enabled "$u" 2>/dev/null)"
   done
@@ -404,8 +412,25 @@ verify() {
   done
   while IFS=$'\t' read -r u s; do
     [[ "$s" == active ]] || continue
+    if in_list "$u" "${RETIRED_KEEP[@]}" && ! exists "$u"; then ok "$u retired"; continue; fi
     systemctl is-active -q "$u" && ok "$u running" || { warn "$u is $(systemctl is-active "$u")"; fail=1; }
   done < "$dir/keep-before.tsv"
+  if [[ -f "$dir/CLEANED" ]]; then
+    for u in "${ONE_DASHBOARD_OFF[@]}"; do
+      exists "$u" || continue
+      if systemctl is-active -q "$u" || systemctl is-enabled -q "$u" 2>/dev/null; then
+        warn "$u is on: KEEP is the one dashboard (systemctl disable --now $u)"; fail=1
+      else ok "$u off (KEEP is the one dashboard)"; fi
+    done
+    local newest age_h
+    if systemctl is-active -q "$BACKUP_TIMER"; then ok "$BACKUP_TIMER active"; else warn "$BACKUP_TIMER is $(systemctl is-active "$BACKUP_TIMER")"; fail=1; fi
+    newest=$(ls -1t "$BACKUP_DIR"/sc-*.tar.age 2>/dev/null | head -1)
+    if [[ -n "$newest" ]]; then
+      age_h=$(( ($(date +%s) - $(stat -c %Y "$newest")) / 3600 ))
+      if (( age_h <= 48 )); then ok "v3 backup $(basename "$newest") (${age_h} h old)"
+      else warn "newest v3 backup is ${age_h} h old: journalctl -u sc-backup -n 20"; fail=1; fi
+    else warn "no v3 backup in $BACKUP_DIR yet: sudo systemctl start sc-backup"; fail=1; fi
+  fi
   missing=$(comm -23 "$dir/containers-before.txt" <(docker ps --format '{{.Names}}' 2>/dev/null | sort))
   [[ -z "$missing" ]] && ok "all containers running" || { warn "containers not running: $missing"; fail=1; }
   # Ports can change across a reboot, so compare which kept units listen at all.
