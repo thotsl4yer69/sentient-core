@@ -148,7 +148,7 @@ aplay -l 2>/dev/null | grep -E '^card' || echo "playback: none"
 have lsusb && lsusb | grep -viE 'root hub|hub$'
 
 h "internet (installer downloads)"
-for u in https://huggingface.co https://ghcr.io/v2/ https://pypi.org/simple/ https://github.com; do
+for u in https://huggingface.co https://ghcr.io/v2/ https://pypi.org/simple/pip/ https://github.com; do
   printf '%-30s %s\n' "$u" "$(curl -s -o /dev/null -m 8 -w '%{http_code}' "$u" 2>/dev/null || echo fail)"
 done
 

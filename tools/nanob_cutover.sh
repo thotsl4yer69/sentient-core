@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# Hard cutover on nano-desktop: ATHENA and ORACLE out, Sentient Core v3 in.
+#
+#   sudo bash tools/nanob_cutover.sh status     read-only: old stack, kept apps, ports, RAM
+#   sudo bash tools/nanob_cutover.sh stop       stop, disable and block the old stack (asks first)
+#   sudo bash tools/nanob_cutover.sh rollback   put the old stack back exactly as "stop" found it
+#   sudo bash tools/nanob_cutover.sh opt        bind-mount /opt/sc onto the NVMe for the v3 install
+#
+# Nothing here deletes anything. "stop" moves the old unit files and drop-ins into its
+# state folder, masks the units, comments out the old stack's cron lines (asking about
+# each one) and copies ATHENA's memory databases aside. "rollback" reverses all of it.
+# Deleting the old files is a separate, later step: after v3 passes its text test and
+# the Orin reboots clean.
+set -uo pipefail
+export LC_ALL=C
+
+EXPECT_HOST=nano-desktop
+EXPECT_ED25519=SHA256:rEYwxWX82BjQHaG1XtLrPa4DzojLq6tQgj1KSVFvVsA   # fleet FLEET_STATE_2026-12-11
+STATE_ROOT=${STATE_ROOT:-/mnt/orin-ai/cutover}
+SYSTEMD_ETC=${SYSTEMD_ETC:-/etc/systemd/system}
+FSTAB=${FSTAB:-/etc/fstab}
+PROC=${PROC:-/proc}                  # overridable for tests only
+TTY=${CUTOVER_TTY:-/dev/tty}         # answers come from the terminal, even when output is piped
+CRON_USERS=(nano root)
+
+# The old stack, in stop order: the watchdog first so it cannot restart anything.
+OLD_UNITS=(orin-watchdog.timer orin-watchdog.service orin-kiosk.service orin-dashboard.service
+           orin-voice.service orin-oracle.service orin-core.service orin-llm.service
+           coretana-console.service ollama.service voice-companion.service)
+# Kept. Each one that was running before "stop" must still be running after it.
+KEEP_UNITS=(gods-eye.service tempest.service iptv-fileserver.service mosquitto.service
+            redis-server.service docker.service orin-ha-cert-renew.timer)
+# orin-* units that are deliberately not part of the cutover.
+KEEP_ORIN=(orin-ha-cert-renew.timer orin-ha-cert-renew.service)
+ATHENA_DBS=(/mnt/orin-ai/data/memory.db /mnt/orin-ai/data/explicit-memory-v1.sqlite3)
+CRON_OLD_RE='orin-(core|llm|oracle|voice|dashboard|kiosk|watchdog)|athena|oracle|kiosk|coretana|sentient|ollama|airi'
+CRON_KEEP_RE='iptv|m3u|playlist'
+OPT_SRC=/mnt/orin-ai/sc-opt
+OPT_LINE="$OPT_SRC /opt/sc none bind,nofail,x-systemd.requires-mounts-for=/mnt/orin-ai 0 0"
+
+say()  { printf '\n== %s\n' "$*"; }
+ok()   { printf ' OK  %s\n' "$*"; }
+warn() { printf ' !!  %s\n' "$*"; }
+die()  { printf 'STOP %s\n' "$*"; exit 1; }
+ask()  { printf '%s ' "$1"; ANSWER=""; read -r ANSWER <&9 || true; printf '  -> %s\n' "${ANSWER:-<enter>}"; }
+in_list() { local x=$1; shift; local y; for y in "$@"; do [[ "$x" == "$y" ]] && return 0; done; return 1; }
+exists() { local s; s=$(systemctl show "$1" -p LoadState --value 2>/dev/null); [[ -n "$s" && "$s" != not-found ]]; }
+mem_avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+
+guard() {
+  (( EUID == 0 )) || die "run with sudo"
+  local host fp
+  host=$(hostname)
+  fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}')
+  [[ "$host" == "$EXPECT_HOST" && "$fp" == "$EXPECT_ED25519" ]] \
+    || die "this is not the recorded nano-desktop (host=$host ed25519=$fp). Nothing was changed."
+}
+
+# "port address unit" for every listening TCP socket; the unit comes from the
+# owning process's cgroup (docker containers show as docker-<id>.scope).
+listeners() {
+  local st rq sq local peer rest pid unit
+  while read -r st rq sq local peer rest; do
+    pid=$(grep -o 'pid=[0-9]*' <<<"$rest" | head -1 | cut -d= -f2)
+    unit=-
+    if [[ -n "$pid" && -r $PROC/$pid/cgroup ]]; then
+      unit=$(sed -n 's#.*/\([^/]*\.\(service\|scope\)\)$#\1#p' "$PROC/$pid/cgroup" | tail -1)
+    fi
+    printf '%s %s %s\n' "${local##*:}" "${local%:*}" "${unit:--}"
+  done < <(ss -Htlnp 2>/dev/null) | sort -n -u
+}
+old_listeners() { listeners | awk 'NR==FNR{old[$1]; next} ($3 in old)' <(printf '%s\n' "${OLD_UNITS[@]}") -; }
+
+status() {
+  guard
+  say "old stack (unit, active, enabled)"
+  local u
+  for u in "${OLD_UNITS[@]}"; do
+    exists "$u" || continue
+    printf '  %-28s %-10s %s\n' "$u" "$(systemctl is-active "$u")" "$(systemctl is-enabled "$u" 2>/dev/null)"
+  done
+  say "kept (unit, active, enabled)"
+  for u in "${KEEP_UNITS[@]}" orin-ha-cert-renew.service; do
+    exists "$u" || continue
+    printf '  %-28s %-10s %s\n' "$u" "$(systemctl is-active "$u")" "$(systemctl is-enabled "$u" 2>/dev/null)"
+  done
+  say "listening ports (port, address, unit)"
+  listeners | sed 's/^/  /'
+  say "docker containers running"
+  docker ps --format '  {{.Names}} {{.Status}}' 2>/dev/null
+  say "RAM available: $(mem_avail) MB"
+  [[ -L "$STATE_ROOT/latest" ]] && say "last cutover state: $(readlink -f "$STATE_ROOT/latest")"
+  return 0
+}
+
+stop_old() {
+  guard
+  local stamp dir u k o deps
+  stamp=$(date +%Y%m%d-%H%M%S)
+  dir="$STATE_ROOT/$stamp"
+  mkdir -p "$dir/units" "$dir/athena-memory" || die "cannot create $dir"
+  chmod 700 "$STATE_ROOT" "$dir"
+  exec > >(tee -a "$dir/stop.log") 2>&1
+  say "Cutover stop, $stamp (log: $dir/stop.log)"
+
+  say "Checks (nothing changes until you confirm)"
+  local unknown=()
+  while read -r u _; do
+    [[ -z "$u" ]] && continue
+    in_list "$u" "${OLD_UNITS[@]}" || in_list "$u" "${KEEP_ORIN[@]}" || unknown+=("$u")
+  done < <(systemctl list-unit-files --no-pager --no-legend 'orin-*' 2>/dev/null)
+  (( ${#unknown[@]} == 0 )) || die "orin-* units on neither list: ${unknown[*]}. Tell Claude which side they belong on. Nothing was changed."
+  ok "every orin-* unit is classified"
+
+  for k in "${KEEP_UNITS[@]}"; do
+    exists "$k" || continue
+    deps=" $(systemctl show "$k" -p Requires -p Requisite -p BindsTo -p PartOf --value 2>/dev/null | tr '\n' ' ') "
+    for o in "${OLD_UNITS[@]}"; do
+      [[ "$deps" == *" $o "* ]] && die "$k depends on $o, so stopping $o would stop $k too. Nothing was changed."
+    done
+  done
+  ok "no kept app depends on the old stack"
+
+  local p8088
+  p8088=$(listeners | awk '$1 == 8088 {print $3; exit}')
+  if [[ -n "$p8088" ]] && in_list "$p8088" "${OLD_UNITS[@]}"; then
+    die "port 8088 (the IPTV playlist) belongs to $p8088, which is being stopped. Nothing was changed."
+  fi
+  local m3u_before
+  m3u_before=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
+  ok "IPTV playlist: served by ${p8088:-nothing} (HTTP ${m3u_before:-none})"
+
+  local present=()
+  for u in "${OLD_UNITS[@]}"; do exists "$u" && present+=("$u"); done
+  (( ${#present[@]} )) || die "none of the old units exist; has the cutover already run? See: sudo bash $0 status"
+
+  say "Will stop, disable and block"
+  for u in "${present[@]}"; do
+    printf '  %-28s %-10s %s\n' "$u" "$(systemctl is-active "$u")" "$(systemctl is-enabled "$u" 2>/dev/null)"
+  done
+  printf '  ports that go away with them:\n'
+  old_listeners | sed 's/^/    /'
+  local peers
+  peers=$(old_listeners | awk '{print $1}' | while read -r port; do
+            ss -Htn state established "sport = :$port" 2>/dev/null | awk -v p="$port" '{print "    :" p " <- " $4}'
+          done | sort -u)
+  if [[ -n "$peers" ]]; then
+    printf '  connected to those ports right now (these clients lose them):\n%s\n' "$peers"
+  else
+    printf '  nothing is connected to those ports right now\n'
+  fi
+
+  say "Cron lines that mention the old stack (asked one by one)"
+  declare -A cron_drop=()
+  local user n line def
+  for user in "${CRON_USERS[@]}"; do
+    crontab -l -u "$user" >/dev/null 2>&1 || continue
+    n=0
+    while IFS= read -r line; do
+      n=$((n + 1))
+      [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+      grep -qiE "$CRON_OLD_RE" <<<"$line" || continue
+      if grep -qiE "$CRON_KEEP_RE" <<<"$line"; then def=n; else def=y; fi
+      printf '  %s line %d: %s\n' "$user" "$n" "$line"
+      if [[ $def == y ]]; then ask "    comment it out? [Y/n]"; [[ "${ANSWER,,}" == n* ]] || cron_drop[$user]+=" $n"
+      else ask "    comment it out? (looks like IPTV) [y/N]"; [[ "${ANSWER,,}" == y* ]] && cron_drop[$user]+=" $n"; fi
+    done < <(crontab -l -u "$user" 2>/dev/null)
+  done
+  [[ ${#cron_drop[@]} -eq 0 ]] && printf '  none chosen\n'
+
+  printf '\n'
+  ask "Type cutover to go ahead (anything else stops here, nothing changed):"
+  [[ "$ANSWER" == cutover ]] || die "not confirmed. Nothing was changed."
+
+  say "Recording the current state in $dir"
+  systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' | sort > "$dir/running-before.txt"
+  docker ps --format '{{.Names}}' 2>/dev/null | sort > "$dir/containers-before.txt"
+  listeners > "$dir/listeners-before.txt"
+  mem_avail > "$dir/mem-before.txt"
+  : > "$dir/units.tsv"
+  for u in "${present[@]}"; do
+    printf '%s\t%s\t%s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null)" "$(systemctl is-active "$u")" >> "$dir/units.tsv"
+  done
+  for k in "${KEEP_UNITS[@]}"; do
+    exists "$k" && printf '%s\t%s\n' "$k" "$(systemctl is-active "$k")" >> "$dir/keep-before.tsv"
+  done
+  for user in "${CRON_USERS[@]}"; do
+    if crontab -l -u "$user" > "$dir/cron.$user.before" 2>/dev/null; then :; else rm -f "$dir/cron.$user.before"; fi
+  done
+  ok "state recorded"
+
+  say "Stopping the old stack"
+  for u in "${present[@]}"; do
+    systemctl stop "$u" 2>&1 | sed 's/^/  /'
+    systemctl disable "$u" 2>&1 | grep -v -e 'Removed' -e 'no installation config' -e '^$' | sed 's/^/  /'
+    printf '  stopped and disabled %s\n' "$u"
+  done
+  for u in "${present[@]}"; do
+    local f="$SYSTEMD_ETC/$u"
+    if [[ -L "$f" && "$(readlink "$f")" == /dev/null ]]; then :
+    elif [[ -e "$f" || -L "$f" ]]; then mv "$f" "$dir/units/" && printf '  moved %s\n' "$f"; fi
+    if [[ -d "$f.d" ]]; then mv "$f.d" "$dir/units/" && printf '  moved %s.d\n' "$f"; fi
+  done
+  systemctl daemon-reload
+  for u in "${present[@]}"; do
+    systemctl mask "$u" >/dev/null 2>&1 && printf '  masked %s\n' "$u" || warn "could not mask $u"
+  done
+  systemctl reset-failed >/dev/null 2>&1 || true
+
+  for user in "${!cron_drop[@]}"; do
+    awk -v drop="${cron_drop[$user]} " -v tag="#cutover-$stamp# " \
+      'BEGIN{n=split(drop, a, " "); for(i=1;i<=n;i++) d[a[i]]=1} {print ((NR in d) ? tag $0 : $0)}' \
+      "$dir/cron.$user.before" > "$dir/cron.$user.after"
+    crontab -u "$user" "$dir/cron.$user.after" && printf '  cron %s: commented out lines%s\n' "$user" "${cron_drop[$user]}"
+  done
+
+  local db sfx
+  for db in "${ATHENA_DBS[@]}"; do
+    for sfx in "" -wal -shm; do [[ -f "$db$sfx" ]] && cp -a "$db$sfx" "$dir/athena-memory/"; done
+  done
+  ok "ATHENA's memory databases copied to $dir/athena-memory"
+  ln -sfn "$stamp" "$STATE_ROOT/latest"
+
+  say "Waiting 65 s (past one watchdog interval) to check nothing restarts the old stack"
+  sleep 65
+  local fail=0 s
+  for u in "${present[@]}"; do
+    s=$(systemctl is-active "$u")
+    [[ "$s" == active || "$s" == activating || "$s" == reloading ]] && { warn "$u is $s again"; fail=1; }
+  done
+  if [[ -n "$(old_listeners)" ]]; then warn "the old stack still holds ports:"; old_listeners | sed 's/^/    /'; fail=1; fi
+  (( fail )) || ok "old stack stopped and still down after 65 s"
+
+  while IFS=$'\t' read -r k s; do
+    [[ "$s" == active ]] || continue
+    if systemctl is-active -q "$k"; then ok "$k still running"; else warn "$k was running and is now $(systemctl is-active "$k")"; fail=1; fi
+  done < "$dir/keep-before.tsv"
+  local missing
+  missing=$(comm -23 "$dir/containers-before.txt" <(docker ps --format '{{.Names}}' 2>/dev/null | sort))
+  if [[ -n "$missing" ]]; then warn "containers no longer running: $missing"; fail=1; else ok "all containers still running"; fi
+  local gone
+  gone=$(comm -23 <(awk 'NR==FNR{old[$1]; next} !($3 in old){print $1}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
+                  <(listeners | awk '{print $1}' | sort -u))
+  if [[ -n "$gone" ]]; then warn "ports of kept apps no longer listening: $(tr '\n' ' ' <<<"$gone")"; fail=1; else ok "every kept port still listening"; fi
+  if [[ "$m3u_before" == 200 ]]; then
+    s=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
+    if [[ "$s" == 200 ]]; then ok "IPTV playlist still served"; else warn "IPTV playlist now returns HTTP $s"; fail=1; fi
+  fi
+  printf ' RAM available: %s MB before, %s MB now\n' "$(cat "$dir/mem-before.txt")" "$(mem_avail)"
+
+  if (( fail )); then
+    printf '\nSomething above is wrong. Put the old stack back with:\n  sudo bash %s rollback\nLog: %s/stop.log\n' "$0" "$dir"
+    exit 1
+  fi
+  printf '\nOld stack is off and blocked; nothing was deleted. Undo any time with:\n  sudo bash %s rollback\nNext: sudo bash %s opt\nLog: %s/stop.log\n' "$0" "$0" "$dir"
+}
+
+rollback() {
+  guard
+  local dir
+  dir=$(readlink -f "$STATE_ROOT/latest" 2>/dev/null) || die "no cutover state under $STATE_ROOT"
+  [[ -f "$dir/units.tsv" ]] || die "$dir has no units.tsv; nothing to roll back"
+  [[ -f "$dir/ROLLED_BACK" ]] && die "$dir was already rolled back"
+  exec > >(tee -a "$dir/rollback.log") 2>&1
+  say "Rollback of $dir"
+  ask "Type rollback to put the old stack back:"
+  [[ "$ANSWER" == rollback ]] || die "not confirmed. Nothing was changed."
+
+  local u en act f user
+  while IFS=$'\t' read -r u en act; do systemctl unmask "$u" >/dev/null 2>&1 || true; done < "$dir/units.tsv"
+  for f in "$dir/units/"*; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    if [[ -e "$SYSTEMD_ETC/$(basename "$f")" ]]; then warn "$SYSTEMD_ETC/$(basename "$f") exists; left $f where it is"
+    else mv "$f" "$SYSTEMD_ETC/" && printf '  restored %s\n' "$SYSTEMD_ETC/$(basename "$f")"; fi
+  done
+  systemctl daemon-reload
+  while IFS=$'\t' read -r u en act; do
+    [[ "$en" == enabled ]] && systemctl enable "$u" >/dev/null 2>&1 && printf '  enabled %s\n' "$u"
+  done < "$dir/units.tsv"
+  local order=()
+  while IFS=$'\t' read -r u en act; do [[ "$act" == active ]] && order=("$u" "${order[@]}"); done < "$dir/units.tsv"
+  for u in "${order[@]}"; do systemctl start "$u" && printf '  started %s\n' "$u" || warn "could not start $u"; done
+
+  for user in "${CRON_USERS[@]}"; do
+    [[ -f "$dir/cron.$user.after" ]] || continue
+    if ! diff -q <(crontab -l -u "$user" 2>/dev/null) "$dir/cron.$user.after" >/dev/null; then
+      warn "$user's crontab changed since the cutover; restoring it anyway would undo that"
+      ask "    restore $user's crontab from before the cutover? [y/N]"
+      [[ "${ANSWER,,}" == y* ]] || continue
+    fi
+    crontab -u "$user" "$dir/cron.$user.before" && printf '  restored crontab for %s\n' "$user"
+  done
+  date > "$dir/ROLLED_BACK"
+  sleep 5
+  say "Old stack now"
+  while IFS=$'\t' read -r u en act; do printf '  %-28s %s (was %s)\n' "$u" "$(systemctl is-active "$u")" "$act"; done < "$dir/units.tsv"
+}
+
+opt() {
+  guard
+  mountpoint -q /mnt/orin-ai || die "/mnt/orin-ai is not mounted"
+  if mountpoint -q /opt/sc; then ok "/opt/sc is already mounted:"; findmnt /opt/sc; df -h /opt/sc; return 0; fi
+  if [[ -d /opt/sc && -n "$(ls -A /opt/sc 2>/dev/null)" ]]; then
+    die "/opt/sc exists, has files and is not a mount. Look at it before changing anything."
+  fi
+  say "Will put /opt/sc on the NVMe"
+  printf '  mkdir %s /opt/sc /mnt/orin-ai/tmp /mnt/orin-ai/cache/pip\n  add to %s:\n    %s\n  mount /opt/sc\n' "$OPT_SRC" "$FSTAB" "$OPT_LINE"
+  ask "Type opt to go ahead:"
+  [[ "$ANSWER" == opt ]] || die "not confirmed. Nothing was changed."
+  local stamp backup
+  stamp=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$STATE_ROOT" && chmod 700 "$STATE_ROOT"
+  backup="$STATE_ROOT/fstab.before-opt-$stamp"
+  cp -a "$FSTAB" "$backup" || die "cannot back up $FSTAB"
+  mkdir -p "$OPT_SRC" /opt/sc /mnt/orin-ai/tmp /mnt/orin-ai/cache/pip
+  grep -qE '[[:space:]]/opt/sc[[:space:]]' "$FSTAB" || printf '%s\n' "$OPT_LINE" >> "$FSTAB"
+  if [[ "$(diff "$backup" "$FSTAB" | grep -c '^>')" -gt 1 ]]; then
+    cp -a "$backup" "$FSTAB"; die "unexpected fstab change; restored $FSTAB"
+  fi
+  systemctl daemon-reload
+  if ! mount /opt/sc; then
+    cp -a "$backup" "$FSTAB"; systemctl daemon-reload
+    die "mount /opt/sc failed; $FSTAB restored from $backup"
+  fi
+  local src
+  src=$(findmnt -n -o SOURCE /opt/sc)
+  [[ "$src" == *"$(findmnt -n -o SOURCE /mnt/orin-ai)"* ]] || warn "/opt/sc source is $src; expected the NVMe"
+  ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"
+  df -h /opt/sc
+  printf '\nNext, from ~/sc-v3 (dry run first):\n'
+  printf '  sudo env TMPDIR=/mnt/orin-ai/tmp PIP_CACHE_DIR=/mnt/orin-ai/cache/pip deploy/v3/install.sh --users jack,partner --voice --dry-run\n'
+}
+
+case "${1:-}" in
+  stop|rollback|opt) exec 9<"$TTY" || die "cannot read answers from $TTY" ;;&
+  status) status ;;
+  stop) stop_old ;;
+  rollback) rollback ;;
+  opt) opt ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac
