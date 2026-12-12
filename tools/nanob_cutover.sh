@@ -433,10 +433,15 @@ verify() {
   fi
   missing=$(comm -23 "$dir/containers-before.txt" <(docker ps --format '{{.Names}}' 2>/dev/null | sort))
   [[ -z "$missing" ]] && ok "all containers running" || { warn "containers not running: $missing"; fail=1; }
-  # Ports can change across a reboot, so compare which kept units listen at all.
-  missing=$(comm -23 \
-    <(awk 'NR==FNR{old[$1]; next} !($3 in old) && $3 != "-" {print $3}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
-    <(listeners | awk '{print $3}' | sort -u))
+  # Ports can change across a reboot, so compare which kept units listen at all. Some only bind
+  # once the WiFi is up (tailscaled bound ~10 s after the v3 check passed), so allow 2 minutes.
+  for i in $(seq 1 24); do
+    missing=$(comm -23 \
+      <(awk 'NR==FNR{old[$1]; next} !($3 in old) && $3 != "-" {print $3}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
+      <(listeners | awk '{print $3}' | sort -u))
+    [[ -z "$missing" ]] && break
+    sleep 5
+  done
   [[ -z "$missing" ]] && ok "every kept app is listening" || { warn "no longer listening: $(tr '\n' ' ' <<<"$missing")"; fail=1; }
   code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
   [[ "$code" == 200 ]] && ok "IPTV playlist served" || { warn "IPTV playlist HTTP $code"; fail=1; }
