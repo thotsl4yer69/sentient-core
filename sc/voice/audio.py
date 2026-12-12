@@ -70,6 +70,7 @@ class Capture:
         self.reconnects = 0
         self._proc: asyncio.subprocess.Process | None = None
         self._stopping = False
+        self._missing_logged = False
 
     async def stop(self) -> None:
         self._stopping = True
@@ -88,6 +89,11 @@ class Capture:
                 if self.device is not None:
                     logger.warning("capture device matching %r disappeared", self.match)
                     self.device = None
+                elif not self._missing_logged:
+                    # Without this, a mic that was never plugged in looks like a quiet room.
+                    logger.warning("no capture device matching %r (is the USB sound card plugged in?); "
+                                   "waiting for it", self.match)
+                self._missing_logged = True
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 3.0)
                 continue
@@ -101,6 +107,7 @@ class Capture:
                 else:
                     logger.info("capture on %s", device)
             self.device = device
+            self._missing_logged = False
             backoff = 0.5
             zero_since: float | None = None
             assert self._proc.stdout is not None

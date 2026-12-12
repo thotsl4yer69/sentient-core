@@ -99,7 +99,7 @@ async def test_capture_recovers_after_device_loss(fake_alsa):
     assert int((fake_alsa / "runs").read_text()) >= 3
 
 
-async def test_capture_waits_for_device_to_return(fake_alsa):
+async def test_capture_waits_for_device_to_return(fake_alsa, caplog):
     cards = Path(audio.CARDS)
     cards.write_text(CARDS.split(" 1 [")[0])  # USB cards unplugged
 
@@ -114,6 +114,8 @@ async def test_capture_waits_for_device_to_return(fake_alsa):
     await cap.stop()
     await task
     assert cap.device == "plughw:CARD=S3,DEV=0"
+    missing = [r for r in caplog.records if "no capture device matching" in r.getMessage()]
+    assert len(missing) == 1, "a never-plugged mic must be logged once, not every poll"
 
 
 async def test_capture_flags_digital_silence(fake_alsa):
