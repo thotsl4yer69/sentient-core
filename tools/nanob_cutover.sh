@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Hard cutover on nano-desktop: ATHENA and ORACLE out, Sentient Core v3 in.
 #
+#   sudo bash tools/nanob_cutover.sh go         everything below in one run: stop (asks first), then
+#                                               opt, install, start and the B1 text test in the
+#                                               background, then enable v3 at boot
+#   sudo bash tools/nanob_cutover.sh verify     after the reboot: old stack down, v3 and kept apps up
 #   sudo bash tools/nanob_cutover.sh status     read-only: old stack, kept apps, ports, RAM
 #   sudo bash tools/nanob_cutover.sh stop       stop, disable and block the old stack (asks first)
 #   sudo bash tools/nanob_cutover.sh rollback   put the old stack back exactly as "stop" found it
@@ -37,11 +41,16 @@ CRON_OLD_RE='orin-(core|llm|oracle|voice|dashboard|kiosk|watchdog)|athena|oracle
 CRON_KEEP_RE='iptv|m3u|playlist'
 OPT_SRC=/mnt/orin-ai/sc-opt
 OPT_LINE="$OPT_SRC /opt/sc none bind,nofail,x-systemd.requires-mounts-for=/mnt/orin-ai 0 0"
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SC_USERS=jack
+V3_UNITS=(sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service)
+GO=0
+RESULT_FILE=""
 
 say()  { printf '\n== %s\n' "$*"; }
 ok()   { printf ' OK  %s\n' "$*"; }
 warn() { printf ' !!  %s\n' "$*"; }
-die()  { printf 'STOP %s\n' "$*"; exit 1; }
+die()  { printf 'STOP %s\n' "$*"; [[ -n "$RESULT_FILE" ]] && printf 'FAIL %s\n' "$*" > "$RESULT_FILE"; exit 1; }
 ask()  { printf '%s ' "$1"; ANSWER=""; read -r ANSWER <&9 || true; printf '  -> %s\n' "${ANSWER:-<enter>}"; }
 in_list() { local x=$1; shift; local y; for y in "$@"; do [[ "$x" == "$y" ]] && return 0; done; return 1; }
 exists() { local s; s=$(systemctl show "$1" -p LoadState --value 2>/dev/null); [[ -n "$s" && "$s" != not-found ]]; }
@@ -238,10 +247,12 @@ stop_old() {
   local missing
   missing=$(comm -23 "$dir/containers-before.txt" <(docker ps --format '{{.Names}}' 2>/dev/null | sort))
   if [[ -n "$missing" ]]; then warn "containers no longer running: $missing"; fail=1; else ok "all containers still running"; fi
+  # Compare which kept units listen, not exact ports: some (tailscaled) use changing ports.
   local gone
-  gone=$(comm -23 <(awk 'NR==FNR{old[$1]; next} !($3 in old){print $1}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
-                  <(listeners | awk '{print $1}' | sort -u))
-  if [[ -n "$gone" ]]; then warn "ports of kept apps no longer listening: $(tr '\n' ' ' <<<"$gone")"; fail=1; else ok "every kept port still listening"; fi
+  gone=$(comm -23 \
+    <(awk 'NR==FNR{old[$1]; next} !($3 in old) && $3 != "-" {print $3}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
+    <(listeners | awk '{print $3}' | sort -u))
+  if [[ -n "$gone" ]]; then warn "kept apps no longer listening: $(tr '\n' ' ' <<<"$gone")"; fail=1; else ok "every kept app still listening"; fi
   if [[ "$m3u_before" == 200 ]]; then
     s=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
     if [[ "$s" == 200 ]]; then ok "IPTV playlist still served"; else warn "IPTV playlist now returns HTTP $s"; fail=1; fi
@@ -252,7 +263,150 @@ stop_old() {
     printf '\nSomething above is wrong. Put the old stack back with:\n  sudo bash %s rollback\nLog: %s/stop.log\n' "$0" "$dir"
     exit 1
   fi
-  printf '\nOld stack is off and blocked; nothing was deleted. Undo any time with:\n  sudo bash %s rollback\nNext: sudo bash %s opt\nLog: %s/stop.log\n' "$0" "$0" "$dir"
+  if (( GO )); then
+    printf '\nOld stack is off and blocked; nothing was deleted. Undo any time with: sudo bash %s rollback\n' "$0"
+  else
+    printf '\nOld stack is off and blocked; nothing was deleted. Undo any time with:\n  sudo bash %s rollback\nNext: sudo bash %s opt\nLog: %s/stop.log\n' "$0" "$0" "$dir"
+  fi
+}
+
+# True when the latest "stop" is still in force: every unit it stopped is masked.
+stopped_already() {
+  local d u en act
+  d=$(readlink -f "$STATE_ROOT/latest" 2>/dev/null) || return 1
+  [[ -f "$d/units.tsv" && ! -f "$d/ROLLED_BACK" ]] || return 1
+  while IFS=$'\t' read -r u en act; do
+    [[ "$(systemctl is-enabled "$u" 2>/dev/null)" == masked ]] || return 1
+  done < "$d/units.tsv"
+}
+
+go() {
+  guard
+  local dir unit tailpid result
+  if stopped_already; then
+    ok "the old stack is already stopped ($(readlink -f "$STATE_ROOT/latest")); carrying on"
+  else
+    exec 8>&1 7>&2
+    GO=1
+    stop_old
+    exec 1>&8 2>&7 8>&- 7>&-
+  fi
+  dir=$(readlink -f "$STATE_ROOT/latest")
+  unit="sc-cutover-$(date +%H%M%S)"
+  rm -f "$dir/RESULT"
+  : >> "$dir/install.log"
+  local from
+  from=$(stat -c %s "$dir/install.log")
+  say "Installing and testing v3 in the background as $unit (20-40 min: image, model, whisper build)"
+  printf '  If SSH drops, it keeps going. Reconnect and watch with:\n    sudo tail -f %s/install.log\n' "$dir"
+  systemd-run --unit "$unit" --collect --quiet --working-directory="$REPO" \
+    --setenv=HOME=/root --setenv=STATE_ROOT="$STATE_ROOT" \
+    --setenv=TMPDIR=/mnt/orin-ai/tmp --setenv=PIP_CACHE_DIR=/mnt/orin-ai/cache/pip \
+    /bin/bash "$REPO/tools/nanob_cutover.sh" _rest || die "could not start $unit"
+  tail -c +$((from + 1)) -f "$dir/install.log" &
+  tailpid=$!
+  sleep 2
+  while [[ "$(systemctl show "$unit" -p ActiveState --value 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]; do sleep 5; done
+  sleep 1
+  kill "$tailpid" 2>/dev/null; wait "$tailpid" 2>/dev/null
+  result=$(cat "$dir/RESULT" 2>/dev/null || echo "FAIL no result written; see $dir/install.log")
+  say "Result: $result"
+  if [[ "$result" == PASS* ]]; then
+    printf 'v3 is installed, passed the text test and starts at boot.\nNext: sudo reboot, then: cd ~/sc-v3 && sudo bash tools/nanob_cutover.sh verify\n'
+  else
+    printf 'v3 is not ready; the old stack stays stopped. Send %s/install.log to Claude.\n' "$dir"
+    printf 'Run "go" again after a fix (it resumes), or put ATHENA back: sudo bash %s rollback\n' "$0"
+    exit 1
+  fi
+}
+
+# The unattended half of "go", run by systemd-run so an SSH drop cannot kill it.
+rest() {
+  guard
+  local dir code i restarts
+  dir=$(readlink -f "$STATE_ROOT/latest") || exit 1
+  RESULT_FILE="$dir/RESULT"
+  exec >>"$dir/install.log" 2>&1
+  say "v3 install run started $(date -Is)"
+  say "1/5 /opt/sc on the NVMe"
+  opt_apply
+  if [[ -f "$dir/INSTALLED" && -x /opt/sc/venv/bin/python ]]; then
+    say "2-3/5 v3 already installed by an earlier run ($(cat "$dir/INSTALLED")); skipping"
+  else
+    say "2/5 install v3: dry run"
+    bash "$REPO/deploy/v3/install.sh" --users "$SC_USERS" --voice --dry-run || die "the installer's dry run refused (see above)"
+    say "3/5 install v3"
+    bash "$REPO/deploy/v3/install.sh" --users "$SC_USERS" --voice || die "the install failed (see above)"
+    date > "$dir/INSTALLED"
+  fi
+  say "4/5 start the model server and the brain"
+  systemctl start sc-llm.service sc-core.service || die "systemctl start sc-llm sc-core failed"
+  code=000
+  for i in $(seq 1 180); do
+    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8770/healthz 2>/dev/null || true)
+    [[ "$code" == 200 ]] && break
+    restarts=$(systemctl show sc-llm.service -p NRestarts --value 2>/dev/null)
+    if (( ${restarts:-0} >= 3 )); then
+      journalctl -u sc-llm.service -n 60 --no-pager
+      die "sc-llm (the llama.cpp CUDA container) keeps failing to start ($restarts restarts); its log is above"
+    fi
+    (( i % 12 == 0 )) && printf '  still loading (%d s, healthz %s)\n' $((i * 5)) "$code"
+    sleep 5
+  done
+  if [[ "$code" != 200 ]]; then
+    journalctl -u sc-llm.service -n 40 --no-pager
+    journalctl -u sc-core.service -n 40 --no-pager
+    die "v3 did not report healthy within 15 minutes (healthz $code); logs above"
+  fi
+  ok "v3 healthy"
+  say "5/5 text test (B1: 10 turns, context, first token <= 2 s, reply <= 10 s)"
+  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --report "$dir/sc-acceptance.jsonl" text \
+    || die "the B1 text test failed (numbers above)"
+  say "enable v3 at boot"
+  systemctl enable "${V3_UNITS[@]}" 2>&1 | sed 's/^/  /'
+  systemctl start sc.target
+  ok "sc.target enabled; sc-voice waits quietly until a USB speakerphone appears"
+  printf 'PASS %s\n' "$(date -Is)" > "$RESULT_FILE"
+}
+
+verify() {
+  guard
+  local dir u en act s fail=0 code i missing
+  dir=$(readlink -f "$STATE_ROOT/latest" 2>/dev/null) || die "no cutover state under $STATE_ROOT"
+  say "After reboot: checks against $dir"
+  while IFS=$'\t' read -r u en act; do
+    s=$(systemctl is-active "$u"); en=$(systemctl is-enabled "$u" 2>/dev/null)
+    if [[ "$en" == masked && "$s" != active ]]; then ok "$u blocked ($s)"; else warn "$u is $s / $en"; fail=1; fi
+  done < "$dir/units.tsv"
+  code=000
+  for i in $(seq 1 60); do
+    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8770/healthz 2>/dev/null || true)
+    [[ "$code" == 200 ]] && break
+    sleep 5
+  done
+  if [[ "$code" == 200 ]]; then ok "v3 healthy"; else warn "v3 healthz $code after 5 min"; fail=1; fi
+  for u in "${V3_UNITS[@]}"; do
+    s=$(systemctl is-active "$u"); [[ "$s" == active ]] && ok "$u active" || { warn "$u is $s"; fail=1; }
+  done
+  while IFS=$'\t' read -r u s; do
+    [[ "$s" == active ]] || continue
+    systemctl is-active -q "$u" && ok "$u running" || { warn "$u is $(systemctl is-active "$u")"; fail=1; }
+  done < "$dir/keep-before.tsv"
+  missing=$(comm -23 "$dir/containers-before.txt" <(docker ps --format '{{.Names}}' 2>/dev/null | sort))
+  [[ -z "$missing" ]] && ok "all containers running" || { warn "containers not running: $missing"; fail=1; }
+  # Ports can change across a reboot, so compare which kept units listen at all.
+  missing=$(comm -23 \
+    <(awk 'NR==FNR{old[$1]; next} !($3 in old) && $3 != "-" {print $3}' <(printf '%s\n' "${OLD_UNITS[@]}") "$dir/listeners-before.txt" | sort -u) \
+    <(listeners | awk '{print $3}' | sort -u))
+  [[ -z "$missing" ]] && ok "every kept app is listening" || { warn "no longer listening: $(tr '\n' ' ' <<<"$missing")"; fail=1; }
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
+  [[ "$code" == 200 ]] && ok "IPTV playlist served" || { warn "IPTV playlist HTTP $code"; fail=1; }
+  say "text test after reboot"
+  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --report "$dir/sc-acceptance.jsonl" text || fail=1
+  printf ' RAM available: %s MB\n' "$(mem_avail)"
+  if (( fail )); then say "Result: FAIL (see the !! lines)"; exit 1; fi
+  date -Is > "$dir/VERIFIED"
+  say "Result: PASS. The cutover holds across a reboot. Next: send this output to Claude for the delete step."
 }
 
 rollback() {
@@ -307,6 +461,18 @@ opt() {
   printf '  mkdir %s /opt/sc /mnt/orin-ai/tmp /mnt/orin-ai/cache/pip\n  add to %s:\n    %s\n  mount /opt/sc\n' "$OPT_SRC" "$FSTAB" "$OPT_LINE"
   ask "Type opt to go ahead:"
   [[ "$ANSWER" == opt ]] || die "not confirmed. Nothing was changed."
+  opt_apply
+  printf '\nNext, from ~/sc-v3 (dry run first):\n'
+  printf '  sudo env TMPDIR=/mnt/orin-ai/tmp PIP_CACHE_DIR=/mnt/orin-ai/cache/pip deploy/v3/install.sh --users %s --voice --dry-run\n' "$SC_USERS"
+}
+
+opt_apply() {
+  mountpoint -q /mnt/orin-ai || die "/mnt/orin-ai is not mounted"
+  mkdir -p /mnt/orin-ai/tmp /mnt/orin-ai/cache/pip
+  if mountpoint -q /opt/sc; then ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"; return 0; fi
+  if [[ -d /opt/sc && -n "$(ls -A /opt/sc 2>/dev/null)" ]]; then
+    die "/opt/sc exists, has files and is not a mount. Look at it before changing anything."
+  fi
   local stamp backup
   stamp=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$STATE_ROOT" && chmod 700 "$STATE_ROOT"
@@ -327,15 +493,16 @@ opt() {
   [[ "$src" == *"$(findmnt -n -o SOURCE /mnt/orin-ai)"* ]] || warn "/opt/sc source is $src; expected the NVMe"
   ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"
   df -h /opt/sc
-  printf '\nNext, from ~/sc-v3 (dry run first):\n'
-  printf '  sudo env TMPDIR=/mnt/orin-ai/tmp PIP_CACHE_DIR=/mnt/orin-ai/cache/pip deploy/v3/install.sh --users jack,partner --voice --dry-run\n'
 }
 
 case "${1:-}" in
-  stop|rollback|opt) exec 9<"$TTY" || die "cannot read answers from $TTY" ;;&
+  go|stop|rollback|opt) exec 9<"$TTY" || die "cannot read answers from $TTY" ;;&
+  go) go ;;
+  _rest) rest ;;
+  verify) verify ;;
   status) status ;;
   stop) stop_old ;;
   rollback) rollback ;;
   opt) opt ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
 esac
