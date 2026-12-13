@@ -106,7 +106,7 @@ class Catalog:
 
 
 def _aliases(item: Item) -> list[str]:
-    n = norm(re.sub(r"^\s*KEEP\s*:\s*", "", item.name, flags=re.I))
+    n = norm(re.sub(r"^\s*KEEP\s*:\s*", "", item.name, flags=re.IGNORECASE))
     words = n.split()
     while len(words) > 1 and words[-1] == words[-2]:  # "mami minutes tv tv"
         words.pop()

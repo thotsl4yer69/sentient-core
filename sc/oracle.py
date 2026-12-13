@@ -191,7 +191,7 @@ class Oracle:
             text, reveal = clean(str(out.get("text", ""))), clean(str(out.get("reveal", "")))[:24].upper()
             if not text:
                 raise RuntimeError("empty answer")
-        except Exception as exc:  # the ball must get something back
+        except Exception as exc:  # noqa: BLE001 - any failure: the ball must still get an answer
             log.warning("request %s: sc-core did not answer (%s); fallback answer", req.id, exc)
             text, reveal = random.choice(FALLBACK_FORTUNES if req.mode == "fortune" else FALLBACK_ANSWERS)
             source = "fallback"

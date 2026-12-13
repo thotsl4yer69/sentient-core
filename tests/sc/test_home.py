@@ -186,5 +186,5 @@ async def test_turn_runs_the_command_and_tells_the_model(tmp_path, encoder, toke
     assert "control the house through KEEP" in sent[0]["content"]
     assert store.stats()["memories"] == 0  # a command is not remembered as a fact
     # The log keeps the person's words, not the note.
-    assert [m.content for m in store.history(store.open_session(["jack"], idle_s=1800), 4)][0] == "movie mode"
+    assert next(m.content for m in store.history(store.open_session(["jack"], idle_s=1800), 4)) == "movie mode"
     store.close()

@@ -42,9 +42,9 @@ import subprocess
 import sys
 import threading
 import uuid
+from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as email_policy
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
