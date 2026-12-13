@@ -498,10 +498,33 @@ rollback() {
   while IFS=$'\t' read -r u en act; do printf '  %-28s %s (was %s)\n' "$u" "$(systemctl is-active "$u")" "$act"; done < "$dir/units.tsv"
 }
 
+# /opt/sc must be the bind mount of $OPT_SRC on the NVMe that holds /mnt/orin-ai: same device
+# (MAJ:MIN), and that subdirectory as its root. Anything else (another disk, another directory,
+# a tmpfs) is refused: v3 would install onto, or run from, the wrong place.
+opt_mount_ok() {
+  local nvme_dev want_root got_dev got_root
+  nvme_dev=$(findmnt -n -o SOURCE /mnt/orin-ai 2>/dev/null)
+  [[ "$nvme_dev" == /dev/nvme* ]] || { warn "/mnt/orin-ai is on ${nvme_dev:-nothing}, not an NVMe device"; return 1; }
+  want_root=${OPT_SRC#/mnt/orin-ai}
+  [[ "$want_root" != "$OPT_SRC" ]] || { warn "OPT_SRC $OPT_SRC is not under /mnt/orin-ai"; return 1; }
+  local nvme_majmin
+  nvme_majmin=$(findmnt -n -o MAJ:MIN /mnt/orin-ai | tr -d '[:space:]')
+  got_dev=$(findmnt -n -o MAJ:MIN /opt/sc 2>/dev/null | tr -d '[:space:]')
+  got_root=$(findmnt -n -o FSROOT /opt/sc 2>/dev/null)
+  if [[ "$got_dev" != "$nvme_majmin" || "$got_root" != "$want_root" ]]; then
+    warn "/opt/sc is $(findmnt -n -o SOURCE /opt/sc 2>/dev/null) (device ${got_dev:-?}, root ${got_root:-?});" \
+         "expected $OPT_SRC on $nvme_dev (device $nvme_majmin, root $want_root)"
+    return 1
+  fi
+}
+
 opt() {
   guard
   mountpoint -q /mnt/orin-ai || die "/mnt/orin-ai is not mounted"
-  if mountpoint -q /opt/sc; then ok "/opt/sc is already mounted:"; findmnt /opt/sc; df -h /opt/sc; return 0; fi
+  if mountpoint -q /opt/sc; then
+    opt_mount_ok || die "/opt/sc is mounted from somewhere else. Nothing was changed."
+    ok "/opt/sc is already mounted from $OPT_SRC:"; findmnt /opt/sc; df -h /opt/sc; return 0
+  fi
   if [[ -d /opt/sc && -n "$(ls -A /opt/sc 2>/dev/null)" ]]; then
     die "/opt/sc exists, has files and is not a mount. Look at it before changing anything."
   fi
@@ -517,9 +540,17 @@ opt() {
 opt_apply() {
   mountpoint -q /mnt/orin-ai || die "/mnt/orin-ai is not mounted"
   mkdir -p /mnt/orin-ai/tmp /mnt/orin-ai/cache/pip
-  if mountpoint -q /opt/sc; then ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"; return 0; fi
+  if mountpoint -q /opt/sc; then
+    opt_mount_ok || die "/opt/sc is mounted from somewhere else. Nothing was changed."
+    ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"; return 0
+  fi
   if [[ -d /opt/sc && -n "$(ls -A /opt/sc 2>/dev/null)" ]]; then
     die "/opt/sc exists, has files and is not a mount. Look at it before changing anything."
+  fi
+  local existing
+  existing=$(awk '$2 == "/opt/sc" && $1 !~ /^#/' "$FSTAB")
+  if [[ -n "$existing" && "$(awk '{print $1}' <<<"$existing")" != "$OPT_SRC" ]]; then
+    die "$FSTAB already mounts /opt/sc from somewhere else: $existing. Nothing was changed."
   fi
   local stamp backup
   stamp=$(date +%Y%m%d-%H%M%S)
@@ -536,9 +567,10 @@ opt_apply() {
     cp -a "$backup" "$FSTAB"; systemctl daemon-reload
     die "mount /opt/sc failed; $FSTAB restored from $backup"
   fi
-  local src
-  src=$(findmnt -n -o SOURCE /opt/sc)
-  [[ "$src" == *"$(findmnt -n -o SOURCE /mnt/orin-ai)"* ]] || warn "/opt/sc source is $src; expected the NVMe"
+  if ! opt_mount_ok; then
+    umount /opt/sc; cp -a "$backup" "$FSTAB"; systemctl daemon-reload
+    die "/opt/sc did not come up from $OPT_SRC on the NVMe; unmounted it and restored $FSTAB from $backup"
+  fi
   ok "/opt/sc is on $(findmnt -n -o SOURCE /opt/sc)"
   df -h /opt/sc
 }
