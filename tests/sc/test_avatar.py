@@ -12,7 +12,7 @@ from typing import ClassVar
 
 import pytest
 
-from sc.avatar.server import Config, load_token, make_server
+from sc.avatar.server import Config, clean_chat, load_token, make_server
 
 TOKEN = "t" * 40
 
@@ -205,3 +205,39 @@ def test_load_token_picks_the_users_chat_line(tmp_path):
     assert load_token(f, "jack") == "j" * 40
     with pytest.raises(LookupError):
         load_token(f, "partner")
+
+
+AIRI_TURN = ("[2026-12-13 18:58] Hello! Please introduce yourself?\n[Context]\n"
+             "- system:airi-runtime-prompt: Streaming control tokens use the exact `<|NAME payload|>` form.\n"
+             "- minecraft: no bot")
+
+
+def test_airi_wrapping_is_removed_before_sc_core():
+    raw = json.dumps({"model": "cortana", "stream": True, "messages": [
+        {"role": "system", "content": "Your name is AIRI..."},
+        {"role": "user", "content": "[2026-12-13 18:50] What time is it?"},
+        {"role": "assistant", "content": '<|ACT {"emotion": "happy"}|> It is ten to seven. <|DELAY:1|>'},
+        {"role": "user", "content": [{"type": "text", "text": AIRI_TURN}]},
+    ]}).encode()
+    body = json.loads(clean_chat(raw))
+    assert body["stream"] is True and body["model"] == "cortana"
+    assert body["messages"] == [
+        {"role": "user", "content": "What time is it?"},
+        {"role": "assistant", "content": "It is ten to seven."},
+        {"role": "user", "content": "Hello! Please introduce yourself?"},
+    ]
+    # A malformed tag (the model once wrote '<|ACT {...}>') is removed too.
+    body = json.loads(clean_chat(json.dumps({"messages": [
+        {"role": "assistant", "content": '<|ACT {"emotion": "neutral"}> I am Cortana.'},
+        {"role": "user", "content": "Hi?"}]}).encode()))
+    assert body["messages"][0]["content"] == "I am Cortana."
+    assert clean_chat(b"not json") == b"not json"
+
+
+def test_the_proxy_sends_sc_core_only_the_words(avatar):
+    body = json.dumps({"stream": False, "messages": [{"role": "system", "content": "AIRI"},
+                                                     {"role": "user", "content": AIRI_TURN}]}).encode()
+    resp, _ = avatar("POST", "/airi/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+    assert resp.status == 200
+    sent = json.loads(FakeCore.seen[-1][3])
+    assert sent["messages"] == [{"role": "user", "content": "Hello! Please introduce yourself?"}]

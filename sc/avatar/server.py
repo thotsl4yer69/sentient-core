@@ -57,6 +57,12 @@ TYPES = {
 INSECURE_REDIRECT = re.compile(
     r"(?:<!-- Orin candidate needs HTTPS[^>]*-->\s*)?<script>\s*if \(!window\.isSecureContext\)[^<]*</script>\s*")
 FALLBACK_MODEL = "cortana"
+# AIRI wraps each user turn as "[YYYY-MM-DD HH:MM] text\n[Context]\n- source: ..." where the context
+# carries AIRI's own runtime prompt (its <|ACT {...}|> emotion tokens, emoji rules). sc-core has its
+# own persona and memory: it gets the person's words only, and AIRI's control tokens never reach it.
+STAMP = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
+CONTEXT = "\n[Context]\n"
+CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,40 @@ class Config:
     core_port: int = 8770
     user: str = "jack"
     voice: str = "alba"
+
+
+def human_text(text: str, role: str) -> str:
+    """What the person said (user) or the reply's words (assistant), without AIRI's wrapping."""
+    if role == "user":
+        cut = text.find(CONTEXT)
+        if cut >= 0:
+            text = text[:cut]
+        text = STAMP.sub("", text, count=1)
+    return CONTROL.sub("", text).strip()
+
+
+def clean_chat(raw: bytes) -> bytes:
+    """AIRI's chat request as sc-core should see it: no system prompt, plain turns."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return raw  # sc-core answers bad JSON itself
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        return raw
+    messages = []
+    for m in body["messages"]:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        if not isinstance(content, str):
+            continue
+        text = human_text(content, m["role"])
+        if text:
+            messages.append({"role": m["role"], "content": text})
+    body["messages"] = messages
+    return json.dumps(body).encode()
 
 
 def load_token(path: Path, user: str) -> str:
@@ -235,6 +275,8 @@ class Handler(BaseHTTPRequestHandler):
         if (method, endpoint) not in PROXIED:
             self._error(404, "not_found", f"{method} /v1/{endpoint} is not available to the avatar.")
             return
+        if endpoint == "chat/completions":
+            body = clean_chat(body)
         self._proxy(method, "/v1/" + endpoint, body)
 
     def _proxy(self, method: str, path: str, body: bytes) -> None:
