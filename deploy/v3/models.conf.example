@@ -1,5 +1,15 @@
-# Models sc-llm can serve, one loaded at a time (sc-model lists and switches them).
-# Copy to /etc/sc/models.conf. Columns: ID  FILE (in /opt/sc/models)  CONTEXT  LABEL...
-# A file bigger than SC_LLM_MEMORY in /etc/sc/llm.env is refused; one that loads but can't answer is rolled back.
-gemma4-e2b       gemma-4-E2B_q4_0-it.gguf                               4096  Gemma 4 E2B, the default
-huihui-qwen3-4b  Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf  4096  Qwen3 4B Instruct 2507, abliterated (Huihui)
+# Models sc-llm can serve, one loaded at a time (sc-model lists and switches them; the LABEL is what
+# Home Assistant's model picker shows). Copy to /etc/sc/models.conf.
+# Columns: ID  FILE (in /opt/sc/models)  CONTEXT  LABEL...
+# A file bigger than SC_LLM_MEMORY in /etc/sc/llm.env is refused; one that loads but can't answer is
+# rolled back. A line whose file isn't there (yet) is listed as MISSING and not offered by the picker.
+# The 3B models are the previous build's files, byte for byte (Ollama registry blobs by sha256;
+# nanob-cutover/fetch_models.sh).
+gemma4-e2b         gemma-4-E2B_q4_0-it.gguf                               4096  Gemma 4 E2B (default)
+huihui-qwen3-4b    Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf  4096  Qwen3 4B abliterated (Huihui)
+qwen25-3b          qwen2.5-3b-instruct-q4_k_m.gguf                        4096  Qwen2.5 3B
+qwen25-coder-3b    qwen2.5-coder-3b-instruct-q4_k_m.gguf                  4096  Qwen2.5 Coder 3B
+llama32-3b         llama-3.2-3b-instruct-q4_k_m.gguf                      4096  Llama 3.2 3B
+granite42-3b       granite-4.2-3b-q4_k_m.gguf                             4096  Granite 4.2 3B
+qwen3-4b-thinking  qwen3-4b-q4_k_m.gguf                                   4096  Qwen3 4B
+starcoder2-3b      starcoder2-3b-q4_0.gguf                                4096  StarCoder2 3B (code completion, not chat)

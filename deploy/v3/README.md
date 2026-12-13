@@ -23,6 +23,9 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
   imported with `sc.migrate --athena-*` (section 5).
 - Kept on the Orin: Gods Eye, T3MP3ST, IPTV playlist, media containers, mosquitto, redis.
   KEEP in Home Assistant is the one dashboard, so `sc-feed` is off.
+- Rebuilt from the previous build, 2026-12-13: the AIRI 3D avatar with lip sync on any browser at
+  home, `http://192.168.1.160:8780/` (section 13); the previous build's models, one at a time
+  (section 11); a model picker in KEEP (section 14).
 - `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
 
 Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
@@ -149,6 +152,9 @@ Every result is appended to `sc-acceptance.jsonl`; paste it into `campaign/LOG.m
 
 ## 7. AIRI
 
+On nano-desktop AIRI is served by the Orin itself and needs none of this: see section 13.
+The steps below are for an AIRI running elsewhere that talks to sc-core directly.
+
 AIRI → Settings → Providers → Chat → **OpenAI Compatible**:
 
 * Base URL: `http://127.0.0.1:8770/v1` only when the browser or AIRI app runs on
@@ -265,8 +271,11 @@ sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.c
 sudo sc-model                     # list, * = loaded
 sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
 ```
-nano-desktop: `gemma4-e2b` (default) and `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated).
-A switch takes 15-60 s, during which the assistant can't answer.
+nano-desktop: `gemma4-e2b` (default), `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
+the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
+and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
+build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
+which the assistant can't answer. Home Assistant can switch too (section 14).
 
 ## 12. Speech for AIRI's avatar (`/v1/audio/speech`)
 
@@ -278,3 +287,44 @@ tts_voice = "/opt/sc/models/piper/en_GB-alba-medium.onnx"
 ```
 In AIRI: Settings → Providers → Speech → OpenAI Compatible, same base URL and token as chat.
 Any requested format is answered with WAV (`pcm` gives raw 16-bit). Same token scopes as chat.
+
+## 13. The avatar: AIRI with lip sync on any browser at home (`sc-avatar`)
+
+`sc-avatar` serves the previous build's AIRI web build (VRM avatar "AIRI Neon Siren", wLipSync lip
+sync) on plain HTTP, port 8780, and passes its chat and speech to sc-core on loopback with one
+person's token (`SC_AVATAR_USER`, default `jack`; the avatar then shares that person's memory).
+The page never holds a token, and only chat, speech and the model list are reachable through it.
+```sh
+# the AIRI build: from the 2026-12-09 backup, airi/apps/stage-web/dist (built for the path /airi/)
+sudo install -d /opt/sc/airi && sudo tar -xzf airi-dist.tgz -C /opt/sc/airi
+sudo deploy/v3/install.sh --avatar          # sc-avatar.service; needs tts_voice (section 12)
+```
+Open `http://<orin>:8780/` (it goes to `/airi/`). First visit in a browser: AIRI is set to sc-core
+for chat and speech and to the Neon Siren VRM; AIRI's own settings work as usual after that.
+
+Plain HTTP makes the page an insecure context, where browsers hide the AudioWorklet that AIRI's
+lip sync runs in, Web Locks, `crypto.subtle` and the microphone. `sc/avatar/shim.js` runs the
+lip-sync worklet on the page instead and fills in the others, so the avatar talks with a moving
+mouth in Chrome, Edge, Firefox and Safari. The microphone stays off over HTTP: type, or talk to
+the Orin's speakerphone (sc-voice). AIRI adds a time stamp and its own prompt to every message;
+sc-avatar passes sc-core the words only, so sc-core's persona and memory stay as they are.
+VRM files are large (14 MB gzipped): the first load takes a while over WiFi, then the browser
+keeps them.
+
+## 14. Model picker in Home Assistant (`sc-model-picker`)
+
+`select.orin_model` in Home Assistant lists the models in `/etc/sc/models.conf` whose file is
+present; choosing one runs `sc-model use` (section 11). `sensor.orin_model_status` says
+`Ready`, `Switching to ...` or why a switch failed. It goes over MQTT discovery: the Orin's
+mosquitto, then its bridge to Home Assistant's broker. Add these to the bridge's connection
+(nano-desktop: `/etc/mosquitto/conf.d/ha-bridge.conf`) and restart mosquitto:
+```
+topic sc/state/# out 1
+topic sc/cmd/# in 1
+topic homeassistant/select/sc_orin/# out 1
+topic homeassistant/sensor/sc_orin/# out 1
+```
+```sh
+sudo deploy/v3/install.sh --model-picker    # MQTT user sc-model (/etc/sc/model-picker.env), the unit
+```
+

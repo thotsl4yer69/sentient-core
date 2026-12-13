@@ -6,10 +6,12 @@
 #   sudo deploy/v3/install.sh --users jack,partner --enable
 #   sudo deploy/v3/install.sh --users jack --voice      # also speech: STT, TTS, wake word
 #   sudo deploy/v3/install.sh --feed                    # also sc-feed (news + AI timeline PWA)
+#   sudo deploy/v3/install.sh --avatar --model-picker   # also the AIRI avatar (:8780), HA model picker
 #   sudo deploy/v3/install.sh --wheelhouse /path/wheelhouse ...   # offline
 #
 # Idempotent. Never stops, disables or edits any sentient-* or orin-* unit,
-# Ollama, mosquitto or Redis. Existing /etc/sc files are kept, not overwritten.
+# Ollama, mosquitto or Redis (--model-picker only adds an MQTT user to mosquitto's
+# password file). Existing /etc/sc files are kept, not overwritten.
 # Take a backup first (tools/orin_backup.py) — see deploy/v3/README.md.
 set -Eeuo pipefail
 
@@ -27,7 +29,7 @@ MODEL_REPO_DEFAULT="google/gemma-4-E2B-it-qat-q4_0-gguf"
 MODEL_FILE_DEFAULT="gemma-4-E2B_q4_0-it.gguf"
 MODEL_SEARCH=(/mnt/orin-ai/hf-cache /root/.cache/huggingface /opt/sc/models)
 
-DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0; FEED=0
+DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0; FEED=0; AVATAR=0; PICKER=0
 # whisper.cpp pinned to the commit tested with this release
 WHISPER_REPO="https://github.com/ggml-org/whisper.cpp"
 WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
@@ -46,7 +48,7 @@ VOICE_MODELS=(
 )
 IMAGE="$IMAGE_DEFAULT"; MODEL_REPO="$MODEL_REPO_DEFAULT"; MODEL_FILE="$MODEL_FILE_DEFAULT"
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; cat <<'EOF'
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; cat <<'EOF'
 Options:
   --users a,b        people who get chat tokens (lowercase); required on first install
   --enable           enable and start sc.target after installing
@@ -56,6 +58,8 @@ Options:
   --model-repo R --model-file F   GGUF to use (default Gemma 4 E2B QAT q4_0)
   --voice            also install speech: whisper.cpp (built for CUDA), Piper, wake word
   --feed             also install sc-feed: news + AI timeline on :8771, posts written in sc-core's background lane
+  --avatar           also sc-avatar: the AIRI avatar on :8780 for any browser at home (AIRI build in /opt/sc/airi)
+  --model-picker     also sc-model-picker: the model as a Home Assistant select over MQTT (needs mosquitto)
   --skip-model --skip-image       don't fetch the model / container
   --allow-non-jetson              test on a non-Jetson host (no CUDA container)
 EOF
@@ -67,6 +71,8 @@ while [[ $# -gt 0 ]]; do
     --enable) ENABLE=1 ;;
     --voice) VOICE=1 ;;
     --feed) FEED=1 ;;
+    --avatar) AVATAR=1 ;;
+    --model-picker) PICKER=1 ;;
     --users) USERS=${2:?}; shift ;;
     --wheelhouse) WHEELHOUSE=${2:?}; shift ;;
     --image) IMAGE=${2:?}; shift ;;
@@ -140,6 +146,7 @@ port_owner() {
 command -v ss >/dev/null || warn "ss not found (iproute2); port ownership checks are coarse"
 PORTS=(8770 18080)
 (( FEED )) && PORTS+=(8771)
+(( AVATAR )) && PORTS+=(8780)
 for port in "${PORTS[@]}"; do
   owner=$(port_owner "$port")
   if [[ -n "$owner" ]]; then
@@ -150,6 +157,9 @@ for port in "${PORTS[@]}"; do
       continue
     fi
     if [[ "$port" == 8771 ]] && systemctl is-active -q sc-feed.service 2>/dev/null; then
+      continue
+    fi
+    if [[ "$port" == 8780 ]] && systemctl is-active -q sc-avatar.service 2>/dev/null; then
       continue
     fi
     (( ENABLE )) && die "port $port is already used by $owner. Stop that deliberately first (e.g. the legacy sentient-jetson-llm container), then re-run."
@@ -380,10 +390,53 @@ if (( FEED )); then
   fi
 fi
 
+# ── avatar (optional) ───────────────────────────────────────────────────
+if (( AVATAR )); then
+  run "$PREFIX/venv/bin/python" -c "import sc.avatar.server"
+  [[ -f "$PREFIX/airi/index.html" ]] \
+    || warn "no AIRI build in $PREFIX/airi: sc-avatar won't start until it is there (README section 13)"
+  awk '$1=="jack" && $2 ~ /chat/ {found=1} END{exit !found}' "$ETC/tokens" 2>/dev/null \
+    || warn "sc-avatar talks as 'jack' (SC_AVATAR_USER in sc-avatar.service): no 'jack chat' token in $ETC/tokens"
+  grep -q '^tts_voice' "$ETC/sc.toml" 2>/dev/null \
+    || warn "tts_voice is not set in $ETC/sc.toml: the avatar will chat but not speak (README section 12)"
+fi
+
+# ── model picker (optional) ─────────────────────────────────────────────
+if (( PICKER )); then
+  run "$PREFIX/venv/bin/python" -c "import sc.modelpicker, paho.mqtt.client"
+  [[ -x /usr/local/sbin/sc-model ]] || run install -m 0755 "$REPO/deploy/v3/sc-model.sh" /usr/local/sbin/sc-model
+  if [[ ! -f "$ETC/models.conf" ]]; then
+    run install -m 0640 -o root -g sc "$REPO/deploy/v3/models.conf.example" "$ETC/models.conf"
+  fi
+  command -v mosquitto_passwd >/dev/null || die "--model-picker needs mosquitto (mosquitto_passwd not found)"
+  if [[ ! -f "$ETC/model-picker.env" ]]; then
+    PASSWD_FILE=/etc/mosquitto/passwd
+    if (( DRY )); then
+      run write "$ETC/model-picker.env" "+ MQTT user sc-model in $PASSWD_FILE"
+    else
+      pw=$("$PY" -c 'import secrets;print(secrets.token_urlsafe(24))')
+      owner=""; [[ -f "$PASSWD_FILE" ]] && owner=$(stat -c '%u:%g %a' "$PASSWD_FILE")
+      [[ -f "$PASSWD_FILE" ]] || { install -m 0640 -o root -g mosquitto /dev/null "$PASSWD_FILE"; owner=""; }
+      mosquitto_passwd -b "$PASSWD_FILE" sc-model "$pw"
+      # mosquitto_passwd may rewrite the file as root 0600; mosquitto must still read it.
+      if [[ -n "$owner" ]]; then chown "${owner% *}" "$PASSWD_FILE"; chmod "${owner#* }" "$PASSWD_FILE"; fi
+      (umask 077; printf 'SC_MQTT_HOST=127.0.0.1\nSC_MQTT_PORT=1883\nSC_MQTT_USER=sc-model\nSC_MQTT_PASSWORD=%s\n' "$pw" \
+        > "$ETC/model-picker.env")
+      unset pw
+      systemctl reload mosquitto.service 2>/dev/null || systemctl restart mosquitto.service
+      say "MQTT user sc-model added; its login is in $ETC/model-picker.env (root only)"
+    fi
+  fi
+  say "Home Assistant sees the picker through mosquitto's bridge to its broker. The bridge must carry:"
+  say "  topic sc/state/# out 1 | topic sc/cmd/# in 1 | topic homeassistant/select/sc_orin/# out 1 | topic homeassistant/sensor/sc_orin/# out 1"
+fi
+
 # ── systemd ─────────────────────────────────────────────────────────────
 UNITS=(sc.target sc-llm.service sc-core.service)
 (( VOICE )) && UNITS+=(sc-stt.service sc-voice.service)
 (( FEED )) && UNITS+=(sc-feed.service)
+(( AVATAR )) && UNITS+=(sc-avatar.service)
+(( PICKER )) && UNITS+=(sc-model-picker.service)
 for unit in "${UNITS[@]}"; do
   run install -m 0644 "$REPO/deploy/v3/units/$unit" "$UNIT_DIR/$unit"
 done
