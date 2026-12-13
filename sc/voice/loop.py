@@ -8,7 +8,11 @@ window without the wake word → ``idle``.
   wake-word detector (for barge-in), never VAD; after playback the mic is
   ignored for ``playback_guard_ms`` and both detectors are reset.
 * Barge-in: the wake word during ``thinking``/``speaking`` stops playback,
-  cancels the sc-core turn and starts listening.
+  cancels the sc-core turn and starts listening. While Cortana speaks a
+  sentence containing her own wake phrase ("... Hey Jarvis."), and for
+  ``self_wake_tail_ms`` after it, the detector is not fed and is reset before
+  it listens again: otherwise her own voice barges in on her (seen in CI with
+  the reply fed back into the mic).
 * Failures always produce speech: STT down, sc-core down, empty transcript
   (silently back to idle — no reply to noise).
 """
@@ -20,6 +24,7 @@ import collections
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field
@@ -38,6 +43,18 @@ logger = logging.getLogger("sc.voice")
 
 FRAME_S = 0.08
 PREROLL_FRAMES = 4  # 320 ms kept before speech start (VAD trigger)
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+def wake_phrase_of(model: str) -> str:
+    """The words a wake-word model listens for: "hey_jarvis" and
+    "/opt/.../hey_jarvis_v0.1.onnx" both give "hey jarvis"."""
+    stem = Path(model).stem if model.endswith((".onnx", ".tflite")) else model
+    words = [w for w in _norm(stem.replace("_", " ").replace("-", " ")).split() if not re.fullmatch(r"v?\d+", w)]
+    return " ".join(words)
 
 
 async def _reap(task: asyncio.Task | None) -> None:
@@ -121,6 +138,10 @@ class VoiceLoop:
         self._listen_started = 0.0
         self._listen_deadline = 0.0
         self._guard_until = 0.0
+        self._wake_phrase = wake_phrase_of(settings.wake_model) if wake is not None else ""
+        self._self_wake = False          # a sentence with the wake phrase is playing
+        self._self_wake_until = 0.0      # ...and its echo/detector lag runs until then
+        self._wake_muted = False         # frames were withheld: reset before listening again
         self._turn_task: asyncio.Task | None = None
         self._current: TurnRecord | None = None
         self._background: set[asyncio.Task] = set()
@@ -185,12 +206,12 @@ class VoiceLoop:
         if now < self._guard_until:
             return
         if self.state in ("thinking", "speaking"):
-            if self.wake and self.wake.detected(frame):
+            if self._wake_heard(frame, now):
                 await self._barge_in(now)
             return
         if self.state == "idle":
             if self.s.trigger == "wake":
-                if self.wake.detected(frame):  # type: ignore[union-attr]
+                if self._wake_heard(frame, now):
                     logger.info("wake word heard")
                     self.wake.reset()  # type: ignore[union-attr]
                     self._start_listening(now, window_s=self.s.no_speech_timeout_s, include_preroll=False)
@@ -212,6 +233,21 @@ class VoiceLoop:
                 self._turn_task = asyncio.create_task(self._turn(pcm, now))
             elif not self.endpoint.heard_speech and now >= self._listen_deadline:
                 self._go_idle()
+
+    def says_wake_phrase(self, text: str) -> bool:
+        return bool(self._wake_phrase) and f" {self._wake_phrase} " in f" {_norm(text)} "
+
+    def _wake_heard(self, frame: np.ndarray, now: float) -> bool:
+        """The wake detector, except while Cortana's own wake phrase can reach it."""
+        if self.wake is None:
+            return False
+        if self._self_wake or now < self._self_wake_until:
+            self._wake_muted = True
+            return False
+        if self._wake_muted:
+            self._wake_muted = False
+            self.wake.reset()
+        return self.wake.detected(frame)
 
     async def _barge_in(self, now: float) -> None:
         """Never waits on the audio path: a slow network call here would stop
@@ -251,7 +287,16 @@ class VoiceLoop:
         if rec.first_audio_s is None:
             rec.first_audio_s = self.clock() - rec.end_of_speech
             self._set("speaking")
-        return await self.sink.play(pcm, self.tts.rate)
+        own_wake = self.says_wake_phrase(text)
+        if own_wake:
+            logger.info("reply says the wake phrase; barge-in paused for this sentence")
+            self._self_wake = True
+        try:
+            return await self.sink.play(pcm, self.tts.rate)
+        finally:
+            if own_wake:
+                self._self_wake = False
+                self._self_wake_until = self.clock() + self.s.self_wake_tail_ms / 1000.0
 
     async def _turn(self, pcm: np.ndarray, end_of_speech: float) -> None:
         rec = TurnRecord(end_of_speech=end_of_speech)

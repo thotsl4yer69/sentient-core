@@ -46,6 +46,7 @@ class VoiceSettings:
     no_speech_timeout_s: float = 5.0
     follow_up_s: float = 6.0              # listen again without the wake word after a reply
     playback_guard_ms: int = 350          # ignore the mic this long after playback ends
+    self_wake_tail_ms: int = 1500         # after Cortana says her own wake phrase, ignore the detector this long
 
     # Speech services
     stt_url: str = "http://127.0.0.1:18081"
