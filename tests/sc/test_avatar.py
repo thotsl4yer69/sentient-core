@@ -1,0 +1,206 @@
+"""sc-avatar: static AIRI build, shim injection, and the narrow proxy to sc-core."""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from sc.avatar.server import Config, load_token, make_server
+
+TOKEN = "t" * 40
+
+
+class FakeCore(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen: list[tuple[str, str, str | None, bytes]] = []
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-SC-Turn-Id", "turn-1")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        FakeCore.seen.append(("GET", self.path, self.headers.get("Authorization"), b""))
+        self._reply(200, json.dumps({"data": [{"id": "cortana"}]}).encode(), "application/json")
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        FakeCore.seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+        if self.path == "/v1/audio/speech":
+            self._reply(200, b"RIFF....WAVE", "audio/wav")
+        elif json.loads(body).get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("X-SC-Turn-Id", "turn-1")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for piece in ("Hel", "lo"):
+                self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": piece}}]}).encode() + b"\n\n")
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.close_connection = True
+        else:
+            self._reply(200, json.dumps({"choices": [{"message": {"content": "Hello"}}]}).encode(), "application/json")
+
+
+def _serve(server) -> threading.Thread:
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return t
+
+
+@pytest.fixture
+def avatar(tmp_path: Path):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text(
+        "<!doctype html><html><head>\n<!-- Orin candidate needs HTTPS for Web Locks and microphone permissions. -->\n"
+        "<script>if (!window.isSecureContext) location.replace('/chat' + location.hash);</script>\n"
+        "<title>AIRI</title></head><body></body></html>", encoding="utf-8")
+    (dist / "assets" / "app-abc123.js").write_text("console.log('app')\n" * 50, encoding="utf-8")
+    (dist / "assets" / "app-abc123.js.gz").write_bytes(gzip.compress((dist / "assets" / "app-abc123.js").read_bytes()))
+    (dist / "assets" / "model.vrm").write_bytes(b"glTF" + b"\0" * 100)
+    (tmp_path / "secret.txt").write_text("not for the LAN", encoding="utf-8")
+
+    FakeCore.seen = []
+    core = ThreadingHTTPServer(("127.0.0.1", 0), FakeCore)
+    _serve(core)
+    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1",
+                 core_port=core.server_address[1], user="jack", voice="alba")
+    server = make_server(cfg)
+    _serve(server)
+
+    def request(method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    yield request
+    server.shutdown()
+    core.shutdown()
+    server.server_close()
+    core.server_close()
+
+
+def test_root_redirects_to_the_app(avatar):
+    resp, _ = avatar("GET", "/")
+    assert resp.status == 302 and resp.getheader("Location") == "/airi/"
+
+
+def test_index_gets_the_shim_and_loses_the_insecure_redirect(avatar):
+    resp, data = avatar("GET", "/airi/")
+    html = data.decode()
+    assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
+    assert "isSecureContext" not in html and "Orin candidate" not in html
+    assert '<script src="/airi/sc-shim.js"></script>' in html
+    assert html.index("sc-shim.js") < html.index("<title>")  # before AIRI's own scripts
+    conf = json.loads(html.split("window.__SC_AVATAR__=", 1)[1].split("</script>", 1)[0])
+    assert conf == {"model": "cortana", "voice": "alba", "user": "jack"}
+    assert TOKEN not in html
+
+
+def test_shim_is_served(avatar):
+    resp, data = avatar("GET", "/airi/sc-shim.js")
+    assert resp.status == 200 and resp.getheader("Content-Type").startswith("text/javascript")
+    assert b"audioWorklet" in data and TOKEN.encode() not in data
+
+
+def test_assets_are_gzipped_when_accepted_and_cached(avatar):
+    resp, data = avatar("GET", "/airi/assets/app-abc123.js", headers={"Accept-Encoding": "gzip, br"})
+    assert resp.getheader("Content-Encoding") == "gzip"
+    assert gzip.decompress(data).startswith(b"console.log")
+    assert "immutable" in resp.getheader("Cache-Control")
+    resp, data = avatar("GET", "/airi/assets/app-abc123.js")
+    assert resp.getheader("Content-Encoding") is None and data.startswith(b"console.log")
+    resp, data = avatar("GET", "/airi/assets/model.vrm")
+    assert resp.status == 200 and resp.getheader("Content-Type") == "application/octet-stream" and data.startswith(b"glTF")
+
+
+def test_client_routes_get_the_app_and_missing_files_404(avatar):
+    resp, data = avatar("GET", "/airi/settings/modules")
+    assert resp.status == 200 and b"sc-shim.js" in data
+    resp, _ = avatar("GET", "/airi/assets/missing.js")
+    assert resp.status == 404
+
+
+def test_nothing_outside_the_build_is_served(avatar):
+    for path in ("/airi/../secret.txt", "/airi/%2e%2e/secret.txt", "/airi/..%2fsecret.txt", "/secret.txt"):
+        resp, data = avatar("GET", path)
+        assert b"not for the LAN" not in data, path
+        assert resp.status in (200, 404)
+
+
+def test_chat_is_streamed_through_with_the_token_added(avatar):
+    body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    resp, data = avatar("POST", "/airi/v1/chat/completions", body=body,
+                        headers={"Content-Type": "application/json", "Authorization": "Bearer page-sent-this"})
+    assert resp.status == 200 and resp.getheader("Content-Type") == "text/event-stream"
+    assert resp.getheader("X-SC-Turn-Id") == "turn-1"
+    assert data.count(b"data: ") == 3 and data.endswith(b"data: [DONE]\n\n")
+    method, path, auth, sent = FakeCore.seen[-1]
+    assert (method, path, auth) == ("POST", "/v1/chat/completions", "Bearer " + TOKEN)
+    assert json.loads(sent)["messages"][0]["content"] == "hi"
+
+
+def test_speech_and_models_pass_through(avatar):
+    resp, data = avatar("POST", "/airi/v1/audio/speech", body=b'{"input":"hello"}',
+                        headers={"Content-Type": "application/json"})
+    assert resp.status == 200 and resp.getheader("Content-Type") == "audio/wav" and data == b"RIFF....WAVE"
+    resp, data = avatar("GET", "/airi/v1/models")
+    assert json.loads(data)["data"][0]["id"] == "cortana"
+    resp, data = avatar("GET", "/airi/v1/audio/voices")
+    assert json.loads(data)["voices"][0]["id"] == "alba"
+
+
+def test_other_core_endpoints_are_not_reachable(avatar):
+    before = len(FakeCore.seen)
+    for method, path in (("POST", "/airi/v1/background/completions"), ("POST", "/airi/v1/turns/x/cancel"),
+                         ("GET", "/airi/v1/healthz"), ("POST", "/airi/v1/audio/transcriptions")):
+        resp, _ = avatar(method, path, body=b"{}" if method == "POST" else None)
+        assert resp.status == 404, path
+    assert len(FakeCore.seen) == before
+
+
+def test_oversized_bodies_are_refused(avatar):
+    before = len(FakeCore.seen)
+    port = avatar("GET", "/healthz")[0]  # (any request: the fixture's server is up)
+    assert port.status == 200
+    # Refused on the declared length, before any of the body is read.
+    resp, _ = avatar("POST", "/airi/v1/chat/completions", headers={"Content-Length": str((1 << 20) + 1)})
+    assert resp.status == 413 and len(FakeCore.seen) == before
+
+
+def test_core_down_is_a_502(avatar, tmp_path):
+    cfg = Config(dist=tmp_path / "dist", token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1", core_port=1)
+    server = make_server(cfg)
+    _serve(server)
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    conn.request("POST", "/airi/v1/audio/speech", body=b'{"input":"x"}')
+    resp = conn.getresponse()
+    assert resp.status == 502 and json.loads(resp.read())["error"]["code"] == "core_unreachable"
+    conn.close()
+    server.shutdown()
+    server.server_close()
+
+
+def test_load_token_picks_the_users_chat_line(tmp_path):
+    f = tmp_path / "tokens"
+    f.write_text("# user scopes token\nvoice chat+speaker " + "v" * 40 + "\njack chat " + "j" * 40 + "\n")
+    assert load_token(f, "jack") == "j" * 40
+    with pytest.raises(LookupError):
+        load_token(f, "partner")

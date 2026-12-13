@@ -1,0 +1,48 @@
+[Unit]
+Description=Sentient Core avatar (sc-avatar: AIRI 3D avatar with lip sync, on the LAN)
+PartOf=sc.target
+Wants=sc-core.service network-online.target
+After=sc-core.service network-online.target
+
+# Plain HTTP on 0.0.0.0:8780, so any browser at home can open http://<orin>:8780/.
+# The page holds no token: chat and speech go through /airi/v1/ here and on to sc-core
+# (loopback) with SC_AVATAR_USER's token from /etc/sc/tokens. The AIRI build lives in
+# /opt/sc/airi (deploy/v3/README.md, section 13).
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+Environment=PYTHONUNBUFFERED=1 SC_AVATAR_DIR=/opt/sc/airi SC_AVATAR_HOST=0.0.0.0 SC_AVATAR_PORT=8780
+Environment=SC_AVATAR_CORE=127.0.0.1:8770 SC_AVATAR_TOKENS=/etc/sc/tokens SC_AVATAR_USER=jack SC_AVATAR_VOICE=alba
+ExecStart=/opt/sc/venv/bin/python -m sc.avatar
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+MemoryMax=200M
+CPUQuota=100%
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+SyslogIdentifier=sc-avatar
+
+[Install]
+WantedBy=sc.target
