@@ -161,7 +161,9 @@ def cmd_text(args) -> bool:
             errors += 1
             replies.append(f"ERROR {exc}")
     ok_turns = sum(1 for r in replies if r.strip() and not r.startswith("ERROR"))
-    p95 = lambda xs: sorted(xs)[max(0, int(len(xs) * 0.95) - 1)] if xs else float("inf")
+    def p95(xs):
+        return sorted(xs)[max(0, int(len(xs) * 0.95) - 1)] if xs else float("inf")
+
     context = "teal" in (replies[1] if len(replies) > 1 else "").lower()
     passed = ok_turns == 10 and context and p95(firsts) <= 2.0 and p95(totals) <= 10.0
     return report(args, "B1 text turns", passed, turns_ok=f"{ok_turns}/10", context_used=context,
