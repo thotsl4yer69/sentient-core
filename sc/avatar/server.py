@@ -76,8 +76,8 @@ PATCHES: dict[str, list[tuple[str, str]]] = {
         ('title: "Sign in",\n\t\t\t\ttype: "button",',
          'title: "Sign in",\n\t\t\t\tstyle: { display: "none" },\n\t\t\t\ttype: "button",'),
         ('onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))',
-         'style: { display: "none" },\n\t\t\t\t\t\t\t'
-         'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))'),
+         ('style: { display: "none" },\n\t\t\t\t\t\t\t'
+          'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))')),
     ],
 }
 # Changes whenever PATCHES do. Browsers that cached a file before it was patched (assets/ used to be
