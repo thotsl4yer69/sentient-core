@@ -8,6 +8,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -18,7 +19,7 @@ TOKEN = "t" * 40
 
 class FakeCore(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    seen: list[tuple[str, str, str | None, bytes]] = []
+    seen: ClassVar[list[tuple[str, str, str | None, bytes]]] = []
 
     def log_message(self, *args):
         pass
