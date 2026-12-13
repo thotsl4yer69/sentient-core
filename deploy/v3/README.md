@@ -91,6 +91,21 @@ sudo -u sc env SC_CONFIG=/etc/sc/sc.toml /opt/sc/venv/bin/python -m sc.migrate -
 ```
 Read-only on Redis. Old memories become Jack's private memories.
 
+ATHENA kept its memory in SQLite, not Redis (on nano-desktop Redis was empty). Import it
+the same way, read-only. The sc user needs read access, so give it copies:
+```sh
+sudo install -d -m 750 -o root -g sc /var/tmp/athena
+sudo install -m 440 -o root -g sc /mnt/orin-ai/data/memory.db /mnt/orin-ai/data/explicit-memory-v1.sqlite3 /var/tmp/athena/
+sudo -u sc env SC_CONFIG=/etc/sc/sc.toml /opt/sc/venv/bin/python -m sc.migrate --owner jack \
+  --athena-memory /var/tmp/athena/memory.db --athena-explicit /var/tmp/athena/explicit-memory-v1.sqlite3 --dry-run
+# same without --dry-run, then: sudo systemctl restart sc-core && sudo rm -rf /var/tmp/athena
+```
+Imported: explicit and observed facts, active explicit records. Not imported: facts the old
+model inferred, its summaries, forgotten/superseded records, and (unless
+`--athena-conversations`) the conversation log, which on nano-desktop was commands, test
+prompts and speech-to-text of the TV. Done on nano-desktop 2026-12-13: 4 of 6 facts,
+store 31 -> 35, recall checked through sc-core.
+
 ## 6. Acceptance (campaign/TARGET.md)
 
 ```sh
