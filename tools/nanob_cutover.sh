@@ -53,7 +53,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SC_USERS=jack
 V3_UNITS=(sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service)
 # Installed later (install.sh --avatar / --model-picker): checked when present.
-V3_OPTIONAL=(sc-avatar.service sc-model-picker.service)
+V3_OPTIONAL=(sc-avatar.service sc-model-picker.service sc-oracle.service)
 GO=0
 RESULT_FILE=""
 
@@ -419,6 +419,10 @@ verify() {
   if exists sc-avatar.service; then
     code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8780/airi/ || true)
     if [[ "$code" == 200 ]]; then ok "avatar page answers on :8780"; else warn "avatar page on :8780 answered '$code'"; fail=1; fi
+    if [[ -f /etc/sc/tls/ca.crt ]]; then
+      code=$(curl -s -m 5 --cacert /etc/sc/tls/ca.crt -o /dev/null -w '%{http_code}' https://localhost:8781/airi/ || true)
+      if [[ "$code" == 200 ]]; then ok "avatar HTTPS answers on :8781"; else warn "avatar HTTPS on :8781 answered '$code'"; fail=1; fi
+    fi
   fi
   while IFS=$'\t' read -r u s; do
     [[ "$s" == active ]] || continue

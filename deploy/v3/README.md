@@ -331,3 +331,58 @@ topic homeassistant/sensor/sc_orin/# out 1
 sudo deploy/v3/install.sh --model-picker    # MQTT user sc-model (/etc/sc/model-picker.env), the unit
 ```
 
+
+## 15. Cortana controls the house (KEEP) and has senses (`home_control`, `senses`)
+
+Everything goes over MQTT: sc-core talks to the Orin's own mosquitto, whose bridge to Home
+Assistant's broker carries these topics (`/etc/mosquitto/conf.d/ha-bridge.conf`):
+
+```
+topic sc/home/cmd out 1          # Cortana's commands
+topic sc/home/refresh out 1      # "send the catalog again"
+topic sc/home/catalog in 1       # what KEEP lets her control (retained)
+topic sc/home/result in 1        # what Home Assistant did
+topic sentient/sensor/vision/# in 0   # pi1's camera detections
+topic rtl_433/# in 0                  # Home Assistant's rtl_433 app (RTL-SDR)
+```
+
+`sudo deploy/v3/install.sh --house` adds the MQTT user `sc-core` (`/etc/sc/mqtt.env`, root 0600,
+read by sc-core.service). Then in `/etc/sc/sc.toml`: `home_control = true`, `senses = true`.
+
+**House** (`sc/home.py`): KEEP's automation "KEEP Cortana: publish what she can control" publishes
+the catalog: KEEP's scripts (`script.keep_*`, not *find radio sensors*), House Mode, media players
+in a room or on KEEP's pages, lights in a room. Commands are found by rules, not by the model: a
+scene by name ("movie mode", "goodnight"), "set the house to away", "pause the TV", "mute the
+lounge tv", "volume on party time to 30", "turn on the lounge lamp", "play Aliens on Kodi"
+(KEEP's movie script), "suggest a movie". Questions never run anything. "KEEP Cortana: run her
+commands" re-checks the entity and the action, runs it and answers; Cortana is told what Home
+Assistant said, under "Just now in the house", so she reports what happened. Commands are not
+stored as memories.
+
+**Senses** (`sc/senses.py`): a few lines in every prompt: what the camera sees now and saw in the
+last 30 minutes (confidence 0.5 and up), what the radio heard in the last hour, and plainly when
+a source is quiet. pi1's detector publishes to Home Assistant's broker (`MQTT_BROKER`, default
+192.168.1.143; `MQTT_USER`/`MQTT_PASS` from its service's environment).
+
+## 16. ORACLE, the crystal ball (`sc-oracle`)
+
+The ESP32-C3 ball speaks MQTT to Home Assistant's broker; the bridge already carries
+`orin/oracle/#` in and `orin-ai/#` out. `sc-oracle.service` answers requests on `orin/oracle/#`
+(JSON `{"id", "mode": "fortune"|"answer"|"yesno", "seeker", "question"}` or plain text) on
+`orin-ai/oracle/answer` with the old engine's fields, plus `state` and `status`. Answers come from
+sc-core's background lane (token line `oracle background <token>` in `/etc/sc/tokens`): the loaded
+model, people first. If sc-core can't answer in 60 s the ball gets a fixed answer
+(`"source": "fallback"`). Home Assistant's "Oracle engine (Orin)" device shows it.
+
+## 17. HTTPS for the avatar: the microphone (`SC_AVATAR_TLS_PORT`)
+
+```
+sudo deploy/v3/make-cert.sh 192.168.1.160 nano-desktop nano-desktop.lan
+sudo systemctl restart sc-avatar
+```
+
+sc-avatar then also serves https://192.168.1.160:8781/airi/ (plain http://…:8780 keeps working).
+Install the CA once per device: open http://192.168.1.160:8780/airi/ca.crt and trust it (Android:
+Settings › Security › Encryption & credentials › Install a certificate › CA certificate; Windows:
+double-click › Install › Local Machine › Trusted Root Certification Authorities). On HTTPS the shim
+turns AIRI's microphone on; speech goes to `/airi/v1/audio/transcriptions` → ffmpeg → sc-stt.
