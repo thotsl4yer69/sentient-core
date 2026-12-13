@@ -10,9 +10,27 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 | `sc-voice` | USB mic/speaker, wake word, VAD, Piper TTS, barge-in | — |
 | `sc-feed` (optional, `--feed`) | news + AI timeline PWA; posts written in sc-core's background lane | 127.0.0.1:8771 |
 
+## Status on nano-desktop (192.168.1.160), 2026-12-13
+
+- **Cutover done 2026-12-12** with `tools/nanob_cutover.sh go`: install, text test, enable at
+  boot, then `verify` PASS after a cold reboot.
+- **ATHENA and ORACLE are deleted** (code, units, venvs, Ollama and its models, `_retired/`),
+  2026-12-12 and 2026-12-13. **Rollback is not possible**: `nanob_cutover.sh rollback` has nothing
+  to put back. Recovery is from backups only: the 2026-12-09 full backup
+  (`/mnt/orin-ai/backups/orin-backup-20261209T225724243235Z.tar.age`, also copied off the Orin and
+  sha256-checked) and the nightly v3 backup (section 10).
+- ATHENA's memories were in SQLite, not Redis (Redis was empty); the facts worth keeping were
+  imported with `sc.migrate --athena-*` (section 5).
+- Kept on the Orin: Gods Eye, T3MP3ST, IPTV playlist, media containers, mosquitto, redis.
+  KEEP in Home Assistant is the one dashboard, so `sc-feed` is off.
+- `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
+
+Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
+stack, stopping it reversibly or rolling back, that no longer applies on nano-desktop.
+
 The old `sentient-*` units, Redis, mosquitto and Ollama are **not touched** by the
-installer. They are stopped (not disabled) for the trial and retired one at a
-time only after v3 passes acceptance.
+installer itself; on a fresh device they are stopped for the trial and retired
+only after v3 passes acceptance.
 
 Run every step on nanob from a checkout of this branch. Each step's check must
 pass before the next.
@@ -47,8 +65,9 @@ it is really gone (`systemctl cat <unit>`, `ls -l <path>`), not renamed. Then
 rerun with the list you found. `--unit` and `--etc` replace the profile's
 lists rather than adding to them, so name everything you want kept, e.g.
 `--unit airi.service --unit mosquitto.service --unit redis-server.service ...`.
-The old memories are in Redis; the backup takes a live snapshot with
+The old memories may be in Redis; the backup takes a live snapshot with
 `redis-cli --rdb`, and `sc.migrate` (step 5) imports them read-only. Stop Redis only after that import, never before.
+(On nano-desktop Redis was empty and ATHENA's memories were in SQLite; step 5 covers both.)
 
 ## 2. Free the GPU, the port and the microphone (reversible)
 
@@ -164,12 +183,13 @@ sudo systemctl enable sc.target sc-llm sc-core sc-stt sc-voice
 # retire old units one at a time (each reversible):
 sudo python3 tools/orin_reconcile.py prepare --unit sentient-web-chat.service --airi-url ...
 ```
-Roll back at any point:
+Rolling back (only while the old stack still exists on the device):
 ```sh
 sudo systemctl disable --now sc-voice sc-stt sc-core sc-llm sc.target
 sudo systemctl start sentient-core.target orin-voice.service
 ```
 `/var/lib/sc` (memory), `/etc/sc` (config, tokens) and `/opt/sc` stay in place.
+On nano-desktop there is nothing to roll back to: the old stack was deleted on 2026-12-12/13.
 
 ## 9. Feed: private news + AI timeline (optional)
 
