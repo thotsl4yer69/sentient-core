@@ -388,9 +388,10 @@ for unit in "${UNITS[@]}"; do
   run install -m 0644 "$REPO/deploy/v3/units/$unit" "$UNIT_DIR/$unit"
 done
 run systemctl daemon-reload
-if command -v systemd-analyze >/dev/null && (( ! DRY )); then
-  (cd "$UNIT_DIR" && systemd-analyze verify "${UNITS[@]}" 2>&1) \
-    | grep -v -e 'docker.service' -e 'Unknown key name' || true
+# A unit error used to be printed and ignored (grep ... || true). It now stops the install;
+# problems systemd-analyze reports about other units on the machine are only shown.
+if (( ! DRY )); then
+  bash "$REPO/deploy/v3/verify-units.sh" "$UNIT_DIR" "${UNITS[@]}" || die "unit files failed systemd-analyze verify (above)"
 fi
 
 # sc-core reads the token file at start: a new feed token needs a restart.

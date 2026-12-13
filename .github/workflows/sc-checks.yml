@@ -30,7 +30,8 @@ jobs:
       - name: Lint
         run: |
           python -m ruff check sc tests/sc tools/sc_acceptance.py
-          shellcheck -S warning deploy/v3/install.sh deploy/v3/make-cert.sh tools/nanob_cutover.sh tools/cutover_preflight.sh
+          shellcheck -S warning deploy/v3/install.sh deploy/v3/make-cert.sh deploy/v3/sc-backup.sh deploy/v3/verify-units.sh \
+            tools/nanob_cutover.sh tools/cutover_preflight.sh
           bash -n deploy/v3/install.sh
       - name: Tests (sc)
         run: python -m pytest -q -rs tests/sc --ignore=tests/sc/test_voice_loop.py
@@ -38,6 +39,19 @@ jobs:
         run: |
           python -m pytest -q -rs tests/unit/test_orin_backup.py
           sudo -E env "PATH=$PATH" python -m pytest -q -rs -p no:cacheprovider tests/unit/test_orin_backup.py
+      - name: Unit files (systemd-analyze verify; install.sh runs the same check)
+        run: |
+          set -euo pipefail
+          UNITS="sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service sc-feed.service sc-backup.service sc-backup.timer"
+          # shellcheck disable=SC2086
+          bash deploy/v3/verify-units.sh --allow-missing-exec deploy/v3/units $UNITS
+          broken=$(mktemp -d); cp deploy/v3/units/* "$broken"/
+          sed -i 's/^Restart=always/Restart=alwayz/; s/^NoNewPrivileges=yes/NoNewPrivilegez=yes/' "$broken/sc-core.service"
+          if bash deploy/v3/verify-units.sh --allow-missing-exec "$broken" sc-core.service; then
+            echo "a unit with a bad Restart= and an unknown key passed verify-units.sh"; exit 1
+          fi
+      - name: Tests (sc-backup.sh in temp dirs, as root)
+        run: sudo -E env "PATH=$PATH" python -m pytest -q -rs -p no:cacheprovider tests/unit/test_sc_backup.py
       - name: Installer dry run
         run: sudo bash deploy/v3/install.sh --dry-run --allow-non-jetson --skip-model --skip-image --users jack,partner --voice --feed
 
