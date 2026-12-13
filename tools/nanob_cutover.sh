@@ -52,6 +52,8 @@ OPT_LINE="$OPT_SRC /opt/sc none bind,nofail,x-systemd.requires-mounts-for=/mnt/o
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SC_USERS=jack
 V3_UNITS=(sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service)
+# Installed later (install.sh --avatar / --model-picker): checked when present.
+V3_OPTIONAL=(sc-avatar.service sc-model-picker.service)
 GO=0
 RESULT_FILE=""
 
@@ -410,6 +412,14 @@ verify() {
     else warn "$u is $s"; fi
     fail=1
   done
+  for u in "${V3_OPTIONAL[@]}"; do
+    exists "$u" || continue
+    if systemctl is-active -q "$u"; then ok "$u active"; else warn "$u is $(systemctl is-active "$u")"; fail=1; fi
+  done
+  if exists sc-avatar.service; then
+    code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8780/airi/ || true)
+    if [[ "$code" == 200 ]]; then ok "avatar page answers on :8780"; else warn "avatar page on :8780 answered '$code'"; fail=1; fi
+  fi
   while IFS=$'\t' read -r u s; do
     [[ "$s" == active ]] || continue
     if in_list "$u" "${RETIRED_KEEP[@]}" && ! exists "$u"; then ok "$u retired"; continue; fi
