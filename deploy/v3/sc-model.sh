@@ -53,10 +53,12 @@ wait_healthy() {
 }
 
 # A real answer, not just /health: a model that loads but can't produce text must not be kept.
+# 512 tokens, because thinking-only models (Qwen3 4B Thinking 2507) ignore enable_thinking and
+# think ~300 tokens before the word; 24 rolled a working model back.
 answers() {
   local out
   out=$(curl -s -m 120 "$LLM/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":24,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}' 2>/dev/null) || return 1
+    -d '{"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":512,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}' 2>/dev/null) || return 1
   python3 -c 'import json,sys; c=json.loads(sys.argv[1])["choices"][0]["message"].get("content") or ""; sys.exit(0 if c.strip() else 1)' "$out" 2>/dev/null
 }
 

@@ -11,5 +11,5 @@ qwen25-3b          qwen2.5-3b-instruct-q4_k_m.gguf                        4096  
 qwen25-coder-3b    qwen2.5-coder-3b-instruct-q4_k_m.gguf                  4096  Qwen2.5 Coder 3B
 llama32-3b         llama-3.2-3b-instruct-q4_k_m.gguf                      4096  Llama 3.2 3B
 granite42-3b       granite-4.2-3b-q4_k_m.gguf                             4096  Granite 4.2 3B
-qwen3-4b-thinking  qwen3-4b-q4_k_m.gguf                                   4096  Qwen3 4B
+qwen3-4b-thinking  qwen3-4b-q4_k_m.gguf                                   4096  Qwen3 4B Thinking (typed chat only, ~20 s to answer)
 starcoder2-3b      starcoder2-3b-q4_0.gguf                                4096  StarCoder2 3B (code completion, not chat)
