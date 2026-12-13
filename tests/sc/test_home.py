@@ -152,7 +152,7 @@ class FakeBus:
 async def test_round_trip_ok_failed_and_silent():
     home = HomeControl(FakeBus())
     note = await home.run(Command("script.turn_on", "script.keep_movie_mode", "Movie mode"), "jack", 2)
-    assert note.startswith("[House: done: Movie mode.") and "Movie mode is on." in note
+    assert note.startswith("Done: Movie mode.") and "Movie mode is on." in note
     home = HomeControl(FakeBus(answer=False))
     assert "did NOT work" in await home.run(Command("script.turn_on", "script.x", "X"), "jack", 2)
     home = HomeControl(FakeBus(answer=None))
@@ -181,8 +181,10 @@ async def test_turn_runs_the_command_and_tells_the_model(tmp_path, encoder, toke
     cmd = json.loads(next(p for t, p in bus.sent if t == "sc/home/cmd"))
     assert cmd["entity_id"] == "script.keep_movie_mode" and cmd["speaker"] == "jack"
     sent = fake_llm.requests[-1]["messages"]
-    assert "[House: done: Movie mode." in sent[-1]["content"]
+    assert sent[-1]["content"] == "movie mode"
+    assert "## Just now in the house\nDone: Movie mode." in sent[0]["content"]
     assert "control the house through KEEP" in sent[0]["content"]
+    assert store.stats()["memories"] == 0  # a command is not remembered as a fact
     # The log keeps the person's words, not the note.
     assert [m.content for m in store.history(store.open_session(["jack"], idle_s=1800), 4)][0] == "movie mode"
     store.close()

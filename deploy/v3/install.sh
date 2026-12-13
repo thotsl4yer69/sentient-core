@@ -29,7 +29,7 @@ MODEL_REPO_DEFAULT="google/gemma-4-E2B-it-qat-q4_0-gguf"
 MODEL_FILE_DEFAULT="gemma-4-E2B_q4_0-it.gguf"
 MODEL_SEARCH=(/mnt/orin-ai/hf-cache /root/.cache/huggingface /opt/sc/models)
 
-DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0; FEED=0; AVATAR=0; PICKER=0
+DRY=0; ENABLE=0; USERS=""; WHEELHOUSE=""; ALLOW_NON_JETSON=0; SKIP_MODEL=0; SKIP_IMAGE=0; VOICE=0; FEED=0; AVATAR=0; PICKER=0; HOUSE=0
 # whisper.cpp pinned to the commit tested with this release
 WHISPER_REPO="https://github.com/ggml-org/whisper.cpp"
 WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
@@ -60,6 +60,7 @@ Options:
   --feed             also install sc-feed: news + AI timeline on :8771, posts written in sc-core's background lane
   --avatar           also sc-avatar: the AIRI avatar on :8780 for any browser at home (AIRI build in /opt/sc/airi)
   --model-picker     also sc-model-picker: the model as a Home Assistant select over MQTT (needs mosquitto)
+  --house            sc-core's own MQTT login, for house control and senses (README section 15)
   --skip-model --skip-image       don't fetch the model / container
   --allow-non-jetson              test on a non-Jetson host (no CUDA container)
 EOF
@@ -73,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --feed) FEED=1 ;;
     --avatar) AVATAR=1 ;;
     --model-picker) PICKER=1 ;;
+    --house) HOUSE=1 ;;
     --users) USERS=${2:?}; shift ;;
     --wheelhouse) WHEELHOUSE=${2:?}; shift ;;
     --image) IMAGE=${2:?}; shift ;;
@@ -429,6 +431,31 @@ if (( PICKER )); then
   fi
   say "Home Assistant sees the picker through mosquitto's bridge to its broker. The bridge must carry:"
   say "  topic sc/state/# out 1 | topic sc/cmd/# in 1 | topic homeassistant/select/sc_orin/# out 1 | topic homeassistant/sensor/sc_orin/# out 1"
+fi
+
+# ── house control and senses: sc-core's MQTT login (optional) ───────────
+if (( HOUSE )); then
+  run "$PREFIX/venv/bin/python" -c "import sc.home, sc.senses, paho.mqtt.client"
+  command -v mosquitto_passwd >/dev/null || die "--house needs mosquitto (mosquitto_passwd not found)"
+  if [[ ! -f "$ETC/mqtt.env" ]]; then
+    PASSWD_FILE=/etc/mosquitto/passwd
+    if (( DRY )); then
+      run write "$ETC/mqtt.env" "+ MQTT user sc-core in $PASSWD_FILE"
+    else
+      pw=$("$PY" -c 'import secrets;print(secrets.token_urlsafe(24))')
+      owner=""; [[ -f "$PASSWD_FILE" ]] && owner=$(stat -c '%u:%g %a' "$PASSWD_FILE")
+      [[ -f "$PASSWD_FILE" ]] || { install -m 0640 -o root -g mosquitto /dev/null "$PASSWD_FILE"; owner=""; }
+      mosquitto_passwd -b "$PASSWD_FILE" sc-core "$pw"
+      if [[ -n "$owner" ]]; then chown "${owner% *}" "$PASSWD_FILE"; chmod "${owner#* }" "$PASSWD_FILE"; fi
+      (umask 077; printf 'SC_MQTT_USER=sc-core\nSC_MQTT_PASSWORD=%s\n' "$pw" > "$ETC/mqtt.env")
+      unset pw
+      systemctl reload mosquitto.service 2>/dev/null || systemctl restart mosquitto.service
+      say "MQTT user sc-core added; its login is in $ETC/mqtt.env (root only)"
+    fi
+  fi
+  say "Turn them on in $ETC/sc.toml: home_control = true, senses = true. The bridge to Home Assistant must carry:"
+  say "  topic sc/home/cmd out 1 | topic sc/home/refresh out 1 | topic sc/home/catalog in 1 | topic sc/home/result in 1"
+  say "  topic sentient/sensor/vision/# in 1 | topic rtl_433/# in 1"
 fi
 
 # ── systemd ─────────────────────────────────────────────────────────────

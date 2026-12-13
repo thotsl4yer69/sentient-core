@@ -99,8 +99,10 @@ class Brain:
         house = self.home.describe() if self.home is not None else None
         seen = self.senses.describe() if self.senses is not None else None
         note = await self._house_command(text, speaker, req.kind) if house else None
+        just_now = None
         if note:
-            user_line = f"{user_line}\n\n{note}"
+            just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
+                        "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
@@ -112,12 +114,13 @@ class Brain:
             history=history,
             user_text=user_line,
             timezone=self.settings.timezone,
-            context=[house, seen],
+            context=[house, seen, just_now],
         )
         turn = Turn(kind=req.kind, user=speaker)
         # Log and remember after recall, so this message can't recall itself.
         await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id)
-        await asyncio.to_thread(self.store.remember, session, speaker, text)
+        if note is None:  # a house command is not a fact about anyone
+            await asyncio.to_thread(self.store.remember, session, speaker, text)
         return turn, session, messages, len(memories)
 
     async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
@@ -128,7 +131,7 @@ class Brain:
             logger.exception("house parser failed")
             return None
         if isinstance(found, Miss):
-            return f"[House: {found.note}]"
+            return f"Nothing was changed. {found.note}"
         if isinstance(found, Command):
             wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
             return await self.home.run(found, speaker, wait)

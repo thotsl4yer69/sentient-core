@@ -322,8 +322,9 @@ class HomeControl:
         lines = ["## The house (KEEP, through Home Assistant)",
                  "You can run these when someone asks: " + ", ".join(scenes) + "; set House Mode ("
                  + "/".join(cat.modes) + "); pause, resume, stop, mute and change the volume of the media "
-                 "players; turn lights on and off. A line in brackets starting [House: in the latest message says "
-                 "what Home Assistant actually did: report that, and never claim a change it doesn't confirm."]
+                 "players; turn lights on and off. You only change something when the latest message asks for it; "
+                 "what Home Assistant actually did is under 'Just now in the house'. Never claim a change it "
+                 "doesn't confirm."]
         if cat.mode:
             lines.append(f"House Mode: {cat.mode}.")
         playing = [f"{i.name} ({i.area or 'no room'}) {i.state}" + (f": {i.title}" if i.title else "")
@@ -350,18 +351,18 @@ class HomeControl:
             with self._lock:
                 self._waiting.pop(cmd.id, None)
             log.warning("house command %s %s not sent: MQTT down", cmd.action, cmd.entity)
-            return f"[House: couldn't reach Home Assistant, so '{cmd.what}' was NOT done.]"
+            return f"Home Assistant couldn't be reached, so '{cmd.what}' was NOT done."
         try:
             data = await asyncio.wait_for(fut, timeout_s)
         except asyncio.TimeoutError:
             with self._lock:
                 self._waiting.pop(cmd.id, None)
             log.warning("house command %s %s: no answer in %.0f s", cmd.action, cmd.entity, timeout_s)
-            return f"[House: '{cmd.what}' was sent, but Home Assistant hasn't confirmed it yet.]"
+            return f"'{cmd.what}' was sent to Home Assistant, but it hasn't confirmed it yet."
         ok = data.get("ok") in (True, "true", "True")
         say = str(data.get("say") or "").strip()
         log.info("house command %s %s -> ok=%s in %.2f s: %s", cmd.action, cmd.entity, ok,
                  time.monotonic() - started, say)
         if ok:
-            return f"[House: done: {cmd.what}." + (f" Home Assistant says: {say}" if say else "") + "]"
-        return f"[House: '{cmd.what}' did NOT work." + (f" Home Assistant says: {say}" if say else "") + "]"
+            return f"Done: {cmd.what}." + (f" Home Assistant says: {say}" if say else "")
+        return f"'{cmd.what}' did NOT work." + (f" Home Assistant says: {say}" if say else "")
