@@ -252,3 +252,29 @@ sudo systemctl stop sc.target
 sudo cp -a sc/etc-sc/. /etc/sc/ && sudo install -o sc -g sc -m 600 sc/var-lib-sc/*.db /var/lib/sc/
 sudo rm -f /var/lib/sc/*.db-wal /var/lib/sc/*.db-shm && sudo systemctl start sc.target
 ```
+
+## 11. Models: one loaded at a time (`sc-model`)
+
+The Orin has 8 GB shared by CPU and GPU, so sc-llm serves one model; `sc-model` swaps it,
+as the previous build's switcher did. Models are listed in `/etc/sc/models.conf`
+(`deploy/v3/models.conf.example`); the files live in `/opt/sc/models` (a hardlink from
+`/mnt/orin-ai/models/gguf` costs no space, both are on the NVMe).
+```sh
+sudo install -m 755 deploy/v3/sc-model.sh /usr/local/sbin/sc-model
+sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.conf
+sudo sc-model                     # list, * = loaded
+sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
+```
+nano-desktop: `gemma4-e2b` (default) and `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated).
+A switch takes 15-60 s, during which the assistant can't answer.
+
+## 12. Speech for AIRI's avatar (`/v1/audio/speech`)
+
+AIRI's lip sync follows the audio AIRI plays, so for the avatar AIRI needs a speech provider.
+sc-core serves OpenAI's `/v1/audio/speech` with the same Piper voice as sc-voice when
+`tts_voice` is set in `/etc/sc/sc.toml` (off otherwise):
+```toml
+tts_voice = "/opt/sc/models/piper/en_GB-alba-medium.onnx"
+```
+In AIRI: Settings → Providers → Speech → OpenAI Compatible, same base URL and token as chat.
+Any requested format is answered with WAV (`pcm` gives raw 16-bit). Same token scopes as chat.

@@ -169,8 +169,36 @@ async def _until_first(request: Request, step: asyncio.Future, turn) -> Any:
             raise ClientGone
 
 
-def create_app(settings: Settings, brain: Brain, tokens: TokenStore) -> FastAPI:
+class _LazyPiper:
+    """The Piper voice for /v1/audio/speech, loaded on first use (sc-core starts without it)."""
+
+    def __init__(self, voice):
+        self.voice = voice
+        self._tts = None
+        self._lock = asyncio.Lock()
+
+    async def get(self):
+        async with self._lock:
+            if self._tts is None:
+                from sc.voice.speech import PiperTTS
+
+                self._tts = await asyncio.to_thread(PiperTTS, self.voice)
+            return self._tts
+
+
+def _wav(pcm: bytes, rate: int) -> bytes:
+    import struct
+
+    fmt = struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)  # PCM, mono, 16-bit
+    return b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + fmt + b"data" + struct.pack("<I", len(pcm)) + pcm
+
+
+def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=None) -> FastAPI:
+    """``speech``: an object with ``async get()`` returning something with ``rate`` and
+    ``async synth(text) -> int16 PCM bytes`` (tests inject one); by default Piper from settings.tts_voice."""
     app = FastAPI(title="Sentient Core", version="3", docs_url=None, redoc_url=None, openapi_url=None)
+    if speech is None and settings.tts_voice:
+        speech = _LazyPiper(settings.tts_voice)
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -212,6 +240,32 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore) -> FastAPI:
         principal(request)
         return {"object": "list", "data": [{"id": settings.assistant_name.lower(), "object": "model",
                                             "created": 0, "owned_by": "sentient-core"}]}
+
+    @app.post("/v1/audio/speech")
+    async def audio_speech(request: Request):
+        who = principal(request)
+        if not (who.can("chat") or who.can("speaker")):
+            raise ApiError(403, "chat_scope_required", "This token can't use speech.", "permission_error")
+        if speech is None:
+            raise ApiError(404, "speech_disabled", "Speech is not configured on this server (tts_voice).")
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            raise ApiError(413, "body_too_large", "Request body too large.")
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            raise ApiError(400, "invalid_body", "Body must be JSON.") from None
+        text = str(body.get("input") or "").strip() if isinstance(body, dict) else ""
+        if not text:
+            raise ApiError(400, "invalid_body", "input is required.")
+        if len(text) > settings.tts_max_chars:
+            raise ApiError(400, "input_too_long", f"input is limited to {settings.tts_max_chars} characters.")
+        tts = await speech.get()
+        pcm = await tts.synth(text)
+        if body.get("response_format") == "pcm":
+            return Response(pcm, media_type="audio/pcm", headers={"X-Sample-Rate": str(tts.rate)})
+        # Other formats (mp3, opus, ...) get WAV: every browser decodes it, and no encoder is needed.
+        return Response(_wav(pcm, tts.rate), media_type="audio/wav")
 
     @app.post("/v1/turns/{turn_id}/cancel")
     async def cancel(turn_id: str, request: Request):

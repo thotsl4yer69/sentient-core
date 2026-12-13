@@ -74,6 +74,10 @@ class Settings:
     memory_top_k: int = 6
     memory_min_score: float = 0.35
     models_dir: Path | None = None
+    # /v1/audio/speech (OpenAI shape) for clients that play speech themselves, e.g. AIRI's avatar,
+    # whose lip sync follows the audio it plays. Off unless a Piper voice is set here.
+    tts_voice: Path | None = None
+    tts_max_chars: int = 2000
 
     @property
     def lan_exposed(self) -> bool:
@@ -96,7 +100,7 @@ def _coerce(name: str, value: Any, default: Any) -> Any:
         if isinstance(value, (list, tuple)):
             return tuple(str(v) for v in value)
         return tuple(part.strip() for part in str(value).split(",") if part.strip())
-    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key"}:
+    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key", "tts_voice"}:
         return Path(str(value)).expanduser() if value not in (None, "") else None
     return str(value)
 
