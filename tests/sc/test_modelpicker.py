@@ -57,13 +57,13 @@ def _last(sent, topic):
 
 
 def test_only_present_models_are_offered(setup, tmp_path):
-    picker, sent, conf, models, _ = setup
+    _picker, _sent, conf, models, _ = setup
     ids = [m.id for m in read_models(conf, models)]
     assert ids == ["gemma4-e2b", "huihui-qwen3-4b", "broken"]
 
 
 def test_refresh_publishes_discovery_and_state_once(setup):
-    picker, sent, conf, models, _ = setup
+    picker, sent, _conf, models, _ = setup
     picker.refresh()
     select = json.loads(_last(sent, "homeassistant/select/sc_orin/model/config"))
     assert select["options"] == ["Gemma 4 E2B", "Qwen3 4B abliterated", "Fails to answer"]
@@ -82,7 +82,7 @@ def test_refresh_publishes_discovery_and_state_once(setup):
 
 
 def test_choosing_a_model_switches_and_reports(setup):
-    picker, sent, conf, models, calls = setup
+    picker, sent, _conf, _models, calls = setup
     picker.refresh()
     picker.command("Qwen3 4B abliterated").join(10)
     assert calls.read_text().split("\n")[0] == "use huihui-qwen3-4b"
@@ -93,7 +93,7 @@ def test_choosing_a_model_switches_and_reports(setup):
 
 
 def test_a_failed_switch_says_so_and_keeps_the_old_model(setup):
-    picker, sent, conf, models, calls = setup
+    picker, sent, _conf, _models, _calls = setup
     picker.refresh()
     picker.command("Fails to answer").join(10)
     assert _last(sent, STATE) == "Gemma 4 E2B"
@@ -102,7 +102,7 @@ def test_a_failed_switch_says_so_and_keeps_the_old_model(setup):
 
 
 def test_choosing_the_loaded_model_or_an_unknown_one_runs_nothing(setup):
-    picker, sent, conf, models, calls = setup
+    picker, sent, _conf, _models, calls = setup
     picker.refresh()
     n = len([1 for t, *_ in sent if t == STATE])
     assert picker.command("Gemma 4 E2B") is None
@@ -113,7 +113,7 @@ def test_choosing_the_loaded_model_or_an_unknown_one_runs_nothing(setup):
 
 
 def test_the_latest_choice_during_a_switch_runs_next(setup):
-    picker, sent, conf, models, calls = setup
+    picker, sent, _conf, _models, calls = setup
     picker.refresh()
     t = picker.command("huihui-qwen3-4b")  # ids work too
     picker.command("Fails to answer")      # queued...
