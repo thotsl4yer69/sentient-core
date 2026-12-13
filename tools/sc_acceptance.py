@@ -275,7 +275,9 @@ def cmd_resources(args) -> bool:
         proc.terminate()
     dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, check=False).stdout.lower()
     oom = "out of memory" in dmesg or "oom-kill" in dmesg
-    throttle = "throttl" in dmesg
+    # Tegra logs "thermal-trip-event cpu-throttle-alert: cooling device registered." at every boot;
+    # those lines only announce the alert and made F1 fail on nano-desktop with no throttling at all.
+    throttle = any("throttl" in line and "cooling device registered" not in line for line in dmesg.splitlines())
     peak_ram, peak_t = (max(ram) if ram else None), (max(temps) if temps else None)
     passed = (not oom and not throttle and errors == 0 and peak_ram is not None and peak_ram <= 7000
               and peak_t is not None and peak_t <= 85.0)
