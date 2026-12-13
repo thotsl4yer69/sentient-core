@@ -1,0 +1,46 @@
+[Unit]
+Description=Sentient Core oracle (sc-oracle: the ORACLE crystal ball, answered by sc-core over MQTT)
+PartOf=sc.target
+Wants=sc-core.service mosquitto.service
+After=sc-core.service mosquitto.service
+
+# The ESP32-C3 crystal ball talks MQTT to Home Assistant's broker; mosquitto's bridge brings its
+# requests (orin/oracle/#) here and takes the answers (orin-ai/oracle/#) back. Answers come from
+# sc-core's background lane: the loaded model, one at a time, people first (README section 16).
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+EnvironmentFile=/etc/sc/mqtt.env
+Environment=PYTHONUNBUFFERED=1 SC_ORACLE_CORE=127.0.0.1:8770 SC_ORACLE_TOKENS=/etc/sc/tokens SC_ORACLE_TIMEOUT_S=60
+ExecStart=/opt/sc/venv/bin/python -m sc.oracle
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+MemoryMax=120M
+TasksMax=32
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+SyslogIdentifier=sc-oracle
+
+[Install]
+WantedBy=sc.target
