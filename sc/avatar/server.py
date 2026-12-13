@@ -22,6 +22,7 @@ Environment (sc-avatar.service sets these):
 from __future__ import annotations
 
 import gzip
+import hashlib
 import http.client
 import json
 import logging
@@ -58,6 +59,7 @@ TYPES = {
 INSECURE_REDIRECT = re.compile(
     r"(?:<!-- Orin candidate needs HTTPS[^>]*-->\s*)?<script>\s*if \(!window\.isSecureContext\)[^<]*</script>\s*")
 FALLBACK_MODEL = "cortana"
+ASSISTANT_NAME = "Cortana"  # sc-core's persona; AIRI labels replies "AIRI" by default
 # Fixes to the AIRI build, applied as a file is served (the build on disk stays as restored).
 # A fix whose text isn't found exactly once is skipped with a warning, never half-applied.
 PATCHES: dict[str, list[tuple[str, str]]] = {
@@ -65,8 +67,22 @@ PATCHES: dict[str, list[tuple[str, str]]] = {
         # AIRI's chat drops stream pieces that are only whitespace from the reply it shows (not from
         # what it speaks), so Gemma's "parameters" "," " " "Jack" showed as "parameters,Jack".
         ("if (speechOnly.trim()) {", "if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {"),
+        # The name over each reply (English strings; every other language falls back to them).
+        ('"airi": "AIRI",', f'"airi": "{ASSISTANT_NAME}",'),
+    ],
+    "assets/pages-CuW_ZXIP.js": [
+        # The top-corner "Sign in" button and the phone drawer's account row open AIRI's cloud
+        # sign-in, which this avatar doesn't use (it talks to sc-core). Hidden, not removed.
+        ('title: "Sign in",\n\t\t\t\ttype: "button",',
+         'title: "Sign in",\n\t\t\t\tstyle: { display: "none" },\n\t\t\t\ttype: "button",'),
+        ('onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))',
+         'style: { display: "none" },\n\t\t\t\t\t\t\t'
+         'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))'),
     ],
 }
+# Changes whenever PATCHES do. Browsers that cached a file before it was patched (assets/ used to be
+# served "immutable") refetch it once when they see a new revision: shim.js does that.
+PATCH_REV = hashlib.sha256(json.dumps(PATCHES, sort_keys=True).encode()).hexdigest()[:12]
 # AIRI wraps each user turn as "[YYYY-MM-DD HH:MM] text\n[Context]\n- source: ..." where the context
 # carries AIRI's own runtime prompt (its <|ACT {...}|> emotion tokens, emoji rules). sc-core has its
 # own persona and memory: it gets the person's words only, and AIRI's control tokens never reach it.
@@ -231,7 +247,8 @@ class Handler(BaseHTTPRequestHandler):
     def _index(self) -> None:
         html = (self.server.cfg.dist / "index.html").read_text(encoding="utf-8")
         html = INSECURE_REDIRECT.sub("", html, count=1)
-        conf = json.dumps({"model": self._model(), "voice": self.server.cfg.voice, "user": self.server.cfg.user})
+        conf = json.dumps({"model": self._model(), "voice": self.server.cfg.voice, "user": self.server.cfg.user,
+                           "patched": sorted(BASE + rel for rel in PATCHES), "patchRev": PATCH_REV})
         conf = conf.replace("<", "\\u003c")
         inject = f'<script>window.__SC_AVATAR__={conf}</script><script src="{SHIM}"></script>'
         html = html.replace("<head>", "<head>\n    " + inject, 1)

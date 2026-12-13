@@ -12,7 +12,7 @@ from typing import ClassVar
 
 import pytest
 
-from sc.avatar.server import Config, clean_chat, load_token, make_server
+from sc.avatar.server import PATCH_REV, Config, clean_chat, load_token, make_server
 
 TOKEN = "t" * 40
 
@@ -74,7 +74,16 @@ def avatar(tmp_path: Path):
     (dist / "assets" / "app-abc123.js.gz").write_bytes(gzip.compress((dist / "assets" / "app-abc123.js").read_bytes()))
     (dist / "assets" / "model.vrm").write_bytes(b"glTF" + b"\0" * 100)
     (dist / "assets" / "auxiliary-DNBG2ed9.js").write_text(
-        "x;\nif (speechOnly.trim()) {\nbuildingMessage.content += speechOnly;\n}\n", encoding="utf-8")
+        "x;\nif (speechOnly.trim()) {\nbuildingMessage.content += speechOnly;\n}\n"
+        '"message": { "character-name": {\n\t\t\t\t\t"airi": "AIRI",\n\t\t\t\t\t"you": "You"\n} }\n',
+        encoding="utf-8")
+    # As in the build: the signed-out header button and the phone drawer's account row.
+    (dist / "assets" / "pages-CuW_ZXIP.js").write_text(
+        'createBaseVNode("button", {\n\t\t\t\t"p-2": "",\n\t\t\t\ttitle: "Sign in",\n\t\t\t\ttype: "button",\n'
+        "\t\t\t\tonClick: _cache[0] || (_cache[0] = ($event) => unref(authStore).needsLogin = true)\n"
+        "\t\t\t}, []);\ncreateVNode(unref(ghost_button_default), {\n\t\t\t\t\t\t\tblock: \"\",\n\t\t\t\t\t\t\t"
+        'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))\n\t\t\t\t\t\t}, {});\n',
+        encoding="utf-8")
     (dist / "assets" / "auxiliary-DNBG2ed9.js.gz").write_bytes(gzip.compress(b"stale unpatched copy"))
     (tmp_path / "secret.txt").write_text("not for the LAN", encoding="utf-8")
 
@@ -114,7 +123,8 @@ def test_index_gets_the_shim_and_loses_the_insecure_redirect(avatar):
     assert '<script src="/airi/sc-shim.js"></script>' in html
     assert html.index("sc-shim.js") < html.index("<title>")  # before AIRI's own scripts
     conf = json.loads(html.split("window.__SC_AVATAR__=", 1)[1].split("</script>", 1)[0])
-    assert conf == {"model": "cortana", "voice": "alba", "user": "jack"}
+    assert conf == {"model": "cortana", "voice": "alba", "user": "jack", "patchRev": PATCH_REV,
+                    "patched": ["/airi/assets/auxiliary-DNBG2ed9.js", "/airi/assets/pages-CuW_ZXIP.js"]}
     assert TOKEN not in html
 
 
@@ -254,3 +264,23 @@ def test_airi_fixes_are_applied_as_served(avatar):
         assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
         assert b"if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {" in data
         assert b"stale" not in data
+        assert b'"airi": "Cortana",' in data and b'"AIRI"' not in data
+
+
+def test_the_cloud_sign_in_is_hidden(avatar):
+    resp, data = avatar("GET", "/airi/assets/pages-CuW_ZXIP.js")
+    text = data.decode()
+    assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
+    assert text.count('style: { display: "none" },') == 2
+    button = text.split('title: "Sign in",', 1)[1]
+    assert button.index('style: { display: "none" }') < button.index("needsLogin")
+    row = text.split("ghost_button_default", 1)[1]
+    assert row.index('style: { display: "none" }') < row.index('openPanel("account")')
+
+
+def test_shim_refreshes_patched_files_once_per_revision(avatar):
+    _, data = avatar("GET", "/airi/sc-shim.js")
+    shim = data.decode()
+    assert "sc/avatar/patch-rev" in shim and "cache: 'reload'" in shim
+    # Before the first-visit settings are written, so a new browser is told apart from an old one.
+    assert shim.index("sc/avatar/patch-rev") < shim.index("var MARK = 'sc/avatar/settings-v1'")

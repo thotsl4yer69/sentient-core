@@ -10,10 +10,44 @@
  *                      list, and getUserMedia refuses with a clear message).
  * 2. First visit in a browser: point AIRI at sc-core (chat + speech through /airi/v1/), pick
  *    the Neon Siren VRM, skip onboarding. Later changes made in AIRI's settings are kept.
+ * 3. When sc-avatar's fixes to AIRI files change, refetch those files once past the browser cache.
  */
 (function () {
   'use strict';
   var CFG = window.__SC_AVATAR__ || {};
+
+  // ── files sc-avatar patches: replace copies cached before the patch ─────
+  // assets/ used to be served "immutable", so a browser that opened the avatar before a fix kept
+  // the old file. Once per patch revision: fetch those files past the cache (that stores the new
+  // copy), then reload if this page load already ran an old copy from the cache. A browser that
+  // has never opened the avatar has nothing stale and only records the revision.
+  try {
+    var REV_KEY = 'sc/avatar/patch-rev';
+    var files = CFG.patched || [];
+    if (CFG.patchRev && localStorage.getItem(REV_KEY) !== CFG.patchRev) {
+      if (!localStorage.getItem('sc/avatar/settings-v1') || !files.length || !window.fetch) {
+        localStorage.setItem(REV_KEY, CFG.patchRev);
+      } else {
+        if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000);
+        Promise.all(files.map(function (f) {
+          return fetch(f, { cache: 'reload' }).then(function (r) {
+            if (!r.ok) throw new Error(f + ' answered ' + r.status);
+            return r.arrayBuffer();
+          });
+        })).then(function () {
+          localStorage.setItem(REV_KEY, CFG.patchRev);
+          var ranOld = files.some(function (f) {
+            return performance.getEntriesByName(new URL(f, location.origin).href).some(function (e) {
+              return e.initiatorType !== 'fetch' && e.transferSize === 0 && e.decodedBodySize > 0;
+            });
+          });
+          if (ranOld) location.reload();
+        }).catch(function (err) { console.warn('[sc-avatar] could not refresh patched files:', err); });
+      }
+    }
+  } catch (err) {
+    console.warn('[sc-avatar] patched-file refresh skipped:', err);
+  }
 
   // ── crypto.randomUUID ───────────────────────────────────────────────────
   if (window.crypto && typeof crypto.randomUUID !== 'function') {
