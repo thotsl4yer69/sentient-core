@@ -147,7 +147,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "sc-avatar"
     sys_version = ""
     protocol_version = "HTTP/1.1"
-    timeout = 120  # an idle keep-alive connection gives its thread back after this
+    # Socket timeout, for idle keep-alive connections and for each write. The Orin's WiFi can send as
+    # slowly as ~20 KB/s shared by a browser's 6 connections: one 256 KB write then takes minutes, and a
+    # shorter timeout reset the connection mid-file ("Failed to fetch", AIRI's "Startup failed").
+    timeout = 900
 
     # ── plumbing ──────────────────────────────────────────────────────────
     def log_message(self, fmt: str, *args) -> None:  # http.server's per-request noise
@@ -273,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             with src.open("rb") as f:
-                shutil.copyfileobj(f, self.wfile, 256 * 1024)
+                shutil.copyfileobj(f, self.wfile, 64 * 1024)
 
     # ── sc-core ───────────────────────────────────────────────────────────
     def _api(self, endpoint: str) -> None:
