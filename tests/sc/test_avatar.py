@@ -73,6 +73,9 @@ def avatar(tmp_path: Path):
     (dist / "assets" / "app-abc123.js").write_text("console.log('app')\n" * 50, encoding="utf-8")
     (dist / "assets" / "app-abc123.js.gz").write_bytes(gzip.compress((dist / "assets" / "app-abc123.js").read_bytes()))
     (dist / "assets" / "model.vrm").write_bytes(b"glTF" + b"\0" * 100)
+    (dist / "assets" / "auxiliary-DNBG2ed9.js").write_text(
+        "x;\nif (speechOnly.trim()) {\nbuildingMessage.content += speechOnly;\n}\n", encoding="utf-8")
+    (dist / "assets" / "auxiliary-DNBG2ed9.js.gz").write_bytes(gzip.compress(b"stale unpatched copy"))
     (tmp_path / "secret.txt").write_text("not for the LAN", encoding="utf-8")
 
     FakeCore.seen = []
@@ -241,3 +244,13 @@ def test_the_proxy_sends_sc_core_only_the_words(avatar):
     assert resp.status == 200
     sent = json.loads(FakeCore.seen[-1][3])
     assert sent["messages"] == [{"role": "user", "content": "Hello! Please introduce yourself?"}]
+
+
+def test_airi_fixes_are_applied_as_served(avatar):
+    for headers in ({}, {"Accept-Encoding": "gzip"}):
+        resp, data = avatar("GET", "/airi/assets/auxiliary-DNBG2ed9.js", headers=headers)
+        if resp.getheader("Content-Encoding") == "gzip":
+            data = gzip.decompress(data)
+        assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
+        assert b"if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {" in data
+        assert b"stale" not in data

@@ -21,6 +21,7 @@ Environment (sc-avatar.service sets these):
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import logging
@@ -57,6 +58,15 @@ TYPES = {
 INSECURE_REDIRECT = re.compile(
     r"(?:<!-- Orin candidate needs HTTPS[^>]*-->\s*)?<script>\s*if \(!window\.isSecureContext\)[^<]*</script>\s*")
 FALLBACK_MODEL = "cortana"
+# Fixes to the AIRI build, applied as a file is served (the build on disk stays as restored).
+# A fix whose text isn't found exactly once is skipped with a warning, never half-applied.
+PATCHES: dict[str, list[tuple[str, str]]] = {
+    "assets/auxiliary-DNBG2ed9.js": [
+        # AIRI's chat drops stream pieces that are only whitespace from the reply it shows (not from
+        # what it speaks), so Gemma's "parameters" "," " " "Jack" showed as "parameters,Jack".
+        ("if (speechOnly.trim()) {", "if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {"),
+    ],
+}
 # AIRI wraps each user turn as "[YYYY-MM-DD HH:MM] text\n[Context]\n- source: ..." where the context
 # carries AIRI's own runtime prompt (its <|ACT {...}|> emotion tokens, emoji rules). sc-core has its
 # own persona and memory: it gets the person's words only, and AIRI's control tokens never reach it.
@@ -128,6 +138,7 @@ class Server(ThreadingHTTPServer):
         self.cfg = cfg
         self.shim = Path(__file__).with_name("shim.js").read_bytes()
         self.model: str | None = None  # sc-core's model id, asked for once it answers
+        self.patched: dict[str, tuple[bytes, bytes]] = {}  # rel -> (body, gzipped body)
         super().__init__((cfg.host, cfg.port), handler)
 
 
@@ -236,6 +247,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, "not_found", "No such file.")
             return
         ctype = TYPES.get(target.suffix.lower(), "application/octet-stream")
+        patched = patched_asset(self.server, rel, target)
+        if patched is not None:
+            gzipped = "gzip" in (self.headers.get("Accept-Encoding") or "")
+            extra = {"Cache-Control": "no-cache", "Vary": "Accept-Encoding", "X-Content-Type-Options": "nosniff"}
+            if gzipped:
+                extra["Content-Encoding"] = "gzip"
+            self._send(200, patched[1] if gzipped else patched[0], ctype, extra)
+            return
         gz = target.with_name(target.name + ".gz")
         has_gz = gz.is_file()
         use_gz = has_gz and "gzip" in (self.headers.get("Accept-Encoding") or "")
@@ -318,6 +337,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
         finally:
             conn.close()  # if the browser went away mid-reply, sc-core sees it and stops the turn
+
+
+def patched_asset(server: Server, rel: str, path: Path) -> tuple[bytes, bytes] | None:
+    """The file with its PATCHES applied (and gzipped), cached; None when none apply."""
+    if rel not in PATCHES:
+        return None
+    if rel not in server.patched:
+        text = path.read_text(encoding="utf-8")
+        for old, new in PATCHES[rel]:
+            n = text.count(old)
+            if n != 1:
+                log.warning("AIRI fix not applied to %s: its text occurs %d times", rel, n)
+                continue
+            text = text.replace(old, new)
+        body = text.encode("utf-8")
+        server.patched[rel] = (body, gzip.compress(body, 6))
+    return server.patched[rel]
 
 
 def make_server(cfg: Config) -> Server:

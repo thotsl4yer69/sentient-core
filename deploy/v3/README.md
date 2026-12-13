@@ -308,6 +308,9 @@ lip-sync worklet on the page instead and fills in the others, so the avatar talk
 mouth in Chrome, Edge, Firefox and Safari. The microphone stays off over HTTP: type, or talk to
 the Orin's speakerphone (sc-voice). AIRI adds a time stamp and its own prompt to every message;
 sc-avatar passes sc-core the words only, so sc-core's persona and memory stay as they are.
+One AIRI bug is fixed as the file is served (`PATCHES` in `sc/avatar/server.py`; the build on
+disk is untouched): its chat dropped stream pieces that are only a space, so replies showed as
+"parameters,Jack" while the voice said them right.
 VRM files are large (14 MB gzipped): the first load takes a while over WiFi, then the browser
 keeps them.
 
