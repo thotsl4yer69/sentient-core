@@ -1,0 +1,5 @@
+# Models sc-llm can serve, one loaded at a time (sc-model lists and switches them).
+# Copy to /etc/sc/models.conf. Columns: ID  FILE (in /opt/sc/models)  CONTEXT  LABEL...
+# A file bigger than SC_LLM_MEMORY in /etc/sc/llm.env is refused; one that loads but can't answer is rolled back.
+gemma4-e2b       gemma-4-E2B_q4_0-it.gguf                               4096  Gemma 4 E2B, the default
+huihui-qwen3-4b  Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf  4096  Qwen3 4B Instruct 2507, abliterated (Huihui)
