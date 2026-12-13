@@ -79,6 +79,20 @@ class Settings:
     tts_voice: Path | None = None
     tts_max_chars: int = 2000
 
+    # MQTT: the Orin's own mosquitto, bridged to Home Assistant's broker. The password comes from
+    # the environment (SC_MQTT_PASSWORD, from /etc/sc/mqtt.env), never from this file.
+    mqtt_host: str = "127.0.0.1"
+    mqtt_port: int = 1883
+    mqtt_user: str = ""
+    mqtt_password: str = ""
+    # Cortana controls KEEP's house through Home Assistant (sc/home.py). How long a turn waits
+    # for Home Assistant to confirm a command before she answers anyway.
+    home_control: bool = False
+    home_wait_voice_s: float = 4.0
+    home_wait_chat_s: float = 15.0
+    # Camera detections and radio in her context (sc/senses.py).
+    senses: bool = False
+
     @property
     def lan_exposed(self) -> bool:
         return self.bind_host not in {"127.0.0.1", "::1", "localhost"}
@@ -116,6 +130,8 @@ def load_settings(
             data = tomllib.load(handle)
         known = {f.name for f in fields(Settings)}
         unknown = set(data) - known
+        if "mqtt_password" in data:
+            raise ValueError(f"mqtt_password must not be in {config_path}: set SC_MQTT_PASSWORD (/etc/sc/mqtt.env)")
         if unknown:
             raise ValueError(f"unknown settings in {config_path}: {sorted(unknown)}")
         values.update(data)

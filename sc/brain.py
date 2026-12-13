@@ -10,6 +10,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 from sc.config import Settings
+from sc.home import Command, HomeControl, Miss
+from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, people
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
@@ -50,12 +52,15 @@ class TurnResult:
 
 
 class Brain:
-    def __init__(self, settings: Settings, store: MemoryStore, llm: LLMClient, *, voice_enabled: bool = False):
+    def __init__(self, settings: Settings, store: MemoryStore, llm: LLMClient, *, voice_enabled: bool = False,
+                 home: HomeControl | None = None, senses=None):
         self.settings = settings
         self.store = store
         self.llm = llm
         self.persona = load_persona(settings.persona_path)
-        self.capabilities = Capabilities(voice=voice_enabled)
+        self.voice_enabled = voice_enabled
+        self.home = home
+        self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
         self._db_check: tuple[float, bool] = (0.0, True)
         self.engine = TurnEngine(
             llm,
@@ -91,10 +96,15 @@ class Brain:
             log = await asyncio.to_thread(self.store.history, session, self.settings.history_turns)
             history = history_from_log(log, session)
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
+        house = self.home.describe() if self.home is not None else None
+        seen = self.senses.describe() if self.senses is not None else None
+        note = await self._house_command(text, speaker, req.kind) if house else None
+        if note:
+            user_line = f"{user_line}\n\n{note}"
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
-            capabilities=self.capabilities,
+            capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None),
             session=session,
             speaker=speaker,
             kind=req.kind,
@@ -102,12 +112,27 @@ class Brain:
             history=history,
             user_text=user_line,
             timezone=self.settings.timezone,
+            context=[house, seen],
         )
         turn = Turn(kind=req.kind, user=speaker)
         # Log and remember after recall, so this message can't recall itself.
         await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id)
         await asyncio.to_thread(self.store.remember, session, speaker, text)
         return turn, session, messages, len(memories)
+
+    async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
+        """Run a house command found in the message; the note tells the model what really happened."""
+        try:
+            found = parse_house(text, self.home.catalog)
+        except Exception:  # a parser bug must never cost the reply
+            logger.exception("house parser failed")
+            return None
+        if isinstance(found, Miss):
+            return f"[House: {found.note}]"
+        if isinstance(found, Command):
+            wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+            return await self.home.run(found, speaker, wait)
+        return None
 
     async def respond(self, req: TurnRequest, prepared=None) -> AsyncIterator[tuple[str, TurnResult]]:
         """Yield ``(delta, result)`` pairs; ``result`` is the same object each

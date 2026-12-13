@@ -9,6 +9,8 @@ Type=simple
 User=sc
 Group=sc
 Environment=SC_CONFIG=/etc/sc/sc.toml PYTHONUNBUFFERED=1
+# sc-core's MQTT login (house control, senses): install.sh --house writes it, root 0600.
+EnvironmentFile=-/etc/sc/mqtt.env
 ExecStart=/opt/sc/venv/bin/python -m sc.core
 # sc-core starts even while the model is still loading; /healthz reports
 # "degraded" until llama-server answers, and voice turns speak a fallback.

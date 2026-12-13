@@ -17,8 +17,10 @@ import uvicorn
 from sc.api import create_app
 from sc.auth import load_tokens
 from sc.brain import Brain
+from sc.bus import Bus
 from sc.config import load_settings
 from sc.embed import MiniLMEncoder
+from sc.home import HomeControl
 from sc.llm import LLMClient
 from sc.memory import MemoryStore
 
@@ -46,7 +48,19 @@ async def serve(argv: list[str] | None = None) -> int:
     store = MemoryStore(settings.db_path, encoder)
     llm = LLMClient(settings.llm_url, settings.llm_model, connect_timeout_s=settings.llm_connect_timeout_s,
                     thinking=settings.llm_thinking)
-    brain = Brain(settings, store, llm, voice_enabled=args.voice)
+    bus = home = senses = None
+    if settings.home_control or settings.senses:
+        bus = Bus(settings.mqtt_host, settings.mqtt_port, settings.mqtt_user, settings.mqtt_password)
+        if settings.home_control:
+            home = HomeControl(bus)
+        if settings.senses:
+            from sc.senses import Senses
+
+            senses = Senses(bus)
+        bus.start()
+        if home is not None:
+            asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
+    brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses)
     app = create_app(settings, brain, tokens)
 
     tls = {}
@@ -69,10 +83,18 @@ async def serve(argv: list[str] | None = None) -> int:
     try:
         await server.serve()
     finally:
+        if bus is not None:
+            bus.stop()
         await llm.close()
         store.close()
         logger.info("sc-core stopped")
     return 0
+
+
+def _refresh_when_connected(bus: Bus, home: HomeControl) -> None:
+    """Ask Home Assistant for a fresh catalog once MQTT is up (it is retained, but may be old)."""
+    if bus.connected.wait(30):
+        home.ask_refresh()
 
 
 def main(argv: list[str] | None = None) -> int:
