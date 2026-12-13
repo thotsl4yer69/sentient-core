@@ -11,6 +11,7 @@
  * 2. First visit in a browser: point AIRI at sc-core (chat + speech through /airi/v1/), pick
  *    the Neon Siren VRM, skip onboarding. Later changes made in AIRI's settings are kept.
  * 3. When sc-avatar's fixes to AIRI files change, refetch those files once past the browser cache.
+ * 4. On HTTPS (port 8781), turn on AIRI's microphone and point its hearing at the Orin's whisper.
  */
 (function () {
   'use strict';
@@ -346,5 +347,31 @@
     }
   } catch (err) {
     console.error('[sc-avatar] could not write first-visit settings:', err);
+  }
+
+  // ── HTTPS: the microphone works, so AIRI listens (once per browser) ────
+  // Speech goes to /airi/v1/audio/transcriptions: ffmpeg, then the Orin's whisper (sc-stt).
+  try {
+    var MIC = 'sc/avatar/mic-v1';
+    if (window.isSecureContext && !localStorage.getItem(MIC)) {
+      var readMic = function (key) { try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) { return {}; } };
+      var conf = readMic('settings/providers/configured');
+      var add = readMic('settings/providers/added');
+      conf['openai-compatible-audio-transcription'] = {
+        id: 'openai-compatible-audio-transcription', definitionId: 'openai-compatible-audio-transcription',
+        config: { apiKey: 'sc-avatar', baseUrl: new URL('/airi/v1/', location.origin).href, model: 'whisper' },
+        status: 'configured', configuredBy: 'user',
+      };
+      add['openai-compatible-audio-transcription'] = true;
+      localStorage.setItem('settings/providers/configured', JSON.stringify(conf));
+      localStorage.setItem('settings/providers/added', JSON.stringify(add));
+      localStorage.setItem('settings/hearing/active-provider', 'openai-compatible-audio-transcription');
+      localStorage.setItem('settings/hearing/active-model', 'whisper');
+      localStorage.setItem('settings/hearing/auto-send-enabled', 'true');
+      localStorage.setItem('settings/audio/input/enabled', 'true');
+      localStorage.setItem(MIC, new Date().toISOString());
+    }
+  } catch (err) {
+    console.error('[sc-avatar] could not write microphone settings:', err);
   }
 })();

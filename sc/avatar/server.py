@@ -4,9 +4,12 @@
     /airi/...         -> the AIRI build (precompressed .gz copies are used when the browser
                          accepts gzip; unknown extension-less paths get the app, for its router)
     /airi/sc-shim.js  -> shim.js (insecure-context fill-ins + first-visit AIRI settings)
+    /airi/ca.crt      -> the local CA certificate (deploy/v3/make-cert.sh), to install on a phone or PC
     /airi/v1/...      -> sc-core on loopback, with the configured person's token added:
                          POST chat/completions (streamed), POST audio/speech, GET models.
-                         GET audio/voices is answered here. Nothing else is passed on.
+                         GET audio/voices is answered here. POST audio/transcriptions (the browser
+                         microphone, HTTPS only in browsers) goes through ffmpeg to sc-stt.
+                         Nothing else is passed on.
     /healthz          -> {"status": "ok"}
 
 Environment (sc-avatar.service sets these):
@@ -17,6 +20,11 @@ Environment (sc-avatar.service sets these):
     SC_AVATAR_TOKENS  sc-core's token file (default /etc/sc/tokens)
     SC_AVATAR_USER    whose token the avatar talks with (default jack): memory is that person's
     SC_AVATAR_VOICE   the voice name AIRI shows (default alba); sc-core speaks with its own Piper voice
+    SC_AVATAR_STT     sc-stt's (whisper-server) host:port (default 127.0.0.1:18081)
+    SC_AVATAR_TLS_PORT  also serve HTTPS on this port (e.g. 8781), with SC_AVATAR_TLS_CERT and
+                      SC_AVATAR_TLS_KEY (default /etc/sc/tls/server.{crt,key}). Browsers only allow the
+                      microphone on HTTPS. Plain HTTP on SC_AVATAR_PORT keeps working.
+    SC_AVATAR_CA      the CA certificate offered at /airi/ca.crt (default /etc/sc/tls/ca.crt)
 """
 
 from __future__ import annotations
@@ -29,7 +37,13 @@ import logging
 import os
 import re
 import shutil
+import ssl
+import subprocess
 import sys
+import threading
+import uuid
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +55,7 @@ BASE = "/airi/"
 API = BASE + "v1/"
 SHIM = BASE + "sc-shim.js"
 MAX_BODY = 1 << 20
+MAX_AUDIO = 10 << 20  # one spoken turn: a few hundred KB of webm/opus, at most ~1 MB of WAV
 CONFIG_ERROR = 78  # systemd: RestartPreventExitStatus=78
 # The sc-core endpoints the page may reach. Everything else under /airi/v1/ is a 404.
 PROXIED = frozenset({("POST", "chat/completions"), ("POST", "audio/speech"), ("GET", "models")})
@@ -101,6 +116,9 @@ class Config:
     core_port: int = 8770
     user: str = "jack"
     voice: str = "alba"
+    stt_host: str = "127.0.0.1"
+    stt_port: int = 18081
+    ca_cert: Path | None = None
 
 
 def human_text(text: str, role: str) -> str:
@@ -150,12 +168,25 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, cfg: Config, handler: type[BaseHTTPRequestHandler]):
+    def __init__(self, cfg: Config, handler: type[BaseHTTPRequestHandler], *, port: int | None = None,
+                 tls: ssl.SSLContext | None = None):
         self.cfg = cfg
         self.shim = Path(__file__).with_name("shim.js").read_bytes()
         self.model: str | None = None  # sc-core's model id, asked for once it answers
         self.patched: dict[str, tuple[bytes, bytes]] = {}  # rel -> (body, gzipped body)
-        super().__init__((cfg.host, cfg.port), handler)
+        super().__init__((cfg.host, cfg.port if port is None else port), handler)
+        if tls is not None:
+            # The handshake runs in the request's own thread (first read), so a slow or refusing
+            # client can't hold up accept() for everyone else.
+            self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionError, TimeoutError)):
+            # Typically a browser that doesn't trust the local CA yet.
+            log.info("%s: connection dropped: %s", client_address[0], exc)
+            return
+        super().handle_error(request, client_address)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -224,6 +255,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(405, "method_not_allowed", "Only /airi/v1/ takes POST.")
             elif path == SHIM:
                 self._send(200, self.server.shim, TYPES[".js"], {"Cache-Control": "no-cache"})
+            elif path == BASE + "ca.crt":
+                ca = self.server.cfg.ca_cert
+                if ca is None or not ca.is_file():
+                    self._error(404, "not_found", "No local CA here (deploy/v3/make-cert.sh makes one).")
+                else:
+                    self._send(200, ca.read_bytes(), "application/x-x509-ca-cert",
+                               {"Content-Disposition": 'attachment; filename="sentient-core-ca.crt"',
+                                "Cache-Control": "no-cache"})
             elif path.startswith(BASE):
                 self._static(unquote(path[len(BASE):]))
             else:
@@ -301,12 +340,16 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
+        limit = MAX_AUDIO if endpoint == "audio/transcriptions" else MAX_BODY
+        if length < 0 or length > limit:
             self.close_connection = True
             self._error(413, "body_too_large", "Request body too large.")
             return
         body = self.rfile.read(length) if length else b""
         method = self.command
+        if method == "POST" and endpoint == "audio/transcriptions":
+            self._transcribe(body)
+            return
         if method == "GET" and endpoint == "audio/voices":
             name = self.server.cfg.voice
             self._json(200, {"voices": [{"id": name, "name": f"{name.title()} (Piper, on the Orin)"}]})
@@ -317,6 +360,56 @@ class Handler(BaseHTTPRequestHandler):
         if endpoint == "chat/completions":
             body = clean_chat(body)
         self._proxy(method, "/v1/" + endpoint, body)
+
+    def _transcribe(self, body: bytes) -> None:
+        """OpenAI-style transcription: the multipart 'file' (any format the browser recorded), converted
+        to 16 kHz mono WAV by ffmpeg, transcribed by sc-stt. Answers {"text": ...}."""
+        ctype = self.headers.get("Content-Type") or ""
+        audio = body
+        if ctype.startswith("multipart/"):
+            msg = BytesParser(policy=email_policy).parsebytes(
+                b"Content-Type: " + ctype.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body)
+            audio = next((p.get_payload(decode=True) for p in msg.iter_parts()
+                          if p.get_param("name", header="content-disposition") == "file"), b"") or b""
+        if not audio:
+            self._error(400, "no_audio", "No audio file in the request.")
+            return
+        try:
+            wav = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-t", "30", "-ac", "1",
+                                  "-ar", "16000", "-f", "wav", "-acodec", "pcm_s16le", "pipe:1"],
+                                 input=audio, capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("ffmpeg failed: %s", exc)
+            self._error(500, "convert_failed", "The recording could not be converted.")
+            return
+        if wav.returncode or len(wav.stdout) <= 44:
+            self._error(400, "bad_audio", "The recording could not be decoded.")
+            return
+        boundary = uuid.uuid4().hex
+        form = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+                f"Content-Type: audio/wav\r\n\r\n").encode() + wav.stdout + f"\r\n--{boundary}--\r\n".encode()
+        cfg = self.server.cfg
+        conn = http.client.HTTPConnection(cfg.stt_host, cfg.stt_port, timeout=60)
+        try:
+            conn.request("POST", "/inference", body=form,
+                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read() or b"{}")
+            if resp.status != 200:
+                raise ValueError(f"sc-stt answered {resp.status}: {data}")
+        except (OSError, ValueError) as exc:
+            log.warning("sc-stt did not transcribe: %s", exc)
+            self._json(502, {"error": {"message": "Speech recognition is not answering.", "type": "server_error",
+                                       "code": "stt_unreachable"}})
+            return
+        finally:
+            conn.close()
+        text = " ".join(str(data.get("text", "")).split())
+        if re.fullmatch(r"[\[(][^\])]*[\])]", text):  # whisper's "[BLANK_AUDIO]", "(wind blowing)"
+            text = ""
+        log.info("transcribed %d bytes of audio: %d characters", len(audio), len(text))
+        self._json(200, {"text": text})
 
     def _proxy(self, method: str, path: str, body: bytes) -> None:
         cfg = self.server.cfg
@@ -376,8 +469,15 @@ def patched_asset(server: Server, rel: str, path: Path) -> tuple[bytes, bytes] |
     return server.patched[rel]
 
 
-def make_server(cfg: Config) -> Server:
-    return Server(cfg, Handler)
+def make_server(cfg: Config, *, port: int | None = None, tls: ssl.SSLContext | None = None) -> Server:
+    return Server(cfg, Handler, port=port, tls=tls)
+
+
+def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(str(cert), str(key))
+    return ctx
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -395,15 +495,31 @@ def main(argv: list[str] | None = None) -> None:
         log.error("can't get %s's token: %s", user, exc)
         sys.exit(CONFIG_ERROR)
     core_host, _, core_port = env.get("SC_AVATAR_CORE", "127.0.0.1:8770").rpartition(":")
+    stt_host, _, stt_port = env.get("SC_AVATAR_STT", "127.0.0.1:18081").rpartition(":")
     cfg = Config(dist=dist, token=token, host=env.get("SC_AVATAR_HOST", "0.0.0.0"),
                  port=int(env.get("SC_AVATAR_PORT", "8780")), core_host=core_host or "127.0.0.1",
-                 core_port=int(core_port), user=user, voice=env.get("SC_AVATAR_VOICE", "alba"))
-    httpd = make_server(cfg)
+                 core_port=int(core_port), user=user, voice=env.get("SC_AVATAR_VOICE", "alba"),
+                 stt_host=stt_host or "127.0.0.1", stt_port=int(stt_port),
+                 ca_cert=Path(env.get("SC_AVATAR_CA", "/etc/sc/tls/ca.crt")))
+    servers = [make_server(cfg)]
     log.info("sc-avatar: http://%s:%d%s (sc-core %s:%d, talking as %s)", cfg.host, cfg.port, BASE,
              cfg.core_host, cfg.core_port, user)
+    tls_port = env.get("SC_AVATAR_TLS_PORT", "").strip()
+    if tls_port:
+        cert = Path(env.get("SC_AVATAR_TLS_CERT", "/etc/sc/tls/server.crt"))
+        key = Path(env.get("SC_AVATAR_TLS_KEY", "/etc/sc/tls/server.key"))
+        try:
+            servers.append(make_server(cfg, port=int(tls_port), tls=tls_context(cert, key)))
+            log.info("sc-avatar: https://%s:%s%s (certificate %s)", cfg.host, tls_port, BASE, cert)
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            # Plain HTTP still works; the microphone needs the certificate (deploy/v3/make-cert.sh).
+            log.warning("HTTPS on :%s not started (%s): plain HTTP only", tls_port, exc)
+    for extra in servers[1:]:
+        threading.Thread(target=extra.serve_forever, name="https", daemon=True).start()
     try:
-        httpd.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        httpd.server_close()
+        for s in servers:
+            s.server_close()

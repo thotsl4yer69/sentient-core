@@ -184,9 +184,12 @@ def test_speech_and_models_pass_through(avatar):
 def test_other_core_endpoints_are_not_reachable(avatar):
     before = len(FakeCore.seen)
     for method, path in (("POST", "/airi/v1/background/completions"), ("POST", "/airi/v1/turns/x/cancel"),
-                         ("GET", "/airi/v1/healthz"), ("POST", "/airi/v1/audio/transcriptions")):
+                         ("GET", "/airi/v1/healthz")):
         resp, _ = avatar(method, path, body=b"{}" if method == "POST" else None)
         assert resp.status == 404, path
+    # Transcription is answered here (ffmpeg + sc-stt), never by sc-core.
+    resp, _ = avatar("POST", "/airi/v1/audio/transcriptions", body=b"{}")
+    assert resp.status in (400, 500)
     assert len(FakeCore.seen) == before
 
 
@@ -284,3 +287,123 @@ def test_shim_refreshes_patched_files_once_per_revision(avatar):
     assert "sc/avatar/patch-rev" in shim and "cache: 'reload'" in shim
     # Before the first-visit settings are written, so a new browser is told apart from an old one.
     assert shim.index("sc/avatar/patch-rev") < shim.index("var MARK = 'sc/avatar/settings-v1'")
+
+
+class FakeWhisper(BaseHTTPRequestHandler):
+    """whisper-server's /inference: checks it got 16 kHz mono WAV in the 'file' field."""
+
+    protocol_version = "HTTP/1.1"
+    got: ClassVar[list[bytes]] = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        FakeWhisper.got.append(body)
+        ok = self.path == "/inference" and b'name="file"' in body and b"RIFF" in body and b"WAVEfmt" in body
+        reply = json.dumps({"text": " Turn on movie mode. " if ok else "bad request"}).encode()
+        self.send_response(200 if ok else 400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+
+def _wav(seconds: float = 0.5, rate: int = 44100) -> bytes:
+    import io
+    import math
+    import struct
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        frames = b"".join(struct.pack("<hh", int(8000 * math.sin(i / 20)), 0) for i in range(int(rate * seconds)))
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+def _multipart(audio: bytes) -> tuple[bytes, str]:
+    b = "xyzBOUNDARY"
+    body = (f"--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n"
+            f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n").encode() + audio + f"\r\n--{b}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={b}"
+
+
+def test_microphone_audio_is_converted_and_transcribed(tmp_path):
+    import shutil as sh
+
+    if not sh.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    whisper = ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
+    _serve(whisper)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html><head></head></html>", encoding="utf-8")
+    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, stt_host="127.0.0.1",
+                 stt_port=whisper.server_address[1])
+    server = make_server(cfg)
+    _serve(server)
+    body, ctype = _multipart(_wav())
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+    conn.request("POST", "/airi/v1/audio/transcriptions", body=body, headers={"Content-Type": ctype})
+    resp = conn.getresponse()
+    data = json.loads(resp.read())
+    assert resp.status == 200 and data == {"text": "Turn on movie mode."}
+    sent = FakeWhisper.got[-1]
+    assert b"\x80>\x00\x00" in sent  # 16000 Hz in the WAV header ffmpeg wrote
+    conn.request("POST", "/airi/v1/audio/transcriptions", body=b"not audio", headers={"Content-Type": "audio/webm"})
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.status == 400
+    conn.close()
+    server.shutdown()
+    whisper.shutdown()
+
+
+def test_https_listener_serves_the_page_and_the_ca(tmp_path):
+    import shutil as sh
+    import ssl
+    import subprocess
+
+    from sc.avatar.server import tls_context
+
+    if not sh.which("openssl"):
+        pytest.skip("openssl not installed")
+    key, crt = tmp_path / "server.key", tmp_path / "server.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-days", "1", "-keyout", str(key), "-out", str(crt), "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html><head></head><body>AIRI</body></html>", encoding="utf-8")
+    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, ca_cert=crt)
+    plain = make_server(cfg)
+    secure = make_server(cfg, port=0, tls=tls_context(crt, key))
+    _serve(plain)
+    _serve(secure)
+    ctx = ssl.create_default_context(cafile=str(crt))
+    conn = http.client.HTTPSConnection("127.0.0.1", secure.server_address[1], context=ctx, timeout=10)
+    conn.request("GET", "/airi/")
+    resp = conn.getresponse()
+    assert resp.status == 200 and b"sc-shim.js" in resp.read()
+    conn.close()
+    # A client that doesn't trust the certificate is dropped without hurting the server.
+    bad = http.client.HTTPSConnection("127.0.0.1", secure.server_address[1], timeout=10,
+                                      context=ssl.create_default_context())
+    with pytest.raises(ssl.SSLError):
+        bad.request("GET", "/airi/")
+    # Plain HTTP still works, and offers the CA certificate for phones.
+    conn = http.client.HTTPConnection("127.0.0.1", plain.server_address[1], timeout=10)
+    conn.request("GET", "/airi/ca.crt")
+    resp = conn.getresponse()
+    assert resp.status == 200 and resp.read() == crt.read_bytes()
+    assert resp.getheader("Content-Type") == "application/x-x509-ca-cert"
+    conn.close()
+    for s in (plain, secure):
+        s.shutdown()
+        s.server_close()
