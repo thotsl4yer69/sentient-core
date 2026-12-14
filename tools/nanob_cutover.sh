@@ -53,7 +53,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SC_USERS=jack
 V3_UNITS=(sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service)
 # Installed later (install.sh --avatar / --model-picker): checked when present.
-V3_OPTIONAL=(sc-avatar.service sc-model-picker.service sc-oracle.service)
+V3_OPTIONAL=(sc-avatar.service sc-model-picker.service sc-oracle.service sc-agent.service sc-wyoming.service sc-net.service)
 GO=0
 RESULT_FILE=""
 
@@ -423,6 +423,13 @@ verify() {
       code=$(curl -s -m 5 --cacert /etc/sc/tls/ca.crt -o /dev/null -w '%{http_code}' https://localhost:8781/airi/ || true)
       if [[ "$code" == 200 ]]; then ok "avatar HTTPS answers on :8781"; else warn "avatar HTTPS on :8781 answered '$code'"; fail=1; fi
     fi
+  fi
+  if exists sc-agent.service; then
+    code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:11434/api/tags || true)
+    if [[ "$code" == 200 ]]; then ok "Home Assistant agent (Ollama API) answers on :11434"; else warn "agent on :11434 answered '$code'"; fail=1; fi
+  fi
+  if exists sc-wyoming.service; then
+    if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/10300' 2>/dev/null; then ok "Wyoming speech-to-text listens on :10300"; else warn "nothing on :10300 (sc-wyoming)"; fail=1; fi
   fi
   while IFS=$'\t' read -r u s; do
     [[ "$s" == active ]] || continue
