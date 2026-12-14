@@ -159,7 +159,8 @@ def route_prompt(text: str) -> list[dict[str, str]]:
             "playlists, podcasts on the house speakers), tv_app (open an app such as Netflix or YouTube on the "
             "LG TV; query is the app name), jellyfin (a TV show or film from the home Jellyfin library), movie "
             "(a film from the Orin movie archive; query is the title), none (anything else). 'where' is the room "
-            "or screen named, or empty. Answer with JSON only."},
+            "or screen named, or empty. A named show or film is jellyfin unless an app is named; never guess an app "
+            "the person didn't name. Answer with JSON only."},
         {"role": "user", "content": text},
     ]
 
