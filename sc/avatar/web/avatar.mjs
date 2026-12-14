@@ -19,7 +19,7 @@ const RELAX = [
 const OUTFIT = { color: new THREE.Color(0x231833), sheen: new THREE.Color(0x8f6ad8) };
 const VIEWS = { // camera target height (fraction of body height) and distance (in body heights)
   portrait: { y: 0.915, dist: 0.62, fov: 24 },
-  bust: { y: 0.84, dist: 0.95, fov: 26 },
+  bust: { y: 0.87, dist: 0.74, fov: 26 },
   full: { y: 0.52, dist: 1.9, fov: 30 },
 };
 
@@ -287,12 +287,17 @@ export class Speaker {
     text = String(text || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
     if (!text || !this.enabled) return;
     this.unlock();
-    const gen = this.gen;
+    const gen = this.gen, t0 = performance.now(), times = {};
     const job = fetch(this.url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input: text.slice(0, 1000), response_format: 'wav' }) })
       .then(r => { if (!r.ok) throw new Error(`speech ${r.status}`); return r.arrayBuffer(); })
-      .then(b => this.ctx.decodeAudioData(b))
-      .then(buffer => ({ buffer, track: analyse(buffer), text, gen }))
+      .then(b => { times.fetchMs = Math.round(performance.now() - t0); return this.ctx.decodeAudioData(b); })
+      .then(buffer => {
+        const t1 = performance.now(), track = analyse(buffer);
+        times.analyseMs = Math.round(performance.now() - t1);
+        this.stats.last = times;
+        return { buffer, track, text, gen };
+      })
       .catch(e => ({ error: e, gen }));
     this.queue.push(job);
     if (!this.playing) this.pump();
