@@ -158,8 +158,10 @@ def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
     best = None
     for zone in root.glob("thermal_zone*/temp"):
         try:
-            c = int(zone.read_bytes().strip()) / 1000
-        except (OSError, ValueError, TypeError):  # a Tegra zone that can't be read right now
+            with zone.open("rb") as f:
+                raw = f.read()
+            c = int((raw or b"").strip()) / 1000
+        except (OSError, ValueError, TypeError, AttributeError):  # Tegra zones can answer EAGAIN
             continue
         if 0 < c < 150 and (best is None or c > best):
             best = c
@@ -309,7 +311,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/healthz":
                 self._json(200, {"status": "ok"})
             elif path.startswith("/api/"):
-                self._api(path[len("/api/"):])
+                try:
+                    self._api(path[len("/api/"):])
+                except (BrokenPipeError, ConnectionResetError):
+                    raise
+                except Exception:  # one bad request must not drop the connection without an answer
+                    log.exception("%s %s failed", self.command, path)
+                    self.close_connection = True
+                    self._json(500, {"error": {"message": "sc-avatar failed on this request (see its log).",
+                                               "type": "server_error", "code": "internal"}})
             elif self.command == "POST":
                 self.close_connection = True  # the body was not read
                 self._error(405, "method_not_allowed", "Only /api/ takes POST.")
