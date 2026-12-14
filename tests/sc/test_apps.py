@@ -6,7 +6,6 @@ import http.server
 import json
 import threading
 
-import jinja2
 import pytest
 
 from sc import apps
@@ -35,6 +34,7 @@ def test_ids_unique_and_entities_named():
 
 def test_templates_read_the_state_message():
     """The value templates HA will run, rendered against a real check() result."""
+    jinja2 = pytest.importorskip("jinja2")  # HA's template engine; not a dependency of sc
     http, unit = probes({"web": True, "svc": False, "idle": False})
     state = check((WEB, SVC, IDLE), http, unit)
     env = jinja2.Environment()
