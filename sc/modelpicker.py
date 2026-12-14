@@ -8,6 +8,10 @@ with ``sudo sc-model use`` on the Orin shows up in Home Assistant within ``POLL_
 MQTT goes to the Orin's own mosquitto; its bridge to Home Assistant's broker carries
 ``sc/state/#`` and ``homeassistant/+/sc_orin/#`` out and ``sc/cmd/#`` in (deploy/v3/README.md, 14).
 
+The ATHENA screen (sc-avatar) uses the same picker over loopback HTTP (``SC_PICKER_HTTP``, default
+127.0.0.1:8773; empty turns it off): ``GET /models`` -> {models: [{id, label}], current, status, busy}
+and ``POST /use {"id": ...}``. One picker, so Home Assistant and ATHENA never switch against each other.
+
 Runs as root (sc-model restarts sc-llm). Settings: /etc/sc/model-picker.env (root, 0600):
     SC_MQTT_HOST=127.0.0.1  SC_MQTT_PORT=1883  SC_MQTT_USER=sc-model  SC_MQTT_PASSWORD=...
 """
@@ -23,6 +27,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 log = logging.getLogger("sc.modelpicker")
@@ -129,6 +134,13 @@ class Picker:
                 self._sent_state = state
                 self.publish(STATUS, self.status, True)
 
+    def refresh_models_only(self) -> None:
+        """Read models.conf and llm.env without publishing (before MQTT is connected)."""
+        with self.lock:
+            self.models = read_models(self.conf, self.models_dir)
+            file = loaded_file(self.env_file)
+            self.current = next((m for m in self.models if m.file == file), None)
+
     def set_status(self, text: str) -> None:
         self.status = text
         self.publish(STATUS, text, True)
@@ -181,6 +193,62 @@ class Picker:
                     self.busy = False
 
 
+    def snapshot(self) -> dict:
+        """What the ATHENA screen shows: the models, which is loaded, and how a switch is going."""
+        with self.lock:
+            return {"models": [{"id": m.id, "label": m.label} for m in self.models],
+                    "current": self.current.id if self.current else None,
+                    "status": self.status, "busy": self.busy}
+
+
+def http_server(picker: Picker, host: str, port: int) -> ThreadingHTTPServer:
+    """Loopback HTTP for sc-avatar: GET /models, POST /use {"id"}. Not reachable from the LAN."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args) -> None:
+            pass
+
+        def _reply(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.split("?")[0] == "/models":
+                self._reply(200, picker.snapshot())
+            else:
+                self._reply(404, {"error": {"message": "not here"}})
+
+        def do_POST(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if self.path != "/use" or not 0 <= length <= 4096:
+                self.close_connection = True
+                self._reply(404 if self.path != "/use" else 413, {"error": {"message": "bad request"}})
+                return
+            try:
+                want = str(json.loads(self.rfile.read(length) or b"{}").get("id") or "")
+            except (ValueError, AttributeError):
+                want = ""
+            if not any(m["id"] == want for m in picker.snapshot()["models"]):
+                self._reply(400, {"error": {"message": f"No model {want[:60]!r} here."}})
+                return
+            log.info("ATHENA asked for %s", want)
+            picker.command(want)
+            self._reply(202, picker.snapshot())
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
 def _env(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -220,6 +288,17 @@ def main() -> None:
                     [os.environ.get("SC_MODEL_BIN", "/usr/local/sbin/sc-model")], publish,
                     url=cfg.get("SC_PICKER_URL") or None)
 
+    picker.refresh_models_only()
+    api = os.environ.get("SC_PICKER_HTTP", "127.0.0.1:8773").strip()
+    if api:
+        host, _, port = api.rpartition(":")
+        try:
+            srv = http_server(picker, host or "127.0.0.1", int(port))
+            threading.Thread(target=srv.serve_forever, name="http", daemon=True).start()
+            log.info("ATHENA's model API on http://%s/", api)
+        except (OSError, ValueError) as exc:
+            log.warning("model API on %s not started: %s", api, exc)
+
     def on_connect(c, userdata, flags, reason, properties=None):
         if reason.is_failure:
             log.warning("MQTT connect refused: %s", reason)
@@ -240,11 +319,13 @@ def main() -> None:
     try:
         while True:
             time.sleep(POLL_S)
-            if client.is_connected():
-                try:
+            try:
+                if client.is_connected():
                     picker.refresh()
-                except OSError as exc:
-                    log.warning("refresh failed: %s", exc)
+                else:
+                    picker.refresh_models_only()  # ATHENA still sees a switch made with sc-model
+            except OSError as exc:
+                log.warning("refresh failed: %s", exc)
     except KeyboardInterrupt:
         pass
     finally:

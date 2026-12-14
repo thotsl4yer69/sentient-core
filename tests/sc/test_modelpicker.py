@@ -121,3 +121,43 @@ def test_the_latest_choice_during_a_switch_runs_next(setup):
     t.join(20)
     assert calls.read_text().split() == ["use", "huihui-qwen3-4b", "use", "gemma4-e2b"]
     assert _last(sent, STATE) == "Gemma 4 E2B" and _last(sent, STATUS) == "Ready"
+
+
+def test_athena_switches_through_the_loopback_api(setup):
+    """The ATHENA screen's GET /models and POST /use: the same Picker, so HA sees the switch too."""
+    import http.client
+    import threading
+
+    from sc.modelpicker import http_server
+
+    picker, sent, *_ = setup
+    picker.refresh_models_only()
+    srv = http_server(picker, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def call(method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        conn.request(method, path, body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        out = resp.status, json.loads(resp.read())
+        conn.close()
+        return out
+
+    code, j = call("GET", "/models")
+    assert code == 200 and j["current"] == "gemma4-e2b" and not j["busy"]
+    assert [m["id"] for m in j["models"]] == ["gemma4-e2b", "huihui-qwen3-4b", "broken"]
+    code, j = call("POST", "/use", b'{"id": "nope"}')
+    assert code == 400
+    code, j = call("POST", "/use", b'{"id": "huihui-qwen3-4b"}')
+    assert code == 202
+    for _ in range(100):
+        code, j = call("GET", "/models")
+        if not j["busy"]:
+            break
+        threading.Event().wait(0.05)
+    assert j["current"] == "huihui-qwen3-4b" and j["status"] == "Ready"
+    assert _last(sent, STATE) == "Qwen3 4B abliterated"  # Home Assistant follows
+    code, _ = call("GET", "/other")
+    assert code == 404
+    srv.shutdown()
+    srv.server_close()

@@ -6,7 +6,7 @@
 #   sudo deploy/v3/install.sh --users jack,partner --enable
 #   sudo deploy/v3/install.sh --users jack --voice      # also speech: STT, TTS, wake word
 #   sudo deploy/v3/install.sh --feed                    # also sc-feed (news + AI timeline PWA)
-#   sudo deploy/v3/install.sh --avatar --model-picker   # also the AIRI avatar (:8780), HA model picker
+#   sudo deploy/v3/install.sh --avatar --model-picker   # also the ATHENA screen (:8780), HA model picker
 #   sudo deploy/v3/install.sh --wheelhouse /path/wheelhouse ...   # offline
 #
 # Idempotent. Never stops, disables or edits any sentient-* or orin-* unit,
@@ -58,7 +58,7 @@ Options:
   --model-repo R --model-file F   GGUF to use (default Gemma 4 E2B QAT q4_0)
   --voice            also install speech: whisper.cpp (built for CUDA), Piper, wake word
   --feed             also install sc-feed: news + AI timeline on :8771, posts written in sc-core's background lane
-  --avatar           also sc-avatar: the AIRI avatar on :8780 for any browser at home (AIRI build in /opt/sc/airi)
+  --avatar           also sc-avatar: the ATHENA screen on :8780 (avatar, chat, model picker, Orin apps)
   --model-picker     also sc-model-picker: the model as a Home Assistant select over MQTT (needs mosquitto)
                      and sc-apps: each Orin app's up/down as Home Assistant sensors (same MQTT login)
   --house            sc-core's own MQTT login, for house control and senses (README section 15)
@@ -396,8 +396,6 @@ fi
 # ── avatar (optional) ───────────────────────────────────────────────────
 if (( AVATAR )); then
   run "$PREFIX/venv/bin/python" -c "import sc.avatar.server"
-  [[ -f "$PREFIX/airi/index.html" ]] \
-    || warn "no AIRI build in $PREFIX/airi: sc-avatar won't start until it is there (README section 13)"
   awk '$1=="jack" && $2 ~ /chat/ {found=1} END{exit !found}' "$ETC/tokens" 2>/dev/null \
     || warn "sc-avatar talks as 'jack' (SC_AVATAR_USER in sc-avatar.service): no 'jack chat' token in $ETC/tokens"
   grep -q '^tts_voice' "$ETC/sc.toml" 2>/dev/null \

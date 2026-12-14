@@ -60,8 +60,8 @@ class App:
 
 
 APPS: tuple[App, ...] = (
-    App("avatar", "Avatar", "mdi:account-voice", 8780, "/airi/"),
-    App("avatar_mic", "Avatar (mic)", "mdi:microphone", 8781, "/airi/", https=True),
+    App("avatar", "ATHENA", "mdi:account-voice", 8780, "/"),
+    App("avatar_mic", "ATHENA (mic)", "mdi:microphone", 8781, "/", https=True),
     App("gods_eye", "Gods Eye", "mdi:eye-circle-outline", 5173),
     App("t3mp3st", "T3MP3ST", "mdi:weather-lightning", 3333, "/ui/"),
     App("iptv", "IPTV lists", "mdi:television-classic", 8088),

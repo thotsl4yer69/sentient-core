@@ -7,10 +7,11 @@ After=mosquitto.service sc-llm.service
 # Root, because a choice runs `sc-model use ID` (rewrites /etc/sc/llm.env, restarts sc-llm).
 # MQTT login: /etc/sc/model-picker.env (root, 0600). The mosquitto bridge to Home Assistant must
 # carry sc/state/# and homeassistant/+/sc_orin/# out and sc/cmd/# in (deploy/v3/README.md, 14).
+# The ATHENA screen switches models through the loopback API on SC_PICKER_HTTP (sc-avatar proxies it).
 
 [Service]
 Type=simple
-Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUNBUFFERED=1 SC_PICKER_HTTP=127.0.0.1:8773
 ExecStart=/opt/sc/venv/bin/python -m sc.modelpicker
 Restart=always
 RestartSec=10

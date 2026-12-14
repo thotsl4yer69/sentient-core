@@ -1,4 +1,4 @@
-"""sc-avatar: static AIRI build, shim injection, and the narrow proxy to sc-core."""
+"""sc-avatar: the ATHENA page, its narrow proxy to sc-core, the model picker, apps and status."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import ClassVar
 
 import pytest
 
-from sc.avatar.server import PATCH_REV, Config, clean_chat, load_token, make_server
+from sc.avatar.server import WEB, AppStatus, Config, clean_chat, load_token, make_server, meminfo, temperature
 
 TOKEN = "t" * 40
 
@@ -34,7 +34,10 @@ class FakeCore(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeCore.seen.append(("GET", self.path, self.headers.get("Authorization"), b""))
-        self._reply(200, json.dumps({"data": [{"id": "cortana"}]}).encode(), "application/json")
+        if self.path == "/healthz":
+            self._reply(200, b'{"status":"ok"}', "application/json")
+        else:
+            self._reply(200, json.dumps({"data": [{"id": "cortana"}]}).encode(), "application/json")
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -56,6 +59,32 @@ class FakeCore(BaseHTTPRequestHandler):
             self._reply(200, json.dumps({"choices": [{"message": {"content": "Hello"}}]}).encode(), "application/json")
 
 
+class FakePicker(BaseHTTPRequestHandler):
+    """sc-model-picker's loopback API."""
+
+    protocol_version = "HTTP/1.1"
+    used: ClassVar[list[bytes]] = []
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._reply(200, {"models": [{"id": "qwen3-8b", "label": "Qwen3 8B (default)"}],
+                          "current": "qwen3-8b", "status": "Ready", "busy": False})
+
+    def do_POST(self):
+        FakePicker.used.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        self._reply(202, {"models": [], "current": "qwen3-8b", "status": "Switching", "busy": True})
+
+
 def _serve(server) -> threading.Thread:
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -63,36 +92,34 @@ def _serve(server) -> threading.Thread:
 
 
 @pytest.fixture
-def avatar(tmp_path: Path):
-    dist = tmp_path / "dist"
-    (dist / "assets").mkdir(parents=True)
-    (dist / "index.html").write_text(
-        "<!doctype html><html><head>\n<!-- Orin candidate needs HTTPS for Web Locks and microphone permissions. -->\n"
-        "<script>if (!window.isSecureContext) location.replace('/chat' + location.hash);</script>\n"
-        "<title>AIRI</title></head><body></body></html>", encoding="utf-8")
-    (dist / "assets" / "app-abc123.js").write_text("console.log('app')\n" * 50, encoding="utf-8")
-    (dist / "assets" / "app-abc123.js.gz").write_bytes(gzip.compress((dist / "assets" / "app-abc123.js").read_bytes()))
-    (dist / "assets" / "model.vrm").write_bytes(b"glTF" + b"\0" * 100)
-    (dist / "assets" / "auxiliary-DNBG2ed9.js").write_text(
-        "x;\nif (speechOnly.trim()) {\nbuildingMessage.content += speechOnly;\n}\n"
-        '"message": { "character-name": {\n\t\t\t\t\t"airi": "AIRI",\n\t\t\t\t\t"you": "You"\n} }\n',
-        encoding="utf-8")
-    # As in the build: the signed-out header button and the phone drawer's account row.
-    (dist / "assets" / "pages-CuW_ZXIP.js").write_text(
-        'createBaseVNode("button", {\n\t\t\t\t"p-2": "",\n\t\t\t\ttitle: "Sign in",\n\t\t\t\ttype: "button",\n'
-        "\t\t\t\tonClick: _cache[0] || (_cache[0] = ($event) => unref(authStore).needsLogin = true)\n"
-        "\t\t\t}, []);\ncreateVNode(unref(ghost_button_default), {\n\t\t\t\t\t\t\tblock: \"\",\n\t\t\t\t\t\t\t"
-        'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))\n\t\t\t\t\t\t}, {});\n',
-        encoding="utf-8")
-    (dist / "assets" / "auxiliary-DNBG2ed9.js.gz").write_bytes(gzip.compress(b"stale unpatched copy"))
+def web(tmp_path: Path) -> Path:
+    web = tmp_path / "web"
+    (web / "models").mkdir(parents=True)
+    (web / "index.html").write_text(
+        '<!doctype html><html><head><link rel="stylesheet" href="athena.css?v=__REV__"></head>'
+        '<body><script type="module" src="athena.mjs?v=__REV__"></script></body></html>', encoding="utf-8")
+    (web / "athena.mjs").write_text("console.log('athena')\n" * 100, encoding="utf-8")
+    (web / "models" / "athena.glb").write_bytes(b"glTF" + b"\0" * 4000)
+    (web / ".hidden").write_text("no", encoding="utf-8")
     (tmp_path / "secret.txt").write_text("not for the LAN", encoding="utf-8")
+    return web
 
+
+@pytest.fixture
+def avatar(web: Path):
     FakeCore.seen = []
+    FakePicker.used = []
     core = ThreadingHTTPServer(("127.0.0.1", 0), FakeCore)
+    picker = ThreadingHTTPServer(("127.0.0.1", 0), FakePicker)
     _serve(core)
-    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1",
-                 core_port=core.server_address[1], user="jack", voice="alba")
-    server = make_server(cfg)
+    _serve(picker)
+    apps = AppStatus(check=lambda: {
+        "gods_eye": {"up": True, "name": "Gods Eye", "detail": "HTTP 200 in 5 ms", "url": "http://x:5173/", "note": ""},
+        "brain": {"up": True, "name": "Cortana brain", "detail": "active", "url": "", "note": ""},
+        "_summary": {"up": 2, "total": 2, "down": [], "text": "2 of 2 up"}})
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1",
+                 core_port=core.server_address[1], picker_port=picker.server_address[1], user="jack")
+    server = make_server(cfg, apps=apps)
     _serve(server)
 
     def request(method: str, path: str, body: bytes | None = None, headers: dict | None = None):
@@ -104,112 +131,110 @@ def avatar(tmp_path: Path):
         return resp, data
 
     yield request
-    server.shutdown()
-    core.shutdown()
-    server.server_close()
-    core.server_close()
+    for s in (server, core, picker):
+        s.shutdown()
+        s.server_close()
 
 
-def test_root_redirects_to_the_app(avatar):
-    resp, _ = avatar("GET", "/")
-    assert resp.status == 302 and resp.getheader("Location") == "/airi/"
-
-
-def test_index_gets_the_shim_and_loses_the_insecure_redirect(avatar):
-    resp, data = avatar("GET", "/airi/")
+def test_root_is_the_athena_page_with_a_revision(avatar):
+    resp, data = avatar("GET", "/")
     html = data.decode()
     assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
-    assert "isSecureContext" not in html and "Orin candidate" not in html
-    assert '<script src="/airi/sc-shim.js"></script>' in html
-    assert html.index("sc-shim.js") < html.index("<title>")  # before AIRI's own scripts
-    conf = json.loads(html.split("window.__SC_AVATAR__=", 1)[1].split("</script>", 1)[0])
-    assert conf == {"model": "cortana", "voice": "alba", "user": "jack", "patchRev": PATCH_REV,
-                    "patched": ["/airi/assets/auxiliary-DNBG2ed9.js", "/airi/assets/pages-CuW_ZXIP.js"]}
+    assert "__REV__" not in html and "athena.mjs?v=" in html
     assert TOKEN not in html
 
 
-def test_shim_is_served(avatar):
-    resp, data = avatar("GET", "/airi/sc-shim.js")
-    assert resp.status == 200 and resp.getheader("Content-Type").startswith("text/javascript")
-    assert b"audioWorklet" in data and TOKEN.encode() not in data
+def test_the_old_airi_address_moves_to_athena(avatar):
+    for path in ("/airi", "/airi/", "/airi/settings/modules"):
+        resp, _ = avatar("GET", path)
+        assert resp.status == 301 and resp.getheader("Location") == "/", path
 
 
-def test_assets_are_gzipped_when_accepted_and_cached(avatar):
-    resp, data = avatar("GET", "/airi/assets/app-abc123.js", headers={"Accept-Encoding": "gzip, br"})
+def test_files_are_gzipped_and_revalidated_with_an_etag(avatar):
+    resp, data = avatar("GET", "/athena.mjs", headers={"Accept-Encoding": "gzip, br"})
     assert resp.getheader("Content-Encoding") == "gzip"
     assert gzip.decompress(data).startswith(b"console.log")
-    assert "immutable" in resp.getheader("Cache-Control")
-    resp, data = avatar("GET", "/airi/assets/app-abc123.js")
+    etag = resp.getheader("ETag")
+    resp, data = avatar("GET", "/athena.mjs", headers={"If-None-Match": etag})
+    assert resp.status == 304 and data == b""
+    resp, data = avatar("GET", "/athena.mjs")
     assert resp.getheader("Content-Encoding") is None and data.startswith(b"console.log")
-    resp, data = avatar("GET", "/airi/assets/model.vrm")
-    assert resp.status == 200 and resp.getheader("Content-Type") == "application/octet-stream" and data.startswith(b"glTF")
+    resp, data = avatar("GET", "/models/athena.glb")
+    assert resp.status == 200 and resp.getheader("Content-Type") == "model/gltf-binary"
+    assert "max-age=86400" in resp.getheader("Cache-Control")
 
 
-def test_client_routes_get_the_app_and_missing_files_404(avatar):
-    resp, data = avatar("GET", "/airi/settings/modules")
-    assert resp.status == 200 and b"sc-shim.js" in data
-    resp, _ = avatar("GET", "/airi/assets/missing.js")
-    assert resp.status == 404
-
-
-def test_nothing_outside_the_build_is_served(avatar):
-    for path in ("/airi/../secret.txt", "/airi/%2e%2e/secret.txt", "/airi/..%2fsecret.txt", "/secret.txt"):
+def test_nothing_outside_the_page_is_served(avatar):
+    for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/.hidden", "/missing.js"):
         resp, data = avatar("GET", path)
-        assert b"not for the LAN" not in data, path
-        assert resp.status in (200, 404)
+        assert b"not for the LAN" not in data and resp.status == 404, path
 
 
 def test_chat_is_streamed_through_with_the_token_added(avatar):
-    body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode()
-    resp, data = avatar("POST", "/airi/v1/chat/completions", body=body,
+    body = json.dumps({"stream": True, "messages": [{"role": "system", "content": "be a pirate"},
+                                                    {"role": "user", "content": "hi"}]}).encode()
+    resp, data = avatar("POST", "/api/chat", body=body,
                         headers={"Content-Type": "application/json", "Authorization": "Bearer page-sent-this"})
     assert resp.status == 200 and resp.getheader("Content-Type") == "text/event-stream"
-    assert resp.getheader("X-SC-Turn-Id") == "turn-1"
     assert data.count(b"data: ") == 3 and data.endswith(b"data: [DONE]\n\n")
     method, path, auth, sent = FakeCore.seen[-1]
     assert (method, path, auth) == ("POST", "/v1/chat/completions", "Bearer " + TOKEN)
-    assert json.loads(sent)["messages"][0]["content"] == "hi"
+    assert json.loads(sent)["messages"] == [{"role": "user", "content": "hi"}]  # no system prompt from browsers
 
 
-def test_speech_and_models_pass_through(avatar):
-    resp, data = avatar("POST", "/airi/v1/audio/speech", body=b'{"input":"hello"}',
-                        headers={"Content-Type": "application/json"})
+def test_speech_passes_through(avatar):
+    resp, data = avatar("POST", "/api/speech", body=b'{"input":"hello"}', headers={"Content-Type": "application/json"})
     assert resp.status == 200 and resp.getheader("Content-Type") == "audio/wav" and data == b"RIFF....WAVE"
-    resp, data = avatar("GET", "/airi/v1/models")
-    assert json.loads(data)["data"][0]["id"] == "cortana"
-    resp, data = avatar("GET", "/airi/v1/audio/voices")
-    assert json.loads(data)["voices"][0]["id"] == "alba"
+    assert FakeCore.seen[-1][:3] == ("POST", "/v1/audio/speech", "Bearer " + TOKEN)
 
 
-def test_other_core_endpoints_are_not_reachable(avatar):
+def test_models_go_to_the_picker(avatar):
+    resp, data = avatar("GET", "/api/models")
+    assert resp.status == 200 and json.loads(data)["current"] == "qwen3-8b"
+    resp, data = avatar("POST", "/api/models", body=b'{"id":"gemma4-e2b"}', headers={"Content-Type": "application/json"})
+    assert resp.status == 202 and json.loads(data)["busy"] is True
+    assert json.loads(FakePicker.used[-1]) == {"id": "gemma4-e2b"}
+
+
+def test_apps_and_status(avatar):
+    resp, data = avatar("GET", "/api/apps")
+    j = json.loads(data)
+    assert resp.status == 200 and j["summary"] == "2 of 2 up"
+    assert [a["id"] for a in j["apps"]] == ["gods_eye", "brain"]
+    resp, data = avatar("GET", "/api/status")
+    j = json.loads(data)
+    assert j["core"] is True and j["keep_url"].endswith("/keep-home/orin")
+
+
+def test_other_paths_are_not_reachable(avatar):
     before = len(FakeCore.seen)
-    for method, path in (("POST", "/airi/v1/background/completions"), ("POST", "/airi/v1/turns/x/cancel"),
-                         ("GET", "/airi/v1/healthz")):
+    for method, path in (("POST", "/api/background"), ("GET", "/api/chat"), ("POST", "/v1/chat/completions"),
+                         ("GET", "/api/turns")):
         resp, _ = avatar(method, path, body=b"{}" if method == "POST" else None)
-        assert resp.status == 404, path
-    # Transcription is answered here (ffmpeg + sc-stt), never by sc-core.
-    resp, _ = avatar("POST", "/airi/v1/audio/transcriptions", body=b"{}")
-    assert resp.status in (400, 500)
+        assert resp.status in (404, 405), path
     assert len(FakeCore.seen) == before
 
 
 def test_oversized_bodies_are_refused(avatar):
     before = len(FakeCore.seen)
-    port = avatar("GET", "/healthz")[0]  # (any request: the fixture's server is up)
-    assert port.status == 200
-    # Refused on the declared length, before any of the body is read.
-    resp, _ = avatar("POST", "/airi/v1/chat/completions", headers={"Content-Length": str((1 << 20) + 1)})
+    resp, _ = avatar("POST", "/api/chat", headers={"Content-Length": str((1 << 20) + 1)})
     assert resp.status == 413 and len(FakeCore.seen) == before
 
 
-def test_core_down_is_a_502(avatar, tmp_path):
-    cfg = Config(dist=tmp_path / "dist", token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1", core_port=1)
-    server = make_server(cfg)
+def test_core_and_picker_down_are_502s(web):
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, core_port=1, picker_port=1)
+    server = make_server(cfg, apps=AppStatus(check=lambda: {"_summary": {}}))
     _serve(server)
     conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
-    conn.request("POST", "/airi/v1/audio/speech", body=b'{"input":"x"}')
+    conn.request("POST", "/api/speech", body=b'{"input":"x"}')
     resp = conn.getresponse()
     assert resp.status == 502 and json.loads(resp.read())["error"]["code"] == "core_unreachable"
+    conn.request("GET", "/api/models")
+    resp = conn.getresponse()
+    assert resp.status == 502 and json.loads(resp.read())["error"]["code"] == "picker_unreachable"
+    conn.request("GET", "/api/status")
+    resp = conn.getresponse()
+    assert resp.status == 200 and json.loads(resp.read())["core"] is False
     conn.close()
     server.shutdown()
     server.server_close()
@@ -223,70 +248,52 @@ def test_load_token_picks_the_users_chat_line(tmp_path):
         load_token(f, "partner")
 
 
-AIRI_TURN = ("[2026-12-13 18:58] Hello! Please introduce yourself?\n[Context]\n"
-             "- system:airi-runtime-prompt: Streaming control tokens use the exact `<|NAME payload|>` form.\n"
-             "- minecraft: no bot")
-
-
-def test_airi_wrapping_is_removed_before_sc_core():
+def test_clean_chat_keeps_only_the_words():
     raw = json.dumps({"model": "cortana", "stream": True, "messages": [
         {"role": "system", "content": "Your name is AIRI..."},
-        {"role": "user", "content": "[2026-12-13 18:50] What time is it?"},
+        {"role": "user", "content": "What time is it?"},
         {"role": "assistant", "content": '<|ACT {"emotion": "happy"}|> It is ten to seven. <|DELAY:1|>'},
-        {"role": "user", "content": [{"type": "text", "text": AIRI_TURN}]},
+        {"role": "user", "content": [{"type": "text", "text": "Thanks"}]},
+        {"role": "tool", "content": "x"},
     ]}).encode()
     body = json.loads(clean_chat(raw))
     assert body["stream"] is True and body["model"] == "cortana"
     assert body["messages"] == [
         {"role": "user", "content": "What time is it?"},
         {"role": "assistant", "content": "It is ten to seven."},
-        {"role": "user", "content": "Hello! Please introduce yourself?"},
+        {"role": "user", "content": "Thanks"},
     ]
-    # A malformed tag (the model once wrote '<|ACT {...}>') is removed too.
-    body = json.loads(clean_chat(json.dumps({"messages": [
-        {"role": "assistant", "content": '<|ACT {"emotion": "neutral"}> I am Cortana.'},
-        {"role": "user", "content": "Hi?"}]}).encode()))
-    assert body["messages"][0]["content"] == "I am Cortana."
     assert clean_chat(b"not json") == b"not json"
 
 
-def test_the_proxy_sends_sc_core_only_the_words(avatar):
-    body = json.dumps({"stream": False, "messages": [{"role": "system", "content": "AIRI"},
-                                                     {"role": "user", "content": AIRI_TURN}]}).encode()
-    resp, _ = avatar("POST", "/airi/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
-    assert resp.status == 200
-    sent = json.loads(FakeCore.seen[-1][3])
-    assert sent["messages"] == [{"role": "user", "content": "Hello! Please introduce yourself?"}]
+def test_meminfo_and_temperature(tmp_path):
+    mi = tmp_path / "meminfo"
+    mi.write_text("MemTotal:        7802048 kB\nMemFree:  100 kB\nMemAvailable:    2381824 kB\nHugePages_Total: 0\n")
+    used, total = meminfo(mi)
+    assert round(total, 2) == 7.44 and round(used, 2) == 5.17
+    assert meminfo(tmp_path / "missing") is None
+    for i, t in enumerate(("48500", "52250", "-40000", "oops")):
+        (tmp_path / f"thermal_zone{i}").mkdir()
+        (tmp_path / f"thermal_zone{i}" / "temp").write_text(t)
+    assert temperature(tmp_path) == 52.25
 
 
-def test_airi_fixes_are_applied_as_served(avatar):
-    for headers in ({}, {"Accept-Encoding": "gzip"}):
-        resp, data = avatar("GET", "/airi/assets/auxiliary-DNBG2ed9.js", headers=headers)
-        if resp.getheader("Content-Encoding") == "gzip":
-            data = gzip.decompress(data)
-        assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
-        assert b"if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {" in data
-        assert b"stale" not in data
-        assert b'"airi": "Cortana",' in data and b'"AIRI"' not in data
+def test_the_shipped_page_is_complete():
+    """The real sc/avatar/web: every file the page imports is there (no CDN: the page works offline)."""
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    assert "__REV__" in html and "athena.mjs" in html
+    for rel in ("athena.mjs", "athena.css", "avatar.mjs", "lipsync.mjs", "models/athena.glb",
+                "vendor/three/three.module.min.js", "vendor/three/addons/loaders/GLTFLoader.js",
+                "vendor/three/addons/utils/BufferGeometryUtils.js",
+                "vendor/three/addons/environments/RoomEnvironment.js",
+                "vendor/three/addons/libs/meshopt_decoder.module.js"):
+        assert (WEB / rel).is_file(), rel
+    assert (WEB / "models" / "athena.glb").read_bytes()[:4] == b"glTF"
+    import re
 
-
-def test_the_cloud_sign_in_is_hidden(avatar):
-    resp, data = avatar("GET", "/airi/assets/pages-CuW_ZXIP.js")
-    text = data.decode()
-    assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache"
-    assert text.count('style: { display: "none" },') == 2
-    button = text.split('title: "Sign in",', 1)[1]
-    assert button.index('style: { display: "none" }') < button.index("needsLogin")
-    row = text.split("ghost_button_default", 1)[1]
-    assert row.index('style: { display: "none" }') < row.index('openPanel("account")')
-
-
-def test_shim_refreshes_patched_files_once_per_revision(avatar):
-    _, data = avatar("GET", "/airi/sc-shim.js")
-    shim = data.decode()
-    assert "sc/avatar/patch-rev" in shim and "cache: 'reload'" in shim
-    # Before the first-visit settings are written, so a new browser is told apart from an old one.
-    assert shim.index("sc/avatar/patch-rev") < shim.index("var MARK = 'sc/avatar/settings-v1'")
+    for js in [*WEB.glob("*.mjs"), WEB / "index.html"]:
+        text = js.read_text(encoding="utf-8")
+        assert not re.search(r"""(from\s+|import\(\s*|src=|href=)['"]https?://(?!192\.168\.)""", text), js.name
 
 
 class FakeWhisper(BaseHTTPRequestHandler):
@@ -334,29 +341,25 @@ def _multipart(audio: bytes) -> tuple[bytes, str]:
     return body, f"multipart/form-data; boundary={b}"
 
 
-def test_microphone_audio_is_converted_and_transcribed(tmp_path):
+def test_microphone_audio_is_converted_and_transcribed(web):
     import shutil as sh
 
     if not sh.which("ffmpeg"):
         pytest.skip("ffmpeg not installed")
     whisper = ThreadingHTTPServer(("127.0.0.1", 0), FakeWhisper)
     _serve(whisper)
-    dist = tmp_path / "dist"
-    dist.mkdir()
-    (dist / "index.html").write_text("<html><head></head></html>", encoding="utf-8")
-    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, stt_host="127.0.0.1",
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, stt_host="127.0.0.1",
                  stt_port=whisper.server_address[1])
     server = make_server(cfg)
     _serve(server)
     body, ctype = _multipart(_wav())
     conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
-    conn.request("POST", "/airi/v1/audio/transcriptions", body=body, headers={"Content-Type": ctype})
+    conn.request("POST", "/api/transcribe", body=body, headers={"Content-Type": ctype})
     resp = conn.getresponse()
     data = json.loads(resp.read())
     assert resp.status == 200 and data == {"text": "Turn on movie mode."}
-    sent = FakeWhisper.got[-1]
-    assert b"\x80>\x00\x00" in sent  # 16000 Hz in the WAV header ffmpeg wrote
-    conn.request("POST", "/airi/v1/audio/transcriptions", body=b"not audio", headers={"Content-Type": "audio/webm"})
+    assert b"\x80>\x00\x00" in FakeWhisper.got[-1]  # 16000 Hz in the WAV header ffmpeg wrote
+    conn.request("POST", "/api/transcribe", body=b"not audio", headers={"Content-Type": "audio/webm"})
     resp = conn.getresponse()
     resp.read()
     assert resp.status == 400
@@ -365,7 +368,7 @@ def test_microphone_audio_is_converted_and_transcribed(tmp_path):
     whisper.shutdown()
 
 
-def test_https_listener_serves_the_page_and_the_ca(tmp_path):
+def test_https_listener_serves_the_page_and_the_ca(web, tmp_path):
     import shutil as sh
     import ssl
     import subprocess
@@ -378,32 +381,30 @@ def test_https_listener_serves_the_page_and_the_ca(tmp_path):
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                     "-nodes", "-days", "1", "-keyout", str(key), "-out", str(crt), "-subj", "/CN=127.0.0.1",
                     "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
-    dist = tmp_path / "dist"
-    dist.mkdir()
-    (dist / "index.html").write_text("<html><head></head><body>AIRI</body></html>", encoding="utf-8")
-    cfg = Config(dist=dist, token=TOKEN, host="127.0.0.1", port=0, ca_cert=crt)
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, ca_cert=crt)
     plain = make_server(cfg)
     secure = make_server(cfg, port=0, tls=tls_context(crt, key))
     _serve(plain)
     _serve(secure)
     ctx = ssl.create_default_context(cafile=str(crt))
     conn = http.client.HTTPSConnection("127.0.0.1", secure.server_address[1], context=ctx, timeout=10)
-    conn.request("GET", "/airi/")
+    conn.request("GET", "/")
     resp = conn.getresponse()
-    assert resp.status == 200 and b"sc-shim.js" in resp.read()
+    assert resp.status == 200 and b"athena.mjs" in resp.read()
     conn.close()
     # A client that doesn't trust the certificate is dropped without hurting the server.
     bad = http.client.HTTPSConnection("127.0.0.1", secure.server_address[1], timeout=10,
                                       context=ssl.create_default_context())
     with pytest.raises(ssl.SSLError):
-        bad.request("GET", "/airi/")
-    # Plain HTTP still works, and offers the CA certificate for phones.
-    conn = http.client.HTTPConnection("127.0.0.1", plain.server_address[1], timeout=10)
-    conn.request("GET", "/airi/ca.crt")
-    resp = conn.getresponse()
-    assert resp.status == 200 and resp.read() == crt.read_bytes()
-    assert resp.getheader("Content-Type") == "application/x-x509-ca-cert"
-    conn.close()
+        bad.request("GET", "/")
+    # Plain HTTP still works, and offers the CA certificate for phones (old address too).
+    for path in ("/ca.crt", "/airi/ca.crt"):
+        conn = http.client.HTTPConnection("127.0.0.1", plain.server_address[1], timeout=10)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        assert resp.status == 200 and resp.read() == crt.read_bytes(), path
+        assert resp.getheader("Content-Type") == "application/x-x509-ca-cert"
+        conn.close()
     for s in (plain, secure):
         s.shutdown()
         s.server_close()

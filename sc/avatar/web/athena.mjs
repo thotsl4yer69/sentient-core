@@ -1,0 +1,292 @@
+// ATHENA screen: Cortana chat (sc-core), spoken replies with lip sync, model picker, Orin apps.
+import { Avatar, Speaker } from './avatar.mjs';
+
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const HISTORY_KEY = 'athena.history.v1';
+const MAX_TURNS = 16;
+
+// ── avatar + voice ────────────────────────────────────────────────────────
+const views = ['portrait', 'bust', 'full'];
+let view = params.get('view') || localStorage.getItem('athena.view') || 'bust';
+const avatar = new Avatar($('avatar'), {
+  model: params.get('model') || 'models/athena.glb', view,
+  onstatus: s => { $('loading').textContent = s; },
+});
+const speaker = new Speaker(avatar, {
+  speechUrl: 'api/speech',
+  onstate: s => { if (s === 'speaking') setState('speaking'); else if (!busy) setState('ready'); },
+});
+speaker.enabled = localStorage.getItem('athena.voice') !== 'off';
+const viewLabel = { portrait: 'Close-up', bust: 'Half view', full: 'Full view' };
+function paintView() { $('view').textContent = viewLabel[views[(views.indexOf(view) + 1) % views.length]]; }
+$('view').onclick = () => {
+  view = views[(views.indexOf(view) + 1) % views.length];
+  localStorage.setItem('athena.view', view); avatar.setView(view); paintView();
+};
+paintView();
+function paintSound() {
+  $('sound').textContent = speaker.enabled ? '🔊 Voice on' : '🔈 Voice off';
+  $('sound').setAttribute('aria-pressed', String(speaker.enabled));
+}
+$('sound').onclick = () => {
+  speaker.enabled = !speaker.enabled;
+  localStorage.setItem('athena.voice', speaker.enabled ? 'on' : 'off');
+  if (!speaker.enabled) speaker.stop(); else speaker.unlock();
+  paintSound();
+};
+paintSound();
+// Any first touch unlocks audio (browsers keep sound off until the person interacts).
+addEventListener('pointerdown', () => speaker.unlock(), { once: true });
+
+// ── state chip ────────────────────────────────────────────────────────────
+let busy = false, online = true;
+const stateText = { ready: 'Ready', thinking: 'Thinking…', speaking: 'Speaking', listening: 'Listening…', offline: 'Offline' };
+function setState(s) {
+  if (!online && s !== 'offline') s = 'offline';
+  $('chip-state').dataset.s = s;
+  $('chip-state').textContent = stateText[s];
+  avatar.setMood({ thinking: 'thinking', listening: 'listening', speaking: 'speaking' }[s] || 'idle');
+}
+
+// ── chat ──────────────────────────────────────────────────────────────────
+let history = [];
+try { history = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]').slice(-MAX_TURNS * 2); } catch { history = []; }
+const messages = $('messages');
+function bubble(role, text = '') {
+  const el = document.createElement('div');
+  el.className = `msg ${role}`;
+  if (role === 'cortana') { const who = document.createElement('span'); who.className = 'who'; who.textContent = 'CORTANA'; el.append(who); }
+  const body = document.createElement('span');
+  body.className = 'body';
+  body.textContent = text;
+  el.append(body);
+  messages.append(el);
+  messages.scrollTop = messages.scrollHeight;
+  return body;
+}
+for (const m of history) bubble(m.role === 'user' ? 'user' : 'cortana', m.content);
+function save() { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(-MAX_TURNS * 2))); }
+$('clear').onclick = () => {
+  history = []; save();
+  messages.querySelectorAll('.msg').forEach(e => e.remove());
+};
+
+// Reasoning models may stream <think>…</think>: never shown or spoken.
+function visible(text) { return text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/^\s+/, ''); }
+// Sentence ends: speak each one as soon as it is complete, so the voice starts early.
+function takeSentences(buf, final) {
+  const out = [];
+  const re = /[^.!?…\n]+(?:[.!?…]+["')\]]*|\n+)/g;
+  let m, last = 0;
+  while ((m = re.exec(buf))) {
+    const s = m[0].trim();
+    // keep very short pieces ("Hi.") together with what follows unless they end the reply
+    if (s.length < 12 && re.lastIndex < buf.length - 1) continue;
+    if (s) out.push(buf.slice(last, re.lastIndex).trim());
+    last = re.lastIndex;
+  }
+  if (final && buf.slice(last).trim()) { out.push(buf.slice(last).trim()); last = buf.length; }
+  return { out, rest: buf.slice(last) };
+}
+
+let abort = null;
+async function send(text) {
+  text = text.trim();
+  if (!text || busy) return;
+  speaker.unlock();
+  speaker.stop();
+  busy = true;
+  $('send').hidden = true; $('stop').hidden = false;
+  bubble('user', text);
+  history.push({ role: 'user', content: text });
+  save();
+  setState('thinking');
+  const body = bubble('cortana');
+  const cursor = document.createElement('span'); cursor.className = 'typing'; body.after(cursor);
+  abort = new AbortController();
+  let full = '', spokenLen = 0;
+  try {
+    const r = await fetch('api/chat', {
+      method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ model: 'cortana', stream: true, messages: history.slice(-MAX_TURNS * 2) }),
+    });
+    if (!r.ok) {
+      let msg = `Cortana didn't answer (${r.status}).`;
+      try { msg = (await r.json()).error?.message || msg; } catch { /* not JSON */ }
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const event = buf.slice(0, i); buf = buf.slice(i + 2);
+        for (const line of event.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (data === '[DONE]') continue;
+          let piece = '';
+          try {
+            const j = JSON.parse(data);
+            if (j.error) throw new Error(j.error.message || 'error');
+            piece = j.choices?.[0]?.delta?.content || '';
+          } catch (e) { if (e.message && !(e instanceof SyntaxError)) throw e; }
+          if (!piece) continue;
+          full += piece;
+          const shown = visible(full);
+          body.textContent = shown;
+          messages.scrollTop = messages.scrollHeight;
+          const { out, rest } = takeSentences(shown.slice(spokenLen), false);
+          for (const s of out) speaker.say(s);
+          spokenLen = shown.length - rest.length;
+        }
+      }
+    }
+    const shown = visible(full).trim();
+    const rest = shown.slice(spokenLen).trim();
+    if (rest) speaker.say(rest);
+    if (!shown) body.textContent = '…';
+    history.push({ role: 'assistant', content: shown });
+    save();
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      body.textContent = (body.textContent || '') + ' [stopped]';
+      if (visible(full).trim()) { history.push({ role: 'assistant', content: visible(full).trim() }); save(); }
+    } else {
+      body.parentElement.classList.add('error');
+      body.textContent = e.message || String(e);
+      history.pop(); save();
+    }
+  } finally {
+    cursor.remove();
+    busy = false; abort = null;
+    $('send').hidden = false; $('stop').hidden = true;
+    setState(speaker.playing ? 'speaking' : 'ready');
+  }
+}
+$('composer').onsubmit = e => { e.preventDefault(); const t = $('input').value; $('input').value = ''; grow(); send(t); };
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('composer').requestSubmit(); }
+});
+function grow() { const i = $('input'); i.style.height = 'auto'; i.style.height = Math.min(140, i.scrollHeight) + 'px'; }
+$('input').addEventListener('input', grow);
+$('stop').onclick = () => { abort?.abort(); speaker.stop(); };
+
+// ── microphone (browsers allow it on https only) ──────────────────────────
+const httpsUrl = `https://${location.hostname}:8781/`;
+$('mic-link').href = httpsUrl;
+if (location.protocol === 'https:') $('mic-link').hidden = true;
+let rec = null, chunks = [];
+async function micStart() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    bubble('cortana', `The microphone only works on the https address: ${httpsUrl} (accept the Orin's certificate once).`);
+    return;
+  }
+  speaker.unlock(); speaker.stop();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    chunks = [];
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      $('mic').classList.remove('rec');
+      setState('thinking');
+      const form = new FormData();
+      form.append('file', new Blob(chunks, { type: rec.mimeType || 'audio/webm' }), 'speech.webm');
+      try {
+        const r = await fetch('api/transcribe', { method: 'POST', body: form });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error?.message || `transcription ${r.status}`);
+        if (j.text) send(j.text); else { setState('ready'); bubble('cortana', "I didn't catch that."); }
+      } catch (e) { setState('ready'); bubble('cortana', e.message); }
+    };
+    rec.start();
+    $('mic').classList.add('rec');
+    setState('listening');
+  } catch (e) { bubble('cortana', `Microphone: ${e.message}`); }
+}
+function micStop() { if (rec && rec.state === 'recording') rec.stop(); }
+$('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStart());
+
+// ── model picker ──────────────────────────────────────────────────────────
+let models = { models: [], current: null, busy: false, status: '' };
+async function loadModels() {
+  try {
+    const r = await fetch('api/models', { cache: 'no-store' });
+    models = await r.json();
+    if (!r.ok) throw new Error(models.error?.message || r.status);
+  } catch (e) {
+    $('model-status').textContent = `Model picker not answering (${e.message || e}).`;
+    return;
+  }
+  const sel = $('models'), keep = sel.value;
+  sel.replaceChildren(...models.models.map(m => new Option(m.label + (m.id === models.current ? '  (loaded)' : ''), m.id)));
+  sel.value = sel.matches(':focus') && keep ? keep : (models.current || '');
+  const cur = models.models.find(m => m.id === models.current);
+  $('chip-model').textContent = cur ? cur.label.replace(/\s*\(.*\)$/, '') : 'no model';
+  $('model-summary').textContent = cur ? cur.label : '—';
+  $('model-status').textContent = models.status && models.status !== 'Ready' ? models.status : '';
+  $('use-model').disabled = models.busy;
+  clearTimeout(loadModels.t);
+  loadModels.t = setTimeout(loadModels, models.busy ? 3000 : 30000);
+}
+$('use-model').onclick = async () => {
+  const id = $('models').value;
+  if (!id || id === models.current) { $('model-status').textContent = 'That model is already loaded.'; return; }
+  $('use-model').disabled = true;
+  $('model-status').textContent = 'Switching… Cortana is back in about a minute.';
+  try {
+    const r = await fetch('api/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error?.message || r.status);
+  } catch (e) { $('model-status').textContent = `Switch refused: ${e.message}`; }
+  setTimeout(loadModels, 1500);
+};
+
+// ── Orin apps + status ────────────────────────────────────────────────────
+async function loadApps() {
+  try {
+    const r = await fetch('api/apps', { cache: 'no-store' });
+    const j = await r.json();
+    const grid = $('app-grid');
+    grid.replaceChildren(...j.apps.filter(a => a.url).map(a => {
+      const el = document.createElement('a');
+      el.className = 'app'; el.href = a.url; el.target = '_blank'; el.rel = 'noopener';
+      el.title = `${a.name}: ${a.detail}`;
+      el.innerHTML = `<b><span class="dot ${a.up ? 'up' : 'down'}"></span></b><small></small>`;
+      el.querySelector('b').append(a.name); el.querySelector('small').textContent = a.up ? 'open ↗' : (a.note || 'down');
+      return el;
+    }));
+    $('svc-row').replaceChildren(...j.apps.filter(a => !a.url).map(a => {
+      const s = document.createElement('span');
+      s.title = a.note || a.detail;
+      s.innerHTML = `<span class="dot ${a.up ? 'up' : (a.note ? '' : 'down')}"></span>`;
+      s.append(a.name);
+      return s;
+    }));
+    $('apps-summary').textContent = j.summary || '';
+  } catch { $('apps-summary').textContent = 'status unavailable'; }
+  setTimeout(loadApps, 20000);
+}
+async function loadStatus() {
+  try {
+    const r = await fetch('api/status', { cache: 'no-store' });
+    const j = await r.json();
+    online = !!j.core;
+    if (j.keep_url) $('keep-link').href = j.keep_url;
+    const parts = [];
+    if (j.mem_total_gb) parts.push(`RAM ${j.mem_used_gb.toFixed(1)}/${j.mem_total_gb.toFixed(1)} GB`);
+    if (j.temp_c) parts.push(`${Math.round(j.temp_c)}°C`);
+    $('chip-orin').textContent = parts.join(' · ') || 'Orin';
+  } catch { online = false; }
+  if (!busy && !speaker.playing) setState(online ? 'ready' : 'offline');
+  setTimeout(loadStatus, 15000);
+}
+loadStatus(); loadModels(); loadApps();
+
+window.__athena = { avatar, speaker, send, history: () => history };

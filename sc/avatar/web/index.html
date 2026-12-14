@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0e0b16">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>ATHENA</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23170f24' stroke='%2370e2ff' stroke-width='2'/%3E%3Ctext x='16' y='22' font-size='16' text-anchor='middle' fill='%23ffb3e6' font-family='sans-serif'%3EA%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="athena.css?v=__REV__">
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.min.js","three/addons/":"./vendor/three/addons/"}}</script>
+</head>
+<body>
+<main id="app">
+  <section id="stage" aria-label="ATHENA">
+    <canvas id="avatar" aria-label="Cortana, ATHENA's 3D avatar"></canvas>
+    <header id="top">
+      <div class="wordmark">ATHENA<span>Cortana · on the Orin</span></div>
+      <div class="chips">
+        <span class="chip" id="chip-model" title="The model Cortana is thinking with">…</span>
+        <span class="chip" id="chip-orin" title="Orin memory and temperature">…</span>
+        <span class="chip state" id="chip-state" role="status">Connecting</span>
+      </div>
+    </header>
+    <div id="loading" role="status">Loading ATHENA…</div>
+    <div class="stage-controls">
+      <button id="view" title="Change framing">Full view</button>
+      <button id="sound" aria-pressed="true" title="Spoken replies">🔊 Voice on</button>
+    </div>
+  </section>
+
+  <aside id="side">
+    <section id="chat" aria-label="Chat with Cortana">
+      <div class="side-head"><span class="eyebrow">LET’S TALK</span><button id="clear" class="link" title="Start a new conversation on this screen">New chat</button></div>
+      <div id="messages" role="log" aria-live="polite">
+        <p class="welcome">Ask Cortana anything: the house, the Orin, or just talk. Replies are spoken with her voice and the avatar’s mouth follows it.</p>
+      </div>
+      <form id="composer" autocomplete="off">
+        <label class="sr-only" for="input">Message Cortana</label>
+        <textarea id="input" rows="1" maxlength="4000" placeholder="Ask Cortana…" enterkeyhint="send"></textarea>
+        <button type="button" id="mic" title="Hold to talk (needs the https address)">🎙</button>
+        <button type="submit" id="send">Send</button>
+        <button type="button" id="stop" hidden>Stop</button>
+      </form>
+    </section>
+
+    <details id="model-drawer">
+      <summary><span class="eyebrow">MODEL</span> <span id="model-summary">…</span></summary>
+      <p class="hint">One model is loaded at a time (the Orin has 8 GB). Switching takes about a minute; Cortana answers again when it is done. KEEP’s model picker shows the same choice.</p>
+      <div class="model-row">
+        <select id="models" aria-label="Model"></select>
+        <button id="use-model">Use this model</button>
+      </div>
+      <p id="model-status" role="status"></p>
+    </details>
+
+    <section id="apps" aria-label="Orin apps">
+      <div class="side-head"><span class="eyebrow">ORIN APPS</span><span id="apps-summary" class="muted"></span></div>
+      <div id="app-grid"></div>
+      <div id="svc-row"></div>
+      <nav id="links">
+        <a id="keep-link" href="http://192.168.1.143/keep-home/0" target="_blank" rel="noopener">KEEP · house dashboard ↗</a>
+        <a id="mic-link" href="https://192.168.1.160:8781/" target="_blank" rel="noopener">Voice (https) ↗</a>
+      </nav>
+    </section>
+  </aside>
+</main>
+<script type="module" src="athena.mjs?v=__REV__"></script>
+</body>
+</html>
