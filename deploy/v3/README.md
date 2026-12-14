@@ -386,3 +386,40 @@ Install the CA once per device: open http://192.168.1.160:8780/airi/ca.crt and t
 Settings › Security › Encryption & credentials › Install a certificate › CA certificate; Windows:
 double-click › Install › Local Machine › Trusted Root Certification Authorities). On HTTPS the shim
 turns AIRI's microphone on; speech goes to `/airi/v1/audio/transcriptions` → ffmpeg → sc-stt.
+
+## 18. Cortana is Home Assistant's conversation agent (`sc-agent`, `sc-wyoming`)
+
+Home Assistant talks to Cortana with its built-in **Ollama** integration: `sc-agent` serves the
+Ollama API on `:11434` (only to Home Assistant's Pi and loopback) and turns each request into a
+streamed sc-core turn as `SC_AGENT_USER` (jack), so Assist and KEEP share her persona, household
+memory and house control with voice and the avatar. Only the latest user message goes through;
+sc-core keeps the history. `sc-wyoming` gives Home Assistant the Orin's Whisper (`sc-stt`) as a
+Wyoming speech-to-text on `:10300`, so Assist hears whole sentences.
+
+In Home Assistant: Ollama entry `http://192.168.1.160:11434` with a conversation agent "Cortana"
+(model `cortana:latest`, no AI tools, history 0); Wyoming entry `192.168.1.160:10300`
+(`stt.sc_stt`); Assist pipeline **Cortana** (Cortana + sc-stt + Piper en_GB cori) is preferred.
+
+Measured 2026-12-14 on Gemma 4 E2B: first token 0.2 s; sc-voice's first spoken chunk ready 0.5 s
+and synthesised 0.2 s later (first audio ~0.7 s). Closing the stream cancels the turn.
+
+## 19. Media tools (`media_tools`)
+
+`sc/media.py` turns requests into tool calls: rules first, then (for requests that clearly want
+media but match no rule) the model picks a tool from a fixed JSON schema (`media_router`).
+
+| Tool | Where it runs |
+|---|---|
+| `spotify` | KEEP script `keep_cortana_media`: Alexa text command "play … on Spotify" on an Echo (Party Time by default; bathroom, bedroom, upstairs, echo pop, home theatre by name). Needs Spotify linked in the Alexa app. |
+| `tv_app` | same script: `media_player.select_source` on the LG once the LG webOS TV integration is paired; until then she says so. |
+| `jellyfin` | searched on the Orin (`jellyfin_url`, key in `/etc/sc/jellyfin.key`); the next unwatched episode for a show; played with `play_url` on the LG (cast), Kodi or the Play Room TV, or pushed to the Samsung by DLNA (`dlna_renderer`). A film not in the Orin archive falls back to Jellyfin. |
+| `movie` | KEEP's `keep_play_movie` (the Orin archive), as before. |
+
+## 20. Radio and network (`sc-sdr`, `sc-net`)
+
+`sc-sdr` runs rtl_433 when an RTL-SDR dongle is plugged into the Orin (udev starts it,
+`deploy/v3/sdr/`; the DVB driver is blacklisted) and publishes `rtl_433/orin/*`, bridged to Home
+Assistant (`topic rtl_433/orin/# out 0`). To register sensors in Home Assistant, start the
+rtl_433 MQTT Auto Discovery app for a while, as its docs advise. `sc-net` publishes the Orin's
+traffic (Wi-Fi, Tailscale, per service, top peers) as `sensor.orin_network_*`, shown on KEEP's
+House view; it counts with its own iptables chains (no target, RETURN: it never drops).
