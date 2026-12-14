@@ -158,9 +158,9 @@ def discovery(bus: Bus) -> None:
 
     sensor("wifi_down", "Wi-Fi download", "{{ value_json.wifi.down }}", icon="mdi:download-network")
     sensor("wifi_up", "Wi-Fi upload", "{{ value_json.wifi.up }}", icon="mdi:upload-network")
-    sensor("tailscale", "Tailscale", "{{ value_json.tailscale.down + value_json.tailscale.up }}", icon="mdi:vpn")
+    sensor("tailscale", "Tailscale", "{{ (value_json.tailscale.down + value_json.tailscale.up) | round(1) }}", icon="mdi:vpn")
     for key, label in LABELS.items():
-        sensor(f"svc_{key}", label, f"{{{{ value_json.services.{key}.down + value_json.services.{key}.up }}}}",
+        sensor(f"svc_{key}", label, f"{{{{ (value_json.services.{key}.down + value_json.services.{key}.up) | round(1) }}}}",
                icon="mdi:lan-connect")
     sensor("top", "Top talker", "{{ value_json.top[0].name if value_json.top else 'quiet' }}", unit=None,
            icon="mdi:account-network", attrs="{{ {'talkers': value_json.top} | tojson }}")
