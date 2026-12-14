@@ -90,8 +90,7 @@ def make_app(cfg: Config) -> web.Application:
     @web.middleware
     async def only_allowed(request: web.Request, handler):
         peer = request.remote or ""
-        if peer.startswith("::ffff:"):
-            peer = peer[7:]
+        peer = peer.removeprefix("::ffff:")
         if cfg.allow and peer not in cfg.allow:
             log.warning("refused %s %s from %s", request.method, request.path, peer)
             return web.json_response({"error": "not allowed from this address"}, status=403)

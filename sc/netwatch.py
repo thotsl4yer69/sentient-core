@@ -84,7 +84,7 @@ def install_table() -> None:
 
 def remove_table() -> None:
     for hook, chain in CHAINS.items():
-        while subprocess.run(["iptables", "-w", "-D", hook, "-j", chain], capture_output=True).returncode == 0:
+        while subprocess.run(["iptables", "-w", "-D", hook, "-j", chain], capture_output=True, check=False).returncode == 0:
             pass
         ipt("-F", chain, check=False)
         ipt("-X", chain, check=False)
@@ -141,7 +141,7 @@ def read_conns() -> dict[tuple[str, str], int]:
 
 def peer_ip(peer: str) -> str:
     ip = peer.rsplit(":", 1)[0].strip("[]")
-    return ip[7:] if ip.startswith("::ffff:") else ip
+    return ip.removeprefix("::ffff:")
 
 
 def discovery(bus: Bus) -> None:
@@ -188,10 +188,10 @@ def run(every: float) -> None:
             now, ifs, cts, conns = time.monotonic(), read_ifaces(), read_counters(), read_conns()
             dt = max(now - prev_t, 0.001)
 
-            def rate(a: int, b: int) -> float:
+            def rate(a: int, b: int, dt: float = dt) -> float:
                 return round(max(a - b, 0) / dt / 1000, 1)
 
-            def iface_rates(name: str) -> dict:
+            def iface_rates(name: str, ifs: dict = ifs, prev_if: dict = prev_if) -> dict:
                 cur, old = ifs.get(name, (0, 0)), prev_if.get(name, (0, 0))
                 return {"down": rate(cur[0], old[0]), "up": rate(cur[1], old[1])}
 

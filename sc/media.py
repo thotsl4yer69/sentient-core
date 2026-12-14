@@ -263,8 +263,8 @@ class Renderer:
 
 
 def _discover_sync(timeout: float = 2.5) -> list[str]:
-    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
-           "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").encode()
+    msg = (b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
+           b"ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n")
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     s.settimeout(0.5)
     found: list[str] = []
@@ -274,7 +274,7 @@ def _discover_sync(timeout: float = 2.5) -> list[str]:
         while time.monotonic() < end:
             try:
                 data, _ = s.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             for line in data.decode(errors="ignore").splitlines():
                 if line.lower().startswith("location:"):

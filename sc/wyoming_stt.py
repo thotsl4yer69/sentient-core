@@ -67,7 +67,7 @@ def to_16k_mono(pcm: bytes, rate: int, width: int, channels: int) -> np.ndarray:
     if channels > 1:
         a = a.reshape(-1, channels).mean(axis=1).astype(np.int16)
     if rate != 16000 and len(a):
-        n = int(round(len(a) * 16000 / rate))
+        n = round(len(a) * 16000 / rate)
         a = np.interp(np.linspace(0, len(a) - 1, n), np.arange(len(a)), a).astype(np.int16)
     return a
 
@@ -109,8 +109,7 @@ class Server:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = (writer.get_extra_info("peername") or ("?",))[0]
-        if peer.startswith("::ffff:"):
-            peer = peer[7:]
+        peer = peer.removeprefix("::ffff:")
         if self.allow and peer not in self.allow:
             log.warning("refused a connection from %s", peer)
             writer.close()

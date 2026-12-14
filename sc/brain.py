@@ -9,10 +9,10 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
+from sc import media
 from sc.config import Settings
 from sc.home import Command, HomeControl, Miss
 from sc.home import parse as parse_house
-from sc import media
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, people
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
