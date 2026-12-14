@@ -326,10 +326,19 @@ topic sc/state/# out 1
 topic sc/cmd/# in 1
 topic homeassistant/select/sc_orin/# out 1
 topic homeassistant/sensor/sc_orin/# out 1
+topic homeassistant/binary_sensor/sc_orin/# out 1
 ```
 ```sh
-sudo deploy/v3/install.sh --model-picker    # MQTT user sc-model (/etc/sc/model-picker.env), the unit
+sudo deploy/v3/install.sh --model-picker    # MQTT user sc-model (/etc/sc/model-picker.env), the units
 ```
+
+`--model-picker` also installs `sc-apps`, which checks every 30 s whether each Orin app is up
+(web apps: an HTTP request on 127.0.0.1, any answer below 500 counts; background services:
+`systemctl is-active`) and publishes `binary_sensor.orin_app_<id>` (attributes detail, url)
+and `sensor.orin_apps_up` ("19 of 19 up") with the same MQTT login. sc-sdr and sc-feed count
+as idle on purpose, not down. KEEP's Orin tab (Jack only) shows them and opens each app inside
+KEEP; `nanob-cutover/iframe_check.mjs` checks each app loads in a frame the way KEEP embeds it.
+The list of apps is `APPS` in `sc/apps.py`.
 
 
 ## 15. Cortana controls the house (KEEP) and has senses (`home_control`, `senses`)
