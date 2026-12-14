@@ -5,13 +5,14 @@ Every ``SC_NET_EVERY`` seconds (default 10) this publishes one JSON state on ``s
 
 * Wi-Fi and Tailscale download/upload in kB/s (``/proc/net/dev``);
 * traffic per Orin service (movies, IPTV, avatar, Cortana's agent, Gods Eye, T3MP3ST,
-  torrents, MQTT to Home Assistant) from byte counters in an nftables table of its own,
-  ``inet sc_net``. Its chains only count and accept: they never drop or change a packet,
-  and other tables (Docker's) still decide as before;
+  torrents, MQTT to Home Assistant) from byte counters in iptables chains of its own
+  (SC_NET_IN/OUT/FWD, jumped to first from INPUT/OUTPUT/FORWARD). Their rules have no target
+  and each chain ends in RETURN, so they only count: every packet goes on to Docker's and the
+  system's rules exactly as before. (The Tegra kernel has no nftables counters.)
 * the top LAN talkers (by bytes moved over TCP since the last sample, from ``ss``), with
   names for the house's known machines.
 
-Runs as root (nft needs CAP_NET_ADMIN). ``--remove`` deletes the nftables table.
+Runs as root (iptables needs CAP_NET_ADMIN). ``--remove`` deletes the chains.
 Environment: SC_NET_EVERY, SC_NET_IFACE (Wi-Fi interface; default: the default route's).
 """
 
@@ -30,7 +31,6 @@ from sc.bus import Bus
 
 log = logging.getLogger("sc.net")
 
-TABLE = "sc_net"
 STATE = "sc/state/net"
 DEVICE = {"identifiers": ["sc_orin_net"], "name": "Orin network", "manufacturer": "Sentient Core",
           "model": "sc-net", "via_device": "sc_orin"}
@@ -52,47 +52,53 @@ KNOWN = {"192.168.1.143": "Home Assistant (Pi 5)", "192.168.1.168": "ATHENA (PC)
          "192.168.1.150": "Sonos Move", "192.168.1.219": "pi1", "192.168.1.1": "Router"}
 
 
-def nft(*args: str, stdin: str | None = None) -> str:
-    return subprocess.run(["nft", *args], input=stdin, capture_output=True, text=True, check=True).stdout
+CHAINS = {"INPUT": "SC_NET_IN", "OUTPUT": "SC_NET_OUT", "FORWARD": "SC_NET_FWD"}
 
 
-def ruleset() -> str:
-    lines = [f"table inet {TABLE} {{"]
-    for hook in ("input", "output", "forward"):
-        lines.append(f"  chain {hook} {{ type filter hook {hook} priority 10; policy accept;")
-        for name, ports in SERVICES.items():
-            ps = ", ".join(str(p) for p in ports)
-            port_set = f"{{ {ps} }}" if len(ports) > 1 else ps
+def ipt(*args: str, check: bool = True) -> str:
+    return subprocess.run(["iptables", "-w", *args], capture_output=True, text=True, check=check).stdout
+
+
+def rules(chain: str) -> list[list[str]]:
+    """Count-only rules for one of our chains (no target: they never change a packet)."""
+    out = []
+    for name, ports in SERVICES.items():
+        for port in ports:
             for proto in ("tcp", "udp"):
-                if hook in ("input", "forward"):
-                    lines.append(f'    {proto} dport {port_set} counter comment "{name}:in"')
-                if hook in ("output", "forward"):
-                    lines.append(f'    {proto} sport {port_set} counter comment "{name}:out"')
-        lines.append("  }")
-    lines.append("}")
-    return "\n".join(lines) + "\n"
+                if chain in ("SC_NET_IN", "SC_NET_FWD"):
+                    out.append(["-p", proto, "--dport", str(port), "-m", "comment", "--comment", f"{name}:in"])
+                if chain in ("SC_NET_OUT", "SC_NET_FWD"):
+                    out.append(["-p", proto, "--sport", str(port), "-m", "comment", "--comment", f"{name}:out"])
+    return out
 
 
 def install_table() -> None:
-    subprocess.run(["nft", "delete", "table", "inet", TABLE], capture_output=True)
-    nft("-f", "-", stdin=ruleset())
+    remove_table()
+    for hook, chain in CHAINS.items():
+        ipt("-N", chain)
+        for rule in rules(chain):
+            ipt("-A", chain, *rule)
+        ipt("-A", chain, "-j", "RETURN")
+        ipt("-I", hook, "1", "-j", chain)
 
 
 def remove_table() -> None:
-    subprocess.run(["nft", "delete", "table", "inet", TABLE], capture_output=True)
+    for hook, chain in CHAINS.items():
+        while subprocess.run(["iptables", "-w", "-D", hook, "-j", chain], capture_output=True).returncode == 0:
+            pass
+        ipt("-F", chain, check=False)
+        ipt("-X", chain, check=False)
 
 
 def read_counters() -> dict[str, int]:
-    """Bytes per ``service:in`` / ``service:out`` since the table was made."""
-    data = json.loads(nft("-j", "list", "table", "inet", TABLE))
+    """Bytes per ``service:in`` / ``service:out`` since the chains were made."""
     out: dict[str, int] = {}
-    for item in data.get("nftables", []):
-        rule = item.get("rule")
-        if not rule or not rule.get("comment"):
-            continue
-        for expr in rule.get("expr", []):
-            if "counter" in expr:
-                out[rule["comment"]] = out.get(rule["comment"], 0) + int(expr["counter"].get("bytes", 0))
+    for chain in CHAINS.values():
+        for line in ipt("-L", chain, "-v", "-n", "-x").splitlines()[2:]:
+            parts = line.split()
+            m = re.search(r"/\* (\S+) \*/", line)
+            if m and len(parts) > 1 and parts[1].isdigit():
+                out[m.group(1)] = out.get(m.group(1), 0) + int(parts[1])
     return out
 
 
@@ -218,8 +224,10 @@ def main() -> None:
     if "--remove" in sys.argv:
         remove_table()
         return
-    if "--print-ruleset" in sys.argv:
-        print(ruleset())
+    if "--print-rules" in sys.argv:
+        for chain in CHAINS.values():
+            for rule in rules(chain):
+                print(chain, " ".join(rule))
         return
     run(float(os.environ.get("SC_NET_EVERY", "10")))
 

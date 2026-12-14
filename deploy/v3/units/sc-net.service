@@ -4,16 +4,16 @@ PartOf=sc.target
 Wants=mosquitto.service network-online.target
 After=mosquitto.service network-online.target
 
-# Counts bytes with its own nftables table (inet sc_net: count and accept only, never drops)
+# Counts bytes with its own iptables chains (SC_NET_*: count-only rules, RETURN, never drops)
 # and ss; publishes sc/state/net plus MQTT discovery (homeassistant/sensor/sc_orin/net_*),
-# bridged to Home Assistant for KEEP's Network view. Root for nft (CAP_NET_ADMIN only).
+# bridged to Home Assistant for KEEP's Network view. Root for iptables (CAP_NET_ADMIN only).
 
 [Service]
 Type=simple
 EnvironmentFile=-/etc/sc/mqtt.env
 Environment=PYTHONUNBUFFERED=1 SC_NET_EVERY=10
 ExecStart=/opt/sc/venv/bin/python -m sc.netwatch
-ExecStopPost=-/usr/sbin/nft delete table inet sc_net
+ExecStopPost=-/opt/sc/venv/bin/python -m sc.netwatch --remove
 Restart=always
 RestartSec=10
 MemoryMax=80M
