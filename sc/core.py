@@ -60,7 +60,8 @@ async def serve(argv: list[str] | None = None) -> int:
         bus.start()
         if home is not None:
             asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
-    brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses)
+    media_tools = _media_tools(settings) if (settings.media_tools and home is not None) else None
+    brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses, media_tools=media_tools)
     app = create_app(settings, brain, tokens)
 
     tls = {}
@@ -89,6 +90,21 @@ async def serve(argv: list[str] | None = None) -> int:
         store.close()
         logger.info("sc-core stopped")
     return 0
+
+
+def _media_tools(settings):
+    from pathlib import Path
+
+    from sc.media import Jellyfin, MediaTools
+
+    jellyfin = None
+    key_file = Path(settings.jellyfin_key_path)
+    if settings.jellyfin_url:
+        try:
+            jellyfin = Jellyfin(settings.jellyfin_url, key_file.read_text(encoding="utf-8").strip())
+        except OSError as exc:
+            logging.getLogger("sc.core").warning("Jellyfin off: can't read %s (%s)", key_file, exc)
+    return MediaTools(jellyfin, settings.dlna_renderer)
 
 
 def _refresh_when_connected(bus: Bus, home: HomeControl) -> None:

@@ -30,6 +30,8 @@ CATALOG = "sc/home/catalog"
 COMMAND = "sc/home/cmd"
 RESULT = "sc/home/result"
 REFRESH = "sc/home/refresh"
+# KEEP scripts that are tools, not scenes someone runs by name.
+NOT_SCENES = ("script.keep_play_movie", "script.keep_find_radio_sensors", "script.keep_cortana_media")
 STALE_S = 900.0  # a catalog older than this is not trusted (Home Assistant republishes every minute)
 
 _SYNONYMS = [(r"\b(telly|television)\b", "tv"), (r"\blamps?\b", "light"), (r"\bspeakers\b", "speaker"),
@@ -189,7 +191,7 @@ def parse(text: str, cat: Catalog | None) -> Command | Miss | None:
         return None
 
     # Scenes: KEEP's scripts by name ("movie mode", "goodnight", "im home").
-    scenes = [i for i in cat.of("script") if i.id not in ("script.keep_play_movie", "script.keep_find_radio_sensors")]
+    scenes = [i for i in cat.of("script") if i.id not in NOT_SCENES]
     for item in sorted(scenes, key=lambda i: -len(i.aliases[0])):
         name = item.aliases[0]
         if _has(t, name) and (len(words) <= len(name.split()) + 3
@@ -317,12 +319,12 @@ class HomeControl:
         cat = self.catalog
         if cat is None:
             return None
-        scenes = [re.sub(r"^KEEP:\s*", "", i.name) for i in cat.of("script")
-                  if i.id not in ("script.keep_find_radio_sensors",)]
+        scenes = [re.sub(r"^KEEP:\s*", "", i.name) for i in cat.of("script") if i.id not in NOT_SCENES]
         lines = ["## The house (KEEP, through Home Assistant)",
                  "You can run these when someone asks: " + ", ".join(scenes) + "; set House Mode ("
                  + "/".join(cat.modes) + "); pause, resume, stop, mute and change the volume of the media "
-                 "players; turn lights on and off. You only change something when the latest message asks for it; "
+                 "players; turn lights on and off; play films from the movie archive; play music on Spotify (through the "
+                 "Echo speakers); open TV apps; play shows and films from Jellyfin on the TV, Kodi or the Samsung. You only change something when the latest message asks for it; "
                  "what Home Assistant actually did is under 'Just now in the house'. Never claim a change it "
                  "doesn't confirm."]
         if cat.mode:

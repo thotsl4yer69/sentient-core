@@ -92,6 +92,12 @@ class Settings:
     home_wait_chat_s: float = 15.0
     # Camera detections and radio in her context (sc/senses.py).
     senses: bool = False
+    # Media tools (sc/media.py): Spotify and TV apps through KEEP, Jellyfin search, DLNA push.
+    media_tools: bool = False
+    jellyfin_url: str = ""                       # e.g. http://192.168.1.168:8096 (as the TVs reach it)
+    jellyfin_key_path: str = "/etc/sc/jellyfin.key"  # one line: a Jellyfin API key (not in sc.toml)
+    dlna_renderer: str = "samsung"               # which DLNA TV "the Samsung" means (name or maker match)
+    media_router: bool = True                    # let the model pick a media tool when the rules don't
 
     @property
     def lan_exposed(self) -> bool:

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from sc.config import Settings
 from sc.home import Command, HomeControl, Miss
 from sc.home import parse as parse_house
+from sc import media
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, people
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
@@ -53,7 +54,7 @@ class TurnResult:
 
 class Brain:
     def __init__(self, settings: Settings, store: MemoryStore, llm: LLMClient, *, voice_enabled: bool = False,
-                 home: HomeControl | None = None, senses=None):
+                 home: HomeControl | None = None, senses=None, media_tools: media.MediaTools | None = None):
         self.settings = settings
         self.store = store
         self.llm = llm
@@ -61,6 +62,7 @@ class Brain:
         self.voice_enabled = voice_enabled
         self.home = home
         self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
+        self.media = media_tools  # sc.media.MediaTools: Spotify, TV apps, Jellyfin, the Samsung
         self._db_check: tuple[float, bool] = (0.0, True)
         self.engine = TurnEngine(
             llm,
@@ -124,7 +126,18 @@ class Brain:
         return turn, session, messages, len(memories)
 
     async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
-        """Run a house command found in the message; the note tells the model what really happened."""
+        """Run a house or media command found in the message; the note tells the model what really
+        happened. Media rules go first, then the house rules, then (for requests that clearly want
+        media but matched nothing) the model picks a media tool."""
+        wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+        call = None
+        if self.media is not None:
+            try:
+                call = media.parse(text)
+            except Exception:  # a parser bug must never cost the reply
+                logger.exception("media parser failed")
+        if call is not None:
+            return await self._media(call, speaker, wait)
         try:
             found = parse_house(text, self.home.catalog)
         except Exception:  # a parser bug must never cost the reply
@@ -133,9 +146,49 @@ class Brain:
         if isinstance(found, Miss):
             return f"Nothing was changed. {found.note}"
         if isinstance(found, Command):
-            wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
-            return await self.home.run(found, speaker, wait)
+            note = await self.home.run(found, speaker, wait)
+            if (self.media is not None and self.media.jellyfin is not None and found.entity == "script.keep_play_movie"
+                    and found.data.get("action") == "play" and "couldn't find" in note):
+                # Not in the Orin archive: try Jellyfin on ATHENA.
+                return await self._media(media.ToolCall("jellyfin", found.data.get("title", ""),
+                                                        "media_player.mami_minutes_tv"), speaker, wait)
+            return note
+        if self.media is not None and self.settings.media_router and media.wants_media(text):
+            routed = await self._route_media(text)
+            if routed is not None:
+                return await self._media(routed, speaker, wait)
         return None
+
+    async def _route_media(self, text: str) -> media.ToolCall | None:
+        """Ask the model which media tool fits (grammar-constrained JSON, a few tokens)."""
+        turn = Turn(kind="background", user="media-router")
+        extra = {"response_format": {"type": "json_schema",
+                                     "json_schema": {"name": "route", "schema": media.ROUTE_SCHEMA}}}
+        try:
+            raw = await asyncio.wait_for(self.engine.complete(turn, media.route_prompt(text), max_tokens=60,
+                                                              temperature=0.0, extra=extra), 8.0)
+        except (asyncio.TimeoutError, TurnRejected, TurnPreempted, LLMError) as exc:
+            logger.info("media router gave up: %s", exc)
+            return None
+        call = media.from_route(raw)
+        logger.info("media router: %r -> %s", text[:80], call)
+        return call
+
+    async def _media(self, call: media.ToolCall, speaker: str, wait: float) -> str:
+        if call.tool == "movie":
+            cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
+                          {"title": call.query, "action": "play", **({"where": call.target} if call.target else {})})
+            return await self._house_command_run(cmd, speaker, wait)
+        resolved = await self.media.resolve(call)
+        if isinstance(resolved, str):
+            return resolved
+        cmd = Command(media.SCRIPT, media.SCRIPT, resolved.what, resolved.command_data())
+        return await self._house_command_run(cmd, speaker, max(wait, 9.0))  # the script waits up to 8 s
+
+    async def _house_command_run(self, cmd: Command, speaker: str, wait: float) -> str:
+        if self.home is None:
+            return f"Home Assistant isn't connected, so '{cmd.what}' was NOT done."
+        return await self.home.run(cmd, speaker, wait)
 
     async def respond(self, req: TurnRequest, prepared=None) -> AsyncIterator[tuple[str, TurnResult]]:
         """Yield ``(delta, result)`` pairs; ``result`` is the same object each
