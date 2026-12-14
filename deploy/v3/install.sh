@@ -60,6 +60,7 @@ Options:
   --feed             also install sc-feed: news + AI timeline on :8771, posts written in sc-core's background lane
   --avatar           also sc-avatar: the AIRI avatar on :8780 for any browser at home (AIRI build in /opt/sc/airi)
   --model-picker     also sc-model-picker: the model as a Home Assistant select over MQTT (needs mosquitto)
+                     and sc-apps: each Orin app's up/down as Home Assistant sensors (same MQTT login)
   --house            sc-core's own MQTT login, for house control and senses (README section 15)
   --skip-model --skip-image       don't fetch the model / container
   --allow-non-jetson              test on a non-Jetson host (no CUDA container)
@@ -463,7 +464,7 @@ UNITS=(sc.target sc-llm.service sc-core.service)
 (( VOICE )) && UNITS+=(sc-stt.service sc-voice.service)
 (( FEED )) && UNITS+=(sc-feed.service)
 (( AVATAR )) && UNITS+=(sc-avatar.service)
-(( PICKER )) && UNITS+=(sc-model-picker.service)
+(( PICKER )) && UNITS+=(sc-model-picker.service sc-apps.service)  # sc-apps shares the picker's MQTT login
 for unit in "${UNITS[@]}"; do
   run install -m 0644 "$REPO/deploy/v3/units/$unit" "$UNIT_DIR/$unit"
 done

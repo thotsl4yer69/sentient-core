@@ -53,7 +53,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SC_USERS=jack
 V3_UNITS=(sc.target sc-llm.service sc-core.service sc-stt.service sc-voice.service)
 # Installed later (install.sh --avatar / --model-picker): checked when present.
-V3_OPTIONAL=(sc-avatar.service sc-model-picker.service sc-oracle.service sc-agent.service sc-wyoming.service sc-net.service)
+V3_OPTIONAL=(sc-avatar.service sc-model-picker.service sc-oracle.service sc-agent.service sc-wyoming.service sc-net.service sc-apps.service)
 GO=0
 RESULT_FILE=""
 
