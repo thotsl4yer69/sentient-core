@@ -158,8 +158,8 @@ def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
     best = None
     for zone in root.glob("thermal_zone*/temp"):
         try:
-            c = int(zone.read_text().strip()) / 1000
-        except (OSError, ValueError):
+            c = int(zone.read_bytes().strip()) / 1000
+        except (OSError, ValueError, TypeError):  # a Tegra zone that can't be read right now
             continue
         if 0 < c < 150 and (best is None or c > best):
             best = c
