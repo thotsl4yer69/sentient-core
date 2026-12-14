@@ -26,6 +26,9 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 - Rebuilt from the previous build, 2026-12-13: the AIRI 3D avatar with lip sync on any browser at
   home, `http://192.168.1.160:8780/` (section 13); the previous build's models, one at a time
   (section 11); a model picker in KEEP (section 14).
+- **2026-12-15: ATHENA is back as the Orin's one screen**, `http://192.168.1.160:8780/` (section 13):
+  the old ATHENA layout and avatar, improved, with lip sync from sc-core's voice, the chat, the model
+  picker and the Orin's apps. It replaced the AIRI page (deleted). Qwen3 8B is the default model.
 - `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
 
 Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
@@ -150,10 +153,10 @@ power-cycles, `text` passing within 120 s each time (enable at boot first:
 `sudo systemctl enable sc.target sc-llm sc-core sc-stt sc-voice`).
 Every result is appended to `sc-acceptance.jsonl`; paste it into `campaign/LOG.md`.
 
-## 7. AIRI
+## 7. AIRI (elsewhere)
 
-On nano-desktop AIRI is served by the Orin itself and needs none of this: see section 13.
-The steps below are for an AIRI running elsewhere that talks to sc-core directly.
+On nano-desktop the screen is ATHENA (section 13); AIRI is no longer installed there.
+The steps below are for an AIRI running on another machine that talks to sc-core directly.
 
 AIRI → Settings → Providers → Chat → **OpenAI Compatible**:
 
@@ -271,48 +274,63 @@ sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.c
 sudo sc-model                     # list, * = loaded
 sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
 ```
-nano-desktop: `gemma4-e2b` (default), `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
+nano-desktop: `qwen3-8b` (Qwen3 8B Q4_K_M, the official Qwen GGUF; default since 2026-12-15),
+`gemma4-e2b`, `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
 the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
 and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
 build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
-which the assistant can't answer. Home Assistant can switch too (section 14).
+which the assistant can't answer. Home Assistant and the ATHENA screen can switch too (sections 13, 14).
 
-## 12. Speech for AIRI's avatar (`/v1/audio/speech`)
+Qwen3 8B is 4.8 GB: it needs `SC_LLM_MEMORY=5800m` (the container cap; only a ceiling, smaller
+models use less) and, in `/etc/sc/llm.env`, `SC_LLM_EXTRA=--flash-attn on --cache-type-k q8_0
+--cache-type-v q8_0` (half the KV-cache memory; `sc-llm.service` passes it to llama-server). With
+it loaded the Orin runs close to its 8 GB: the idle media apps move to swap (NVMe).
 
-AIRI's lip sync follows the audio AIRI plays, so for the avatar AIRI needs a speech provider.
+## 12. Speech for the avatar (`/v1/audio/speech`)
+
+ATHENA's lip sync follows the audio it plays, so the avatar needs speech from sc-core.
 sc-core serves OpenAI's `/v1/audio/speech` with the same Piper voice as sc-voice when
 `tts_voice` is set in `/etc/sc/sc.toml` (off otherwise):
 ```toml
 tts_voice = "/opt/sc/models/piper/en_GB-alba-medium.onnx"
 ```
-In AIRI: Settings → Providers → Speech → OpenAI Compatible, same base URL and token as chat.
 Any requested format is answered with WAV (`pcm` gives raw 16-bit). Same token scopes as chat.
 
-## 13. The avatar: AIRI with lip sync on any browser at home (`sc-avatar`)
+## 13. ATHENA: the Orin's one screen (`sc-avatar`)
 
-`sc-avatar` serves the previous build's AIRI web build (VRM avatar "AIRI Neon Siren", wLipSync lip
-sync) on plain HTTP, port 8780, and passes its chat and speech to sc-core on loopback with one
-person's token (`SC_AVATAR_USER`, default `jack`; the avatar then shares that person's memory).
-The page never holds a token, and only chat, speech and the model list are reachable through it.
+`sc-avatar` serves ATHENA on plain HTTP, port 8780 (and HTTPS on 8781, section 17): Cortana's 3D
+avatar with lip sync, the chat, the model picker and the Orin's apps, in one page. It replaced the
+AIRI page on 2026-12-15 (Jack: rebuild the old ATHENA screen "with a better model"); `/airi/` now
+redirects to `/`. KEEP in Home Assistant stays the house dashboard: ATHENA links to KEEP's Orin tab
+(`SC_AVATAR_KEEP`) and KEEP's Orin tab opens ATHENA, so there is one screen for each job.
 ```sh
-# the AIRI build: from the 2026-12-09 backup, airi/apps/stage-web/dist (built for the path /airi/)
-sudo install -d /opt/sc/airi && sudo tar -xzf airi-dist.tgz -C /opt/sc/airi
-sudo deploy/v3/install.sh --avatar          # sc-avatar.service; needs tts_voice (section 12)
+sudo deploy/v3/install.sh --avatar --model-picker   # sc-avatar.service; needs tts_voice (section 12)
 ```
-Open `http://<orin>:8780/` (it goes to `/airi/`). First visit in a browser: AIRI is set to sc-core
-for chat and speech and to the Neon Siren VRM; AIRI's own settings work as usual after that.
+Open `http://<orin>:8780/`. The page is `sc/avatar/web/` and needs nothing from the internet:
+three.js 0.170 (MIT) and the model are vendored there.
 
-Plain HTTP makes the page an insecure context, where browsers hide the AudioWorklet that AIRI's
-lip sync runs in, Web Locks, `crypto.subtle` and the microphone. `sc/avatar/shim.js` runs the
-lip-sync worklet on the page instead and fills in the others, so the avatar talks with a moving
-mouth in Chrome, Edge, Firefox and Safari. The microphone stays off over HTTP: type, or talk to
-the Orin's speakerphone (sc-voice). AIRI adds a time stamp and its own prompt to every message;
-sc-avatar passes sc-core the words only, so sc-core's persona and memory stay as they are.
-One AIRI bug is fixed as the file is served (`PATCHES` in `sc/avatar/server.py`; the build on
-disk is untouched): its chat dropped stream pieces that are only a space, so replies showed as
-"parameters,Jack" while the voice said them right.
-VRM files are large (14 MB gzipped): the first load takes a while over WiFi, then the browser
-keeps them.
+* **Avatar:** `models/athena.glb`, the "Athena" MPFB character (CC0, from the TalkingHead project;
+  2.9 MB, meshopt-compressed) that the old ATHENA screen used, restyled in the old Nightfall look
+  (dark plum outfit, warm key light, cyan/violet rims). It has the ARKit face shapes and the 15
+  Oculus visemes, so the mouth makes real shapes, not just open/shut. Procedural idle: breathing,
+  head sway, blinks, glances; moods for listening, thinking and speaking. Views: close-up, half, full.
+* **Lip sync** (`lipsync.mjs`): each reply sentence is fetched from sc-core's `/v1/audio/speech`
+  (the same Piper voice as the speakerphone) while the reply is still streaming, decoded, and
+  analysed every 10 ms (loudness and four frequency bands → jaw opening plus aa/E/I/O/U,
+  SS/CH/FF for hiss, PP for a closure before a burst). The mouth track is computed before the
+  sentence plays, so it is in step with the audio clock.
+* **Chat:** `/api/chat` → sc-core `/v1/chat/completions` (streamed) with `SC_AVATAR_USER`'s token
+  (default `jack`; the screen shares that person's memory). The page keeps the last 16 turns in the
+  browser and sends no system prompt (sc-avatar drops one if sent): sc-core's persona applies.
+* **Model picker:** `/api/models` → sc-model-picker's loopback API (`SC_AVATAR_PICKER`,
+  127.0.0.1:8773), the same picker as Home Assistant's `select.orin_model` (section 14).
+* **Orin apps:** `/api/apps` runs sc-apps' probes (cached 15 s): Gods Eye, T3MP3ST, IPTV, the audio
+  course, the media stack, and every v3 service. `/api/status`: sc-core up, RAM, temperature.
+
+The page never holds a token, and only `/api/` above is reachable. Files carry an ETag and text is
+gzipped, so after the first visit (2.1 MB) a reload costs a few 304s over the Orin's slow WiFi.
+Check it from a PC: `node nanob-cutover/athena_check.mjs http://192.168.1.160:8780/ OUTDIR --gpu --say "…"`
+(`--mobile` for a phone-sized screen, `--mic file.wav` on the https address for the microphone).
 
 ## 14. Model picker in Home Assistant (`sc-model-picker`)
 
@@ -339,6 +357,11 @@ and `sensor.orin_apps_up` ("19 of 19 up") with the same MQTT login. sc-sdr and s
 as idle on purpose, not down. KEEP's Orin tab (Jack only) shows them and opens each app inside
 KEEP; `nanob-cutover/iframe_check.mjs` checks each app loads in a frame the way KEEP embeds it.
 The list of apps is `APPS` in `sc/apps.py`.
+
+sc-model-picker also answers on loopback HTTP (`SC_PICKER_HTTP`, 127.0.0.1:8773): `GET /models`
+and `POST /use {"id": ...}`. That is how the ATHENA screen switches models (section 13). Both go
+through the same picker, so a switch from either side shows on the other, and a second choice made
+during a switch waits for it.
 
 
 ## 15. Cortana controls the house (KEEP) and has senses (`home_control`, `senses`)
@@ -390,11 +413,11 @@ sudo deploy/v3/make-cert.sh 192.168.1.160 nano-desktop nano-desktop.lan
 sudo systemctl restart sc-avatar
 ```
 
-sc-avatar then also serves https://192.168.1.160:8781/airi/ (plain http://…:8780 keeps working).
-Install the CA once per device: open http://192.168.1.160:8780/airi/ca.crt and trust it (Android:
+sc-avatar then also serves https://192.168.1.160:8781/ (plain http://…:8780 keeps working).
+Install the CA once per device: open http://192.168.1.160:8780/ca.crt and trust it (Android:
 Settings › Security › Encryption & credentials › Install a certificate › CA certificate; Windows:
-double-click › Install › Local Machine › Trusted Root Certification Authorities). On HTTPS the shim
-turns AIRI's microphone on; speech goes to `/airi/v1/audio/transcriptions` → ffmpeg → sc-stt.
+double-click › Install › Local Machine › Trusted Root Certification Authorities). On HTTPS ATHENA's
+🎙 button records; the audio goes to `/api/transcribe` → ffmpeg → sc-stt, and the words are sent as a message.
 
 ## 18. Cortana is Home Assistant's conversation agent (`sc-agent`, `sc-wyoming`)
 
