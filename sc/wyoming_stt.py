@@ -26,6 +26,8 @@ import wave
 import aiohttp
 import numpy as np
 
+from sc.voice.speech import _NOISE  # whisper's words for silence ("you", "thank you.")
+
 log = logging.getLogger("sc.wyoming")
 
 ATTRIBUTION = {"name": "whisper.cpp on the Orin (sc-stt)", "url": "https://github.com/ggml-org/whisper.cpp"}
@@ -102,7 +104,8 @@ class Server:
             if r.status != 200:
                 raise RuntimeError(f"sc-stt HTTP {r.status}: {(await r.text())[:200]}")
             body = await r.json(content_type=None)
-        return " ".join(str(body.get("text", "")).split())
+        text = " ".join(str(body.get("text", "")).split())
+        return "" if _NOISE.match(text) else text
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = (writer.get_extra_info("peername") or ("?",))[0]
