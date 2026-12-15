@@ -176,6 +176,13 @@ def test_files_are_gzipped_and_revalidated_with_an_etag(avatar):
     assert "max-age=86400" in resp.getheader("Cache-Control")
 
 
+def test_moves_are_revalidated_so_reworked_moves_show(avatar, web):
+    (web / "moves").mkdir()
+    (web / "moves" / "jump.vrma").write_bytes(b"glTF" + b"\0" * 100)
+    resp, _ = avatar("GET", "/moves/jump.vrma")
+    assert resp.status == 200 and resp.getheader("Cache-Control") == "no-cache" and resp.getheader("ETag")
+
+
 def test_nothing_outside_the_page_is_served(avatar):
     for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/.hidden", "/missing.js"):
         resp, data = avatar("GET", path)

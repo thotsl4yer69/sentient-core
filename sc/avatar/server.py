@@ -78,7 +78,8 @@ TYPES = {
 }
 COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb", ".vrm", ".vrma"}
 # Big files that change only with a release: the browser may reuse them for a day without asking.
-LONG_CACHE = ("vendor/", "models/", "moves/")
+# moves/ is not one: a reworked move must show on the next page load (the ETag makes the check a 304).
+LONG_CACHE = ("vendor/", "models/")
 # Control tokens some chat front ends put in turns; sc-core never needs them.
 CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
