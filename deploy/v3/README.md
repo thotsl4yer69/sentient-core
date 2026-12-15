@@ -473,3 +473,51 @@ Assistant (`topic rtl_433/orin/# out 0`). To register sensors in Home Assistant,
 rtl_433 MQTT Auto Discovery app for a while, as its docs advise. `sc-net` publishes the Orin's
 traffic (Wi-Fi, Tailscale, per service, top peers) as `sensor.orin_network_*`, shown on KEEP's
 House view; it counts with its own iptables chains (no target, RETURN: it never drops).
+
+## 21. Cortana's mind: facts, her own notes, decisions, heartbeat (`mind`, `decide`, `heartbeat`)
+
+Built into sc-core, using the one loaded model on the background lane: it runs only while nobody
+is talking, any voice or chat turn pre-empts it, and it adds no model, service or RAM.
+
+* **Facts** (`sc/facts.py`, `sc/mind.py`): five minutes after a conversation goes quiet, what people
+  said (never her own replies) is turned into short facts: added, updated or retired with
+  grammar-constrained JSON. Nothing is erased: an update supersedes the old fact and keeps the chain,
+  so a bad one can be undone. Same privacy rule as memories: a fact is shown only to a conversation
+  whose people all heard what it came from.
+* **Person block**: when someone is alone with her, their top 12 facts go in the prompt (no model).
+* **Her own notes** (`self` block): at 3 AM she may revise her notes on working with Jack, from the
+  last day of one-on-one talks only. At most 3 lines change a night, 700 characters in all, lines
+  that would drop her rules are refused, and every version is kept.
+* **"Forget that ..."**: retires the closest fact the speaker can see, and tells them which.
+* **Decide** (`sc/agency.py`): indirect asks the rules don't parse ("it's too dark in here", "I'm
+  off to bed") get one model call that picks ONE action from KEEP's catalog, or nothing. It still
+  goes through KEEP's automation, so KEEP stays the allowlist and Home Assistant confirms it.
+* **Heartbeat**: every 30 minutes from 8 AM to 10 PM, while idle, she looks at the time, the house
+  and the senses plus `personality/heartbeat.md`, and usually says nothing. At most 4 notices a day,
+  published on MQTT `sc/cortana/notice` (`{"text": ..., "ts": ...}`). She acts by herself only on
+  entity ids listed in `heartbeat_actions` (empty by default). No private facts go into it.
+
+Show the notices in Home Assistant (bridged MQTT), for example:
+
+```yaml
+alias: Cortana notice
+triggers:
+  - trigger: mqtt
+    topic: sc/cortana/notice
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Cortana
+      message: "{{ trigger.payload_json.text }}"
+mode: queued
+```
+
+API (a `chat` token; you see only your own facts, and only the owner sees her notes):
+`GET /v1/mind`, `POST /v1/mind/facts/{id}/forget`, `POST /v1/mind/facts/{id}/restore`,
+`POST /v1/mind/self/rollback/{version}`.
+
+Install on a running Orin with `sudo bash deploy/v3/cortana-upgrade.sh` (backup, install, stop the
+old stack and Gods Eye / T3MP3ST if still running, Qwen3 4B Instruct as the default model, restart
+sc-core only, health check, automatic rollback on failure). `--dry-run` shows the plan; `status`
+shows the state; `rollback` undoes it. The database only gains tables (schema version unchanged),
+so the previous build still opens it.

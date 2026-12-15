@@ -8,6 +8,7 @@ tokens are read from ``tokens_file`` (root-owned, 0600 or 0640).
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -99,6 +100,31 @@ class Settings:
     dlna_renderer: str = "samsung"               # which DLNA TV "the Samsung" means (name or maker match)
     media_router: bool = True                    # let the model pick a media tool when the rules don't
 
+    # Cortana's mind (sc/facts.py, sc/mind.py): consolidated facts with history, a per-person core block,
+    # her own notes on working with the owner (revised nightly, every version kept), "forget that ...".
+    # All of it runs on the background lane: only while nobody is talking, and any turn pre-empts it.
+    mind: bool = True
+    mind_owner: str = "jack"                    # whose one-on-one talks shape her own notes
+    mind_interval_s: float = 120.0              # how often the background loop looks for work
+    mind_consolidate_idle_s: float = 300.0      # a session must be this quiet before it's consolidated
+    mind_core_facts: int = 12                   # facts in the person block (shown when they're alone)
+    mind_facts_top_k: int = 4                   # extra facts recalled by relevance each turn
+    mind_reflect_hour: int = 3                  # local hour for the nightly reflection
+    mind_self_max_chars: int = 700
+    mind_self_max_changed: int = 3              # lines the reflection may change per night
+    # Agency (sc/agency.py). decide: indirect house asks ("it's too dark") -> the model picks one KEEP
+    # action or nothing; KEEP stays the allowlist. heartbeat: a look at the house every interval inside
+    # active hours; she says something (MQTT sc/cortana/notice) only when it's worth it, at most
+    # heartbeat_max_per_day times, and acts by herself only on ids listed in heartbeat_actions.
+    decide: bool = True
+    decide_timeout_s: float = 8.0
+    heartbeat: bool = True
+    heartbeat_interval_s: float = 1800.0
+    heartbeat_active_hours: str = "08:00-22:00"
+    heartbeat_max_per_day: int = 4
+    heartbeat_actions: tuple[str, ...] = ()
+    heartbeat_path: Path = REPO_ROOT / "personality" / "heartbeat.md"
+
     @property
     def lan_exposed(self) -> bool:
         return self.bind_host not in {"127.0.0.1", "::1", "localhost"}
@@ -172,6 +198,13 @@ def _validate(s: Settings) -> None:
                  "background_first_token_s", "background_total_s", "background_max_tokens"):
         if getattr(s, name) <= 0:
             raise ValueError(f"{name} must be positive")
+    for name in ("mind_interval_s", "mind_consolidate_idle_s", "decide_timeout_s", "heartbeat_interval_s"):
+        if getattr(s, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if not 0 <= s.mind_reflect_hour <= 23:
+        raise ValueError("mind_reflect_hour must be 0-23")
+    if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.heartbeat_active_hours.replace(" ", "")):
+        raise ValueError("heartbeat_active_hours must look like 08:00-22:00")
     if not 0.0 <= s.temperature <= 2.0:
         raise ValueError("temperature must be 0-2")
     if s.background_retries < 0:

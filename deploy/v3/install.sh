@@ -223,6 +223,7 @@ run "$PREFIX/venv/bin/python" -c "import sc.core, sc.api, sc.memory"
 
 run install -m 0644 "$REPO/personality/cortana.md" "$PREFIX/personality/cortana.md"
 run install -m 0644 "$REPO/personality/cortana_core.txt" "$PREFIX/personality/cortana_core.txt"
+run install -m 0644 "$REPO/personality/heartbeat.md" "$PREFIX/personality/heartbeat.md"
 
 # ── models ──────────────────────────────────────────────────────────────
 run "$PREFIX/venv/bin/python" -m sc.embed --fetch --dest "$PREFIX/models/all-MiniLM-L6-v2"
