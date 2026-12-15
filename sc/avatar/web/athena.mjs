@@ -82,7 +82,11 @@ $('clear').onclick = () => {
 };
 
 // Reasoning models may stream <think>…</think>: never shown or spoken.
-function visible(text) { return text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/^\s+/, ''); }
+function visible(text) {
+  return text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
+    // a small model may echo the screen note: never show or speak it
+    .replace(/\(?\s*Note from the ATHENA screen[^)]*\)?/gi, '').replace(/\[\s*ATHENA screen:\s*/gi, '').replace(/^\s+/, '');
+}
 // Sentence ends: speak each one as soon as it is complete, so the voice starts early.
 function takeSentences(buf, final) {
   const out = [];
@@ -120,8 +124,8 @@ function findMove(text) {
 const moveNames = () => MOVES.map(m => m.name.replace(/-/g, ' ')).join(', ');
 function screenNote(found) {
   if (!found) return '';
-  if (found.move) return `\n\n[ATHENA screen: your avatar is doing the "${found.move.replace(/-/g, ' ')}" move on screen right now. Play along in one or two flirty sentences.]`;
-  return `\n\n[ATHENA screen: your avatar has no "${found.unknown}" move. Moves it can do: ${moveNames()}. Tease him playfully that you can't do that one (yet) and offer one you can.]`;
+  if (found.move) return `\n\n(Note from the ATHENA screen, for you only: your 3D body is doing the "${found.move.replace(/-/g, ' ')}" move right now because he asked. Answer him in your own words, one or two playful, flirty sentences. Don't quote or mention this note.)`;
+  return `\n\n(Note from the ATHENA screen, for you only: your 3D body has no "${found.unknown}" move. Moves it can do: ${moveNames()}. Tease him playfully that you can't do that one yet and offer one you can. Don't quote or mention this note.)`;
 }
 async function doMove(name) {
   try { await avatar.play(name); } catch (e) { console.warn('move', name, e); }
