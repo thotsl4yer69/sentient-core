@@ -62,8 +62,10 @@ class App:
 APPS: tuple[App, ...] = (
     App("avatar", "ATHENA", "mdi:account-voice", 8780, "/"),
     App("avatar_mic", "ATHENA (mic)", "mdi:microphone", 8781, "/", https=True),
-    App("gods_eye", "Gods Eye", "mdi:eye-circle-outline", 5173),
-    App("t3mp3st", "T3MP3ST", "mdi:weather-lightning", 3333, "/ui/"),
+    App("gods_eye", "Gods Eye", "mdi:eye-circle-outline", 5173,
+        idle_note="Paused on the Orin on purpose (2026-12-15): it is to run on the ATHENA PC"),
+    App("t3mp3st", "T3MP3ST", "mdi:weather-lightning", 3333, "/ui/",
+        idle_note="Paused on the Orin on purpose (2026-12-15): it is to run on the ATHENA PC"),
     App("iptv", "IPTV lists", "mdi:television-classic", 8088),
     App("course", "Audio course", "mdi:headphones", 8098),
     App("sonarr", "Sonarr", "mdi:television-box", 8989),

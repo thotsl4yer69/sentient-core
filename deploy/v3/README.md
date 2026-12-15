@@ -274,7 +274,7 @@ sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.c
 sudo sc-model                     # list, * = loaded
 sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
 ```
-nano-desktop: `gemma4-e2b` (default), `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
+nano-desktop: `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, default since 2026-12-15, when Qwen3 8B did not fit), `gemma4-e2b` (Qwen3 4B Instruct 2507, abliterated) and
 the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
 and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
 build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
@@ -287,7 +287,7 @@ needs a 4.4 GB weight buffer plus ~0.5 GB of KV and compute buffers. With sc-stt
 0.4 GB), sc-core and the media apps running, the Orin has ~4.9 GB free after dropping caches. With
 the default `mmap` the load fills the page cache before the allocation (even 18 of 36 layers failed);
 `--no-mmap --direct-io` gets the weights and a 3072-token KV cache in, but the compute buffer still
-fails. A 2048-token attempt hung the board until the watchdog rebooted it. Ways that could work:
+fails. A 2048-token attempt hung the board until the watchdog rebooted it. A last try after pausing Gods Eye, T3MP3ST and the desktop leftovers (+134 MB) failed on the weight buffer. Ways that could work:
 Whisper on the CPU plus `--no-mmap --direct-io -c 3072`, a smaller quant (Q3_K_M, ~4.1 GB), or the
 4B Instruct 2507 model. `sc-llm-room` (sc-llm's ExecStartPre) drops caches before every start and,
 for a model bigger than the free RAM, tries to push idle pages to swap first.

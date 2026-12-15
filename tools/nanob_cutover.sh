@@ -32,7 +32,8 @@ OLD_UNITS=(orin-watchdog.timer orin-watchdog.service orin-kiosk.service orin-das
            orin-voice.service orin-oracle.service orin-core.service orin-llm.service
            coretana-console.service ollama.service voice-companion.service)
 # Kept. Each one that was running before "stop" must still be running after it.
-KEEP_UNITS=(gods-eye.service tempest.service iptv-fileserver.service mosquitto.service
+# gods-eye and tempest were paused on 2026-12-15 (Jack: they can run on the ATHENA PC).
+KEEP_UNITS=(iptv-fileserver.service mosquitto.service
             redis-server.service docker.service)
 # orin-* units that are deliberately not part of the cutover (none left).
 KEEP_ORIN=()
