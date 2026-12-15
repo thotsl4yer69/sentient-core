@@ -17,5 +17,6 @@ load time (outfit material, lighting, pose); the file is unchanged.
 # Moves (../moves/*.vrma)
 Retargeted from Quaternius's Universal Animation Library and Universal Animation Library 2
 (Standard, CC0 1.0; https://quaternius.com) by tools/vrma/build_moves.mjs: idle, talk, jump, kneel,
-crouch, sit, dance, nod, fold-arms, spell. Keyframed in that script (CC0): wave, raise-arms,
-turn-around, blow-kiss.
+crouch, sit, dance, nod, fold-arms, spell (the jump reassembled from Jump_Start, Jump_Loop and
+Jump_Land with a real flight, and every move fitted to Lillith's skeleton by tools/vrma/motion.mjs).
+Keyframed over the idle by tools/vrma/motion.mjs (CC0): wave, raise-arms, turn-around, blow-kiss.

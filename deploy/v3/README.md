@@ -330,7 +330,16 @@ three.js 0.170 (MIT) and the model are vendored there.
   made in a tool) is offered on the next page load, with its file name as the word. The ✨ Moves menu on
   the stage plays them by tap. Most clips are Quaternius's Universal Animation Library 1+2 (CC0)
   retargeted by `node tools/vrma/build_moves.mjs UAL1.glb UAL2.glb` (the zips are on OpenGameArt);
-  wave, raise arms, turn around and blow a kiss are keyframed in that script.
+  wave, raise arms, turn around and blow a kiss are keyframed over the idle (`tools/vrma/motion.mjs`).
+  Every move is fitted to Lillith's skeleton so her feet stay on the floor; the jump is built from
+  Jump_Start / Jump_Loop / Jump_Land as a crouch, a push-off timed to the take-off speed, about half
+  a second of real flight (about 30 cm up) and a landing that slows into the squat.
+  `node tools/vrma/refine_moves.mjs` applies the same clean-up to existing files,
+  `node tools/vrma/preview.mjs moves/jump.vrma jump.svg` draws a stick-figure contact sheet, and
+  `tests/sc/test_avatar_moves.py` checks feet, airtime, loop seams and snaps on Lillith's skeleton.
+  To put a new page or reworked moves on the Orin without reinstalling: `sudo bash
+  deploy/v3/athena-update.sh` (backup, copy, restart sc-avatar only; `rollback` undoes it). Moves are
+  revalidated on every page load (ETag), so a reworked move shows on the next reload.
 * **Lip sync** (`lipsync.mjs`; on a VRM the five mouth shapes are capped, `MOUTH_CAP` in avatar.mjs,
   so the lower teeth barely show even at full volume): each reply sentence is fetched from sc-core's `/v1/audio/speech`
   (the same Piper voice as the speakerphone) while the reply is still streaming, decoded, and
