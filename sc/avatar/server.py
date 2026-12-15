@@ -14,6 +14,10 @@ Orin's apps. The page is sc/avatar/web/ (three.js and the CC0 Athena model are v
     /api/models       GET / POST {"id"} -> sc-model-picker on loopback (one model loaded at a time;
                          the same picker that serves Home Assistant's select.orin_model)
     /api/apps         GET -> up/down of the Orin's apps (sc.apps probes, cached)
+    /api/avatars      GET -> the models in web/models (.vrm / .glb), named from their VRM metadata
+    /api/moves        GET -> the moves in web/moves (.vrma) and the words that ask for each
+                         (moves/moves.json, optional). A file dropped into either folder is
+                         offered on the next request: no restart, no rebuild.
     /api/status       GET -> sc-core up?, RAM, temperature, KEEP's address
     /ca.crt           -> the local CA certificate (deploy/v3/make-cert.sh), to install on a phone or PC
     /healthz          -> {"status": "ok"}
@@ -69,11 +73,12 @@ TYPES = {
     ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
     ".webp": "image/webp", ".ico": "image/x-icon", ".glb": "model/gltf-binary", ".wasm": "application/wasm",
+    ".vrm": "model/gltf-binary", ".vrma": "model/gltf-binary",
     ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
 }
-COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb"}
+COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb", ".vrm", ".vrma"}
 # Big files that change only with a release: the browser may reuse them for a day without asking.
-LONG_CACHE = ("vendor/", "models/")
+LONG_CACHE = ("vendor/", "models/", "moves/")
 # Control tokens some chat front ends put in turns; sc-core never needs them.
 CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
@@ -166,6 +171,57 @@ def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
         if 0 < c < 150 and (best is None or c > best):
             best = c
     return best
+
+
+DEFAULT_AVATAR = "models/lillith.vrm"
+
+
+def vrm_title(path: Path) -> tuple[str, str]:
+    """(title, author) from a VRM's metadata (VRM 0.x or 1.0); ("", "") for a plain glTF."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(20)
+            if head[:4] != b"glTF":
+                return "", ""
+            length = int.from_bytes(head[12:16], "little")
+            gltf = json.loads(f.read(length))
+    except (OSError, ValueError):
+        return "", ""
+    ext = gltf.get("extensions", {})
+    meta = (ext.get("VRMC_vrm") or {}).get("meta") or (ext.get("VRM") or {}).get("meta") or {}
+    authors = meta.get("authors")
+    author = ", ".join(authors) if isinstance(authors, list) else str(meta.get("author") or "")
+    return str(meta.get("name") or meta.get("title") or ""), author
+
+
+def list_avatars(web: Path) -> list[dict]:
+    out = []
+    for p in sorted((web / "models").glob("*")):
+        if p.suffix.lower() not in (".vrm", ".glb") or p.name.startswith((".", "_")):
+            continue
+        title, author = vrm_title(p)
+        out.append({"url": f"models/{p.name}", "name": title or p.stem.replace("-", " ").replace("_", " ").title(),
+                    "author": author, "kind": p.suffix.lower()[1:], "mb": round(p.stat().st_size / 1048576, 1)})
+    return out
+
+
+def list_moves(web: Path) -> list[dict]:
+    """moves/*.vrma, with the words for each from moves/moves.json ({"jump": ["jump", "hop"], ...});
+    a move without words is asked for by its file name (dashes read as spaces)."""
+    words: dict = {}
+    try:
+        words = json.loads((web / "moves" / "moves.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    out = []
+    for p in sorted((web / "moves").glob("*.vrma")):
+        name = p.stem
+        if name.startswith((".", "_")):
+            continue
+        said = words.get(name) if isinstance(words.get(name), list) else []
+        out.append({"name": name, "words": [str(w) for w in said] or [name.replace("-", " ")],
+                    "hidden": name in ("idle", "talk")})
+    return out
 
 
 class AppStatus:
@@ -265,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             status = 0
         quiet = ("/api/apps", "/api/status", "/api/models")
-        if (path.startswith("/api/") and path not in quiet) or status >= 400:
+        if (path.startswith("/api/") and path not in quiet + ("/api/avatars", "/api/moves")) or status >= 400:
             log.info("%s %s %s %s", self.client_address[0], self.command, path, status or code)
 
     def do_GET(self) -> None:
@@ -389,6 +445,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, self.server.apps.get())
         elif (method, endpoint) == ("GET", "status"):
             self._status()
+        elif (method, endpoint) == ("GET", "avatars"):
+            self._json(200, {"avatars": list_avatars(self.server.cfg.web), "default": DEFAULT_AVATAR})
+        elif (method, endpoint) == ("GET", "moves"):
+            self._json(200, {"moves": list_moves(self.server.cfg.web)})
         else:
             self._error(404, "not_found", f"{method} /api/{endpoint} is not here.")
 

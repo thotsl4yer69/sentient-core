@@ -26,14 +26,16 @@
     <div class="stage-controls">
       <button id="view" title="Change framing">Full view</button>
       <button id="sound" aria-pressed="true" title="Spoken replies">🔊 Voice on</button>
+      <button id="moves-btn" hidden title="Moves (or just ask: “jump”, “dance”, “turn around”…)">✨ Moves</button>
     </div>
+    <div id="moves-menu" hidden></div>
   </section>
 
   <aside id="side">
     <section id="chat" aria-label="Chat with Cortana">
       <div class="side-head"><span class="eyebrow">LET’S TALK</span><button id="clear" class="link" title="Start a new conversation on this screen">New chat</button></div>
       <div id="messages" role="log" aria-live="polite">
-        <p class="welcome">Ask Cortana anything: the house, the Orin, or just talk. Replies are spoken with her voice and the avatar’s mouth follows it.</p>
+        <p class="welcome">Ask Cortana anything: the house, the Orin, or just talk. Replies are spoken in her voice. Ask her to jump, dance, kneel, wave or turn around.</p>
       </div>
       <form id="composer" autocomplete="off">
         <label class="sr-only" for="input">Message Cortana</label>
@@ -52,6 +54,8 @@
         <button id="use-model">Use this model</button>
       </div>
       <p id="model-status" role="status"></p>
+      <label class="eyebrow" for="avatars" style="display:block;margin-top:14px">AVATAR</label>
+      <div class="model-row"><select id="avatars" aria-label="Avatar"></select></div>
     </details>
 
     <section id="apps" aria-label="Orin apps">

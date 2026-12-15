@@ -9,8 +9,17 @@ const MAX_TURNS = 16;
 // ── avatar + voice ────────────────────────────────────────────────────────
 const views = ['portrait', 'bust', 'full'];
 let view = params.get('view') || localStorage.getItem('athena.view') || 'bust';
+// Which avatar: ?model=…, else the one chosen on this screen before, else the server's default.
+const getJson = (u, d) => fetch(u, { cache: 'no-store' }).then(r => r.json()).catch(() => d);
+const [avatarList, moveList] = await Promise.all([
+  getJson('api/avatars', { avatars: [], default: 'models/lillith.vrm' }),
+  getJson('api/moves', { moves: [] }),
+]);
+const known = avatarList.avatars.map(a => a.url);
+let modelUrl = params.get('model') || localStorage.getItem('athena.avatar');
+if (!modelUrl || (known.length && !known.includes(modelUrl))) modelUrl = avatarList.default;
 const avatar = new Avatar($('avatar'), {
-  model: params.get('model') || 'models/athena.glb', view,
+  model: modelUrl, view,
   onstatus: s => { $('loading').textContent = s; },
 });
 const speaker = new Speaker(avatar, {
@@ -90,6 +99,46 @@ function takeSentences(buf, final) {
   return { out, rest: buf.slice(last) };
 }
 
+// ── moves: "jump", "can you kneel?", "do a backflip" ─────────────────────
+const MOVES = moveList.moves.filter(m => !m.hidden);
+const CUE = /\b(can you|could you|will you|would you|please|pls|show me|let'?s see|i want you to|go on|now|for me|again)\b|!/i;
+const esc = w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function findMove(text) {
+  const t = ` ${text.toLowerCase().replace(/[^a-z' ]+/g, ' ').replace(/\s+/g, ' ')} `;
+  const short = t.trim().split(' ').length <= 6;
+  let best = null;
+  for (const m of MOVES) {
+    for (const w of m.words) {
+      if (new RegExp(`\\b${esc(w.toLowerCase())}\\b`).test(t) && (short || CUE.test(text)) && (!best || w.length > best.w.length)) best = { m, w };
+    }
+  }
+  if (best) return { move: best.m.name };
+  const ask = text.toLowerCase().match(/\b(?:do|show me|try|perform|give me)\s+(?:a|an|the|some|your)\s+([a-z][a-z -]{1,24}?)(?:\s+for me)?\s*(?:[.!?]|$)/);
+  if (ask && !/\b(favou?r|minute|second|search|summary|list|check|joke|story|song|poem)\b/.test(ask[1])) return { unknown: ask[1].trim() };
+  return null;
+}
+const moveNames = () => MOVES.map(m => m.name.replace(/-/g, ' ')).join(', ');
+function screenNote(found) {
+  if (!found) return '';
+  if (found.move) return `\n\n[ATHENA screen: your avatar is doing the "${found.move.replace(/-/g, ' ')}" move on screen right now. Play along in one or two flirty sentences.]`;
+  return `\n\n[ATHENA screen: your avatar has no "${found.unknown}" move. Moves it can do: ${moveNames()}. Tease him playfully that you can't do that one (yet) and offer one you can.]`;
+}
+async function doMove(name) {
+  try { await avatar.play(name); } catch (e) { console.warn('move', name, e); }
+}
+// the Moves menu on the stage
+if (MOVES.length && avatar.kind === 'vrm') {
+  const menu = $('moves-menu');
+  menu.replaceChildren(...MOVES.map(m => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = m.name.replace(/-/g, ' ');
+    b.onclick = () => { speaker.unlock(); doMove(m.name); };
+    return b;
+  }));
+  $('moves-btn').hidden = false;
+  $('moves-btn').onclick = () => { menu.hidden = !menu.hidden; };
+}
+
 let abort = null;
 async function send(text) {
   text = text.trim();
@@ -101,6 +150,9 @@ async function send(text) {
   bubble('user', text);
   history.push({ role: 'user', content: text });
   save();
+  const found = findMove(text);
+  if (found?.move) doMove(found.move);
+  const note = screenNote(found);
   setState('thinking');
   const body = bubble('cortana');
   const cursor = document.createElement('span'); cursor.className = 'typing'; body.after(cursor);
@@ -109,7 +161,9 @@ async function send(text) {
   try {
     const r = await fetch('api/chat', {
       method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ model: 'cortana', stream: true, messages: history.slice(-MAX_TURNS * 2) }),
+      // the screen note goes to Cortana with this turn only; the history keeps what was said
+      body: JSON.stringify({ model: 'cortana', stream: true, messages: [...history.slice(-MAX_TURNS * 2, -1),
+        { role: 'user', content: text + note }] }),
     });
     if (!r.ok) {
       let msg = `Cortana didn't answer (${r.status}).`;
@@ -213,6 +267,14 @@ async function micStart() {
 function micStop() { if (rec && rec.state === 'recording') rec.stop(); }
 $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStart());
 
+// ── avatar picker ─────────────────────────────────────────────────────────
+{
+  const sel = $('avatars');
+  sel.replaceChildren(...avatarList.avatars.map(a => new Option(`${a.name}${a.author ? ' · ' + a.author : ''} (${a.mb} MB)`, a.url)));
+  sel.value = modelUrl;
+  sel.onchange = () => { localStorage.setItem('athena.avatar', sel.value); location.reload(); };
+}
+
 // ── model picker ──────────────────────────────────────────────────────────
 let models = { models: [], current: null, busy: false, status: '' };
 async function loadModels() {
@@ -289,4 +351,4 @@ async function loadStatus() {
 }
 loadStatus(); loadModels(); loadApps();
 
-window.__athena = { avatar, speaker, send, history: () => history };
+window.__athena = { avatar, speaker, send, findMove, moves: MOVES, history: () => history };

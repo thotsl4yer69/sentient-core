@@ -12,7 +12,19 @@ from typing import ClassVar
 
 import pytest
 
-from sc.avatar.server import WEB, AppStatus, Config, clean_chat, load_token, make_server, meminfo, temperature
+from sc.avatar.server import (
+    WEB,
+    AppStatus,
+    Config,
+    clean_chat,
+    list_avatars,
+    list_moves,
+    load_token,
+    make_server,
+    meminfo,
+    temperature,
+    vrm_title,
+)
 
 TOKEN = "t" * 40
 
@@ -282,7 +294,9 @@ def test_the_shipped_page_is_complete():
     """The real sc/avatar/web: every file the page imports is there (no CDN: the page works offline)."""
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert "__REV__" in html and "athena.mjs" in html
-    for rel in ("athena.mjs", "athena.css", "avatar.mjs", "lipsync.mjs", "models/athena.glb",
+    for rel in ("athena.mjs", "athena.css", "avatar.mjs", "lipsync.mjs", "models/athena.glb", "models/lillith.vrm",
+                "vendor/three-vrm.module.min.js", "vendor/three-vrm-animation.module.min.js",
+                "moves/idle.vrma", "moves/talk.vrma", "moves/moves.json",
                 "vendor/three/three.module.min.js", "vendor/three/addons/loaders/GLTFLoader.js",
                 "vendor/three/addons/utils/BufferGeometryUtils.js",
                 "vendor/three/addons/environments/RoomEnvironment.js",
@@ -408,3 +422,30 @@ def test_https_listener_serves_the_page_and_the_ca(web, tmp_path):
     for s in (plain, secure):
         s.shutdown()
         s.server_close()
+
+
+def test_the_shipped_avatars_and_moves():
+    """Lillith (VRM, the default) and Athena (GLB, the fallback); the moves Jack asked for, each a VRMA."""
+    avatars = {a["url"]: a for a in list_avatars(WEB)}
+    assert avatars["models/lillith.vrm"]["name"] == "Lillith - Alt Bane" and avatars["models/lillith.vrm"]["kind"] == "vrm"
+    assert avatars["models/athena.glb"]["kind"] == "glb"
+    assert avatars["models/lillith.vrm"]["mb"] < 20
+    moves = {m["name"]: m for m in list_moves(WEB)}
+    for name in ("idle", "jump", "raise-arms", "kneel", "sit", "wave", "dance", "turn-around"):
+        assert name in moves, name
+        head = (WEB / "moves" / f"{name}.vrma").read_bytes()
+        assert head[:4] == b"glTF" and b"VRMC_vrm_animation" in head[:4096], name
+    assert moves["idle"]["hidden"] and not moves["jump"]["hidden"]
+    assert "turn around" in moves["turn-around"]["words"]
+
+
+def test_avatars_and_moves_are_read_from_their_folders(web):
+    (web / "moves").mkdir()
+    (web / "moves" / "back-flip.vrma").write_bytes(b"glTF")
+    (web / "moves" / "moves.json").write_text('{"back-flip": ["backflip", "flip"]}', encoding="utf-8")
+    (web / "moves" / "_draft.vrma").write_bytes(b"glTF")
+    (web / "models" / "other.vrm").write_bytes(b"not a glTF")
+    assert list_moves(web) == [{"name": "back-flip", "words": ["backflip", "flip"], "hidden": False}]
+    names = [a["url"] for a in list_avatars(web)]
+    assert names == ["models/athena.glb", "models/other.vrm"]
+    assert vrm_title(web / "models" / "other.vrm") == ("", "")

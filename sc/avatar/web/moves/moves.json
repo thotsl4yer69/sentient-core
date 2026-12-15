@@ -1,0 +1,16 @@
+{
+  "jump": ["jump", "hop", "leap"],
+  "kneel": ["kneel", "on your knees", "get down on one knee", "take a knee"],
+  "sit": ["sit", "sit down", "take a seat", "have a seat"],
+  "wave": ["wave", "wave at me", "wave hello", "say hi with your hand"],
+  "dance": ["dance", "groove", "show me your moves", "bust a move"],
+  "turn-around": ["turn around", "spin", "twirl", "do a spin", "show me your back"],
+  "raise-arms": ["raise your arms", "arms up", "hands up", "put your hands up", "raise your hands", "stretch"],
+  "nod": ["nod", "nod your head"],
+  "blow-kiss": ["blow a kiss", "blow me a kiss", "kiss"],
+  "crouch": ["crouch", "squat", "duck"],
+  "fold-arms": ["fold your arms", "cross your arms"],
+  "spell": ["cast a spell", "do magic", "magic"],
+  "idle": [],
+  "talk": []
+}
