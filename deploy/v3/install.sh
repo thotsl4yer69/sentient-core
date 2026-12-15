@@ -406,6 +406,7 @@ fi
 if (( PICKER )); then
   run "$PREFIX/venv/bin/python" -c "import sc.modelpicker, paho.mqtt.client"
   [[ -x /usr/local/sbin/sc-model ]] || run install -m 0755 "$REPO/deploy/v3/sc-model.sh" /usr/local/sbin/sc-model
+  run install -m 0755 "$REPO/deploy/v3/sc-llm-room.py" /usr/local/sbin/sc-llm-room
   if [[ ! -f "$ETC/models.conf" ]]; then
     run install -m 0640 -o root -g sc "$REPO/deploy/v3/models.conf.example" "$ETC/models.conf"
   fi

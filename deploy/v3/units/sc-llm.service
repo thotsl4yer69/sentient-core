@@ -18,7 +18,8 @@ After=docker.service network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/sc/llm.env
-ExecStartPre=-/bin/sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
+# Free RAM for the model first (drop caches; for a big model, push idle pages to swap): see sc-llm-room.
+ExecStartPre=-/usr/local/sbin/sc-llm-room /etc/sc/llm.env
 ExecStartPre=-/usr/bin/docker rm -f sc-llm
 ExecStart=/usr/bin/docker run --rm --name sc-llm --runtime nvidia --network host \
     --memory=${SC_LLM_MEMORY} --memory-swap=${SC_LLM_MEMORY} \
