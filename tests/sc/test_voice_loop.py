@@ -345,8 +345,11 @@ async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_pro
     # temperature 0: the check is that the remembered fact reaches the model and
     # is used, not how a 0.5B test model rolls its dice.
     url, tok = await asyncio.to_thread(core_proc, real_llm_url, temperature=0.0)
+    # The gap must outlast the first reply plus its follow-up window (follow_up_s), or the second
+    # "Hey Jarvis." is heard as a follow-up question instead of a wake word. 5 s was too tight on
+    # slow CI runners: the second turn came back as "Hey Jarvis." or as no speech.
     mic = Mic([silence(0.5), await speech(person, "Hey Jarvis."), silence(0.3),
-               await speech(person, "Remember that my dog is called Biscuit."), silence(5.0),
+               await speech(person, "Remember that my dog is called Biscuit."), silence(10.0),
                await speech(person, "Hey Jarvis."), silence(0.3),
                await speech(person, "What is my dog called?"), silence(6.0)])
     spk = Speaker()

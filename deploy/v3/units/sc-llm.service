@@ -12,8 +12,8 @@ After=docker.service network-online.target
 # "cudaMalloc out of memory" / NvMap error 12 until the cache was dropped
 # (nano-desktop, 2026-12-12). Dropping it before each start costs a little I/O.
 # SC_LLM_EXTRA (llm.env, optional): more llama-server flags, split on spaces. The Orin uses
-# "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0": half the KV-cache memory, which lets
-# Qwen3 8B (4.8 GB) fit beside everything else in 8 GB.
+# "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0": half the KV-cache memory. Even so,
+# Qwen3 8B (4.8 GB) did not fit (README section 11); the default is Qwen3 4B Instruct 2507.
 
 [Service]
 Type=simple

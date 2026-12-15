@@ -9,8 +9,8 @@
 #
 # Models are listed in /etc/sc/models.conf, one per line:  ID  FILE  CTX  LABEL...
 # FILE is in /opt/sc/models (the directory sc-llm's container sees). Example:
-#   gemma4-e2b      gemma-4-E2B_q4_0-it.gguf                          4096  Gemma 4 E2B (default)
-#   huihui-qwen3-4b Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf 4096  Qwen3 4B Instruct, abliterated
+#   huihui-qwen3-4b Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf 4096  Qwen3 4B Instruct (default)
+#   gemma4-e2b      gemma-4-E2B_q4_0-it.gguf                          4096  Gemma 4 E2B
 set -euo pipefail
 export LC_ALL=C
 REG=${SC_MODELS_CONF:-/etc/sc/models.conf}

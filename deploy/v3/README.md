@@ -4,11 +4,16 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 
 | unit | what | listens |
 |---|---|---|
-| `sc-llm` | llama.cpp `llama-server`, Gemma 4 E2B QAT q4_0, CUDA (pinned Jetson container, local model file) | 127.0.0.1:18080 |
+| `sc-llm` | llama.cpp `llama-server`, one model at a time; default **Qwen3 4B Instruct 2507 abliterated** (`huihui-qwen3-4b`, Q4_K_M), CUDA (pinned Jetson container, local model file) | 127.0.0.1:18080 |
 | `sc-core` | turns, persona, memory (SQLite), OpenAI-compatible API for AIRI and sc-voice | 127.0.0.1:8770 (LAN only with TLS) |
 | `sc-stt` | whisper.cpp `whisper-server`, base.en, CUDA | 127.0.0.1:18081 |
 | `sc-voice` | USB mic/speaker, wake word, VAD, Piper TTS, barge-in | — |
 | `sc-feed` (optional, `--feed`) | news + AI timeline PWA; posts written in sc-core's background lane | 127.0.0.1:8771 |
+
+**Default model: Qwen3 4B Instruct 2507 abliterated (`huihui-qwen3-4b`)**, set by
+`deploy/v3/cortana-upgrade.sh` since 2026-12-15. A fresh `install.sh` still downloads Gemma 4 E2B
+as its first model (small and quick to fetch); run `cortana-upgrade.sh` or `sc-model use huihui-qwen3-4b`
+after it to get the default. Qwen3 8B does not fit (section 11).
 
 ## Status on nano-desktop (192.168.1.160), 2026-12-13
 
@@ -28,7 +33,11 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
   (section 11); a model picker in KEEP (section 14).
 - **2026-12-15: ATHENA is back as the Orin's one screen**, `http://192.168.1.160:8780/` (section 13):
   the old ATHENA layout and avatar, improved, with lip sync from sc-core's voice, the chat, the model
-  picker and the Orin's apps. It replaced the AIRI page (deleted). Qwen3 8B is the default model.
+  picker and the Orin's apps. It replaced the AIRI page (deleted). Qwen3 4B Instruct 2507 abliterated
+  (`huihui-qwen3-4b`) is the default model; Qwen3 8B did not fit (section 11).
+- **2026-12-15: repo cleanup.** The retired v2 stack (`sentient/`, `services/`, `interfaces/`, the old
+  `systemd/` units and their tools, tests and docs) is no longer in this branch. It stays in git
+  history: `main` at commit `434afd7` is the last version with it, if anything needs to be looked up.
 - `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
 
 Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
@@ -80,7 +89,7 @@ The old memories may be in Redis; the backup takes a live snapshot with
 ```sh
 systemctl list-units 'sentient-*' 'orin-*' 'cortana-*' --no-pager    # note what's running
 ollama ps                                                            # loaded models hold shared RAM
-sudo bash scripts/jetson-models.sh stop 2>/dev/null || true          # old container on :18080
+sudo docker rm -f sentient-jetson-llm 2>/dev/null || true           # old container on :18080 (if any)
 sudo systemctl stop sentient-core.target orin-voice.service 2>/dev/null || true
 ```
 `stop` only, so a reboot brings the old stack back until step 8. The old voice
@@ -189,8 +198,8 @@ on nanob's speakerphone.
 Permanent, after acceptance passes:
 ```sh
 sudo systemctl enable sc.target sc-llm sc-core sc-stt sc-voice
-# retire old units one at a time (each reversible):
-sudo python3 tools/orin_reconcile.py prepare --unit sentient-web-chat.service --airi-url ...
+# then retire the old sentient-* units (done on nano-desktop; the old tool for this,
+# tools/orin_reconcile.py, is kept in git history at main commit 434afd7)
 ```
 Rolling back (only while the old stack still exists on the device):
 ```sh
@@ -274,7 +283,8 @@ sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.c
 sudo sc-model                     # list, * = loaded
 sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
 ```
-nano-desktop: `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, default since 2026-12-15, when Qwen3 8B did not fit), `gemma4-e2b` (Qwen3 4B Instruct 2507, abliterated) and
+nano-desktop: `huihui-qwen3-4b` (Qwen3 4B Instruct 2507 abliterated, **the default** since 2026-12-15,
+when Qwen3 8B did not fit), `gemma4-e2b` (Gemma 4 E2B QAT q4_0, the installer's first model) and
 the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
 and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
 build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
@@ -459,7 +469,7 @@ In Home Assistant: Ollama entry `http://192.168.1.160:11434` with a conversation
 (model `cortana:latest`, no AI tools, history 0); Wyoming entry `192.168.1.160:10300`
 (`stt.sc_stt`); Assist pipeline **Cortana** (Cortana + sc-stt + Piper en_GB cori) is preferred.
 
-Measured 2026-12-14 on Gemma 4 E2B: first token 0.2 s; sc-voice's first spoken chunk ready 0.5 s
+Measured 2026-12-14 on Gemma 4 E2B, before Qwen3 4B became the default (no figure yet for Qwen3 4B): first token 0.2 s; sc-voice's first spoken chunk ready 0.5 s
 and synthesised 0.2 s later (first audio ~0.7 s). Closing the stream cancels the turn.
 
 ## 19. Media tools (`media_tools`)
