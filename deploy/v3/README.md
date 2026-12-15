@@ -36,8 +36,8 @@ after it to get the default. Qwen3 8B does not fit (section 11).
   picker and the Orin's apps. It replaced the AIRI page (deleted). Qwen3 4B Instruct 2507 abliterated
   (`huihui-qwen3-4b`) is the default model; Qwen3 8B did not fit (section 11).
 - **2026-12-15: repo cleanup.** The retired v2 stack (`sentient/`, `services/`, `interfaces/`, the old
-  `systemd/` units and their tools, tests and docs) is no longer in this branch. It is kept at the
-  git tag `legacy-final` (the last `main` before the cleanup) if anything needs to be looked up.
+  `systemd/` units and their tools, tests and docs) is no longer in this branch. It stays in git
+  history: `main` at commit `434afd7` is the last version with it, if anything needs to be looked up.
 - `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
 
 Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
@@ -199,7 +199,7 @@ Permanent, after acceptance passes:
 ```sh
 sudo systemctl enable sc.target sc-llm sc-core sc-stt sc-voice
 # then retire the old sentient-* units (done on nano-desktop; the old tool for this,
-# tools/orin_reconcile.py, is kept only at the git tag legacy-final)
+# tools/orin_reconcile.py, is kept in git history at main commit 434afd7)
 ```
 Rolling back (only while the old stack still exists on the device):
 ```sh

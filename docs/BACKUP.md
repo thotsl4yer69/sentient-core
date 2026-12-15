@@ -2,7 +2,7 @@
 
 **Status:** host-free tests passed. **Not run on the physical Orin (nanob).**
 
-This is the Gate A backup for the NVIDIA Jetson Orin Nano. It writes one age-encrypted archive and can restore that archive into a scratch directory, then check every restored file against a sha256 manifest. The retired `tools/orin_reconcile.py` (kept at the git tag `legacy-final`) only recorded whether backup directories exist. It did not create a restorable copy. This tool does.
+This is the Gate A backup for the NVIDIA Jetson Orin Nano. It writes one age-encrypted archive and can restore that archive into a scratch directory, then check every restored file against a sha256 manifest. The retired `tools/orin_reconcile.py` (in git history at main commit `434afd7`) only recorded whether backup directories exist. It did not create a restorable copy. This tool does.
 
 Python 3.10+, standard library only. `age`, `git`, and `redis-cli` are required system tools. No Python package was added.
 

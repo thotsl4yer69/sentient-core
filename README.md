@@ -42,7 +42,7 @@ make test        # tests/sc and tests/unit
 ## History
 
 The v2 stack (`sentient/`, `services/`, `interfaces/`, the `sentient-*` systemd units, the AIRI card and
-their docs) was retired after the v3 cutover on 2026-12-12 and removed on 2026-12-15. It is kept at the
-git tag `legacy-final`.
+their docs) was retired after the v3 cutover on 2026-12-12 and removed on 2026-12-15. It stays in git
+history: `main` at commit `434afd7` is the last version with it.
 
 See [SECURITY.md](SECURITY.md) for the credential policy.
