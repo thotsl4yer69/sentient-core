@@ -274,17 +274,23 @@ sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.c
 sudo sc-model                     # list, * = loaded
 sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
 ```
-nano-desktop: `qwen3-8b` (Qwen3 8B Q4_K_M, the official Qwen GGUF; default since 2026-12-15),
-`gemma4-e2b`, `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
+nano-desktop: `gemma4-e2b` (default), `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
 the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
 and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
 build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
 which the assistant can't answer. Home Assistant and the ATHENA screen can switch too (sections 13, 14).
 
-Qwen3 8B is 4.8 GB: it needs `SC_LLM_MEMORY=5800m` (the container cap; only a ceiling, smaller
-models use less) and, in `/etc/sc/llm.env`, `SC_LLM_EXTRA=--flash-attn on --cache-type-k q8_0
---cache-type-v q8_0` (half the KV-cache memory; `sc-llm.service` passes it to llama-server). With
-it loaded the Orin runs close to its 8 GB: the idle media apps move to swap (NVMe).
+**Qwen3 8B Q4_K_M does not fit (tested 2026-12-15).** The file is in `/opt/sc/models` but its line in
+`models.conf` is commented out. Why: on Tegra the GPU allocates through NvMap, which only takes pages
+that are free at that moment. It does not reclaim page cache or swap other programs out. The model
+needs a 4.4 GB weight buffer plus ~0.5 GB of KV and compute buffers. With sc-stt (Whisper on the GPU,
+0.4 GB), sc-core and the media apps running, the Orin has ~4.9 GB free after dropping caches. With
+the default `mmap` the load fills the page cache before the allocation (even 18 of 36 layers failed);
+`--no-mmap --direct-io` gets the weights and a 3072-token KV cache in, but the compute buffer still
+fails. A 2048-token attempt hung the board until the watchdog rebooted it. Ways that could work:
+Whisper on the CPU plus `--no-mmap --direct-io -c 3072`, a smaller quant (Q3_K_M, ~4.1 GB), or the
+4B Instruct 2507 model. `sc-llm-room` (sc-llm's ExecStartPre) drops caches before every start and,
+for a model bigger than the free RAM, tries to push idle pages to swap first.
 
 ## 12. Speech for the avatar (`/v1/audio/speech`)
 
