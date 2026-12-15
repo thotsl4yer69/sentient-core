@@ -315,12 +315,24 @@ sudo deploy/v3/install.sh --avatar --model-picker   # sc-avatar.service; needs t
 Open `http://<orin>:8780/`. The page is `sc/avatar/web/` and needs nothing from the internet:
 three.js 0.170 (MIT) and the model are vendored there.
 
-* **Avatar:** `models/athena.glb`, the "Athena" MPFB character (CC0, from the TalkingHead project;
-  2.9 MB, meshopt-compressed) that the old ATHENA screen used, restyled in the old Nightfall look
-  (dark plum outfit, warm key light, cyan/violet rims). It has the ARKit face shapes and the 15
-  Oculus visemes, so the mouth makes real shapes, not just open/shut. Procedural idle: breathing,
-  head sway, blinks, glances; moods for listening, thinking and speaking. Views: close-up, half, full.
-* **Lip sync** (`lipsync.mjs`): each reply sentence is fetched from sc-core's `/v1/audio/speech`
+* **Avatar:** `models/lillith.vrm` by default: "Lillith - Alt Bane" by ChaoticBlossoms (VRoid Hub,
+  licence: everyone, modification and redistribution allowed, no credit required), textures halved by
+  `tools/vrma/vrm_light.py` (26 MB -> 15 MB, 7.7 MB gzipped). Rendered with three-vrm 3.6.1 (MIT):
+  MToon shading, spring-bone hair, eyes on the camera, an idle loop and a talking loop while she
+  speaks. The old ATHENA screen's Athena GLB (CC0) is still in `models/` and can be chosen in the
+  Model drawer (Avatar). Any `.vrm` or `.glb` put in `models/` shows up there.
+* **Moves** (`moves/*.vrma`, VRM Animation): jump, raise arms, kneel, sit, wave, dance, turn around,
+  blow a kiss, nod, crouch, fold arms, cast a spell, plus the idle and talking loops. Say or type the
+  move ("jump!", "can you kneel?", "turn around"): the page plays it at once and tells Cortana with
+  that turn ("(Note from the ATHENA screen, for you only: ...)"), so she plays along; a move that
+  doesn't exist ("do a backflip") gets a playful refusal and an offer of one that does. The words for
+  each move are in `moves/moves.json`; a `.vrma` dropped into `moves/` (from VRoid Hub, BOOTH, or
+  made in a tool) is offered on the next page load, with its file name as the word. The ✨ Moves menu on
+  the stage plays them by tap. Most clips are Quaternius's Universal Animation Library 1+2 (CC0)
+  retargeted by `node tools/vrma/build_moves.mjs UAL1.glb UAL2.glb` (the zips are on OpenGameArt);
+  wave, raise arms, turn around and blow a kiss are keyframed in that script.
+* **Lip sync** (`lipsync.mjs`; on a VRM the five mouth shapes are capped, `MOUTH_CAP` in avatar.mjs,
+  so the lower teeth barely show even at full volume): each reply sentence is fetched from sc-core's `/v1/audio/speech`
   (the same Piper voice as the speakerphone) while the reply is still streaming, decoded, and
   analysed every 10 ms (loudness and four frequency bands → jaw opening plus aa/E/I/O/U,
   SS/CH/FF for hiss, PP for a closure before a burst). The mouth track is computed before the
