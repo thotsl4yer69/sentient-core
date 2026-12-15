@@ -37,7 +37,7 @@ sc-avatar = "sc.avatar.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["sentient*", "sc*"]
+include = ["sc*"]
 
 [tool.setuptools.package-data]
 "sc.feed" = ["web/*"]

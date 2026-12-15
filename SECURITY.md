@@ -65,10 +65,9 @@ For a broker that requires authentication:
 
 ## Public documentation
 
-Older implementation summaries are retained as engineering history and may contain stale claims or configuration examples. Current sources of truth are:
+The v2 implementation summaries were removed on 2026-12-15 and are kept only at the git tag `legacy-final`; they contain stale claims and configuration examples. Current sources of truth are:
 
-- `PROJECT_STATUS.md` for maturity;
-- `PRODUCTION_STATUS.md` for release readiness;
+- `deploy/v3/README.md` for what runs and how it is deployed;
 - this `SECURITY.md` for credential/network boundaries.
 
 Historical phrases such as “production-ready” do not override the current **deployed prototype / active hardening** status.
