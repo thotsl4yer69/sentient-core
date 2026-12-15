@@ -64,6 +64,10 @@ class Brain:
         self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
         self.media = media_tools  # sc.media.MediaTools: Spotify, TV apps, Jellyfin, the Samsung
         self._db_check: tuple[float, bool] = (0.0, True)
+        # Set by sc.core after construction (both optional): sc.mind.Mind and sc.agency.Agency.
+        self.mind = None
+        self.agency = None
+        self.mind_loop = None  # the Mind whose loop runs (also when its prompt blocks are off)
         self.engine = TurnEngine(
             llm,
             {
@@ -100,11 +104,20 @@ class Brain:
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
         house = self.home.describe() if self.home is not None else None
         seen = self.senses.describe() if self.senses is not None else None
-        note = await self._house_command(text, speaker, req.kind) if house else None
+        forgot = await self._forget(session, speaker, text)
+        note = await self._house_command(text, speaker, req.kind) if (house and forgot is None) else None
         just_now = None
         if note:
             just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
                         "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
+        elif forgot:
+            just_now = "## Just now in your memory\n" + forgot
+        mind_blocks: list[str] = []
+        if self.mind is not None:
+            try:
+                mind_blocks = await asyncio.to_thread(self.mind.prompt_blocks, session, text, req.kind)
+            except Exception:  # the mind must never cost the reply
+                logger.exception("mind blocks failed")
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
@@ -116,12 +129,12 @@ class Brain:
             history=history,
             user_text=user_line,
             timezone=self.settings.timezone,
-            context=[house, seen, just_now],
+            context=[house, seen, *mind_blocks, just_now],
         )
         turn = Turn(kind=req.kind, user=speaker)
         # Log and remember after recall, so this message can't recall itself.
         await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id)
-        if note is None:  # a house command is not a fact about anyone
+        if note is None and forgot is None:  # a house command or a "forget" is not a fact about anyone
             await asyncio.to_thread(self.store.remember, session, speaker, text)
         return turn, session, messages, len(memories)
 
@@ -144,6 +157,10 @@ class Brain:
             logger.exception("house parser failed")
             return None
         if isinstance(found, Miss):
+            if found.note.startswith("That sounded like a house command") and self.agency is not None:
+                decided = await self._decide(text, speaker, wait)
+                if decided:
+                    return decided
             return f"Nothing was changed. {found.note}"
         if isinstance(found, Command):
             note = await self.home.run(found, speaker, wait)
@@ -157,7 +174,27 @@ class Brain:
             routed = await self._route_media(text)
             if routed is not None:
                 return await self._media(routed, speaker, wait)
+        if self.agency is not None and self.agency.wants_decision(text):
+            return await self._decide(text, speaker, wait)
         return None
+
+    async def _decide(self, text: str, speaker: str, wait: float) -> str | None:
+        if not self.settings.decide:
+            return None
+        try:
+            return await self.agency.decide(text, speaker, wait)
+        except Exception:  # a decision bug must never cost the reply
+            logger.exception("decide failed")
+            return None
+
+    async def _forget(self, session: Session, speaker: str, text: str) -> str | None:
+        if self.mind is None:
+            return None
+        try:
+            return await asyncio.to_thread(self.mind.forget, session, speaker, text)
+        except Exception:
+            logger.exception("forget failed")
+            return None
 
     async def _route_media(self, text: str) -> media.ToolCall | None:
         """Ask the model which media tool fits (grammar-constrained JSON, a few tokens)."""
@@ -269,4 +306,5 @@ class Brain:
             "active_turn": None if active is None else {"id": active.id, "kind": active.kind},
             "queued": self.engine.queued,
             "memory": await asyncio.to_thread(self.store.stats),
+            **({"mind": await asyncio.to_thread(self.mind.facts.stats)} if self.mind is not None else {}),
         }

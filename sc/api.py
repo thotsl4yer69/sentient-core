@@ -235,6 +235,71 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
         body = health if (authed or not settings.lan_exposed) else {"status": health["status"]}
         return JSONResponse(body, status_code=code)
 
+    # ── Cortana's mind: what she knows about you, her notes, undo ─────────
+    def _mind(request: Request):
+        who = principal(request)
+        if not who.can("chat"):
+            raise ApiError(403, "chat_scope_required", "This token can't read memory.", "permission_error")
+        loop = brain.mind_loop
+        if loop is None:
+            raise ApiError(404, "mind_disabled", "The mind is off on this server (mind = false).")
+        return who, loop
+
+    @app.get("/v1/mind")
+    async def mind_view(request: Request):
+        """Your own facts (what you'd see alone), plus her notes if you're the owner."""
+        from sc.memory import Session
+
+        who, loop = _mind(request)
+        alone = Session("api", (who.user,), 0.0, 0.0)
+        facts = await asyncio.to_thread(loop.facts.visible, alone, limit=200)
+        body: dict[str, Any] = {
+            "stats": await asyncio.to_thread(loop.facts.stats),
+            "facts": [{"id": f.id, "subject": f.subject, "text": f.text, "ts": f.ts,
+                       "heard_by": list(f.participants)} for f in facts],
+            "last_run": loop.last_run,
+        }
+        if who.user == settings.mind_owner:
+            versions = await asyncio.to_thread(loop.facts.block_versions, "self", 10)
+            body["self_notes"] = [{"version": b.version, "text": b.text, "ts": b.ts, "reason": b.reason}
+                                  for b in versions]
+        return body
+
+    @app.post("/v1/mind/facts/{fact_id}/forget")
+    async def mind_forget(fact_id: int, request: Request):
+        from sc.memory import Session
+
+        who, loop = _mind(request)
+        alone = Session("api", (who.user,), 0.0, 0.0)
+        mine = {f.id for f in await asyncio.to_thread(loop.facts.visible, alone, limit=10000)}
+        if fact_id not in mine:
+            raise ApiError(404, "no_such_fact", "No current fact with that id that you can see.")
+        await asyncio.to_thread(loop.facts.retire, [fact_id])
+        return {"forgot": fact_id}
+
+    @app.post("/v1/mind/facts/{fact_id}/restore")
+    async def mind_restore(fact_id: int, request: Request):
+        who, loop = _mind(request)
+        chain = await asyncio.to_thread(loop.facts.history, fact_id)
+        if not chain or chain[-1]["id"] != fact_id:
+            raise ApiError(404, "no_such_fact", "No fact with that id.")
+        with loop.facts.store._lock:
+            row = loop.facts.store._db.execute("SELECT participants FROM facts WHERE id=?", (fact_id,)).fetchone()
+        if row is None or who.user not in json.loads(row[0]):
+            raise ApiError(404, "no_such_fact", "No fact with that id that you heard.")
+        ok = await asyncio.to_thread(loop.facts.restore, fact_id)
+        return {"restored": fact_id if ok else None}
+
+    @app.post("/v1/mind/self/rollback/{version}")
+    async def mind_rollback(version: int, request: Request):
+        who, loop = _mind(request)
+        if who.user != settings.mind_owner:
+            raise ApiError(403, "owner_only", "Only the owner can change her notes.", "permission_error")
+        new = await asyncio.to_thread(loop.facts.rollback_block, "self", version)
+        if new is None:
+            raise ApiError(404, "no_such_version", "No such version of her notes.")
+        return {"self_notes_version": new, "copied_from": version}
+
     @app.get("/v1/models")
     async def models(request: Request):
         principal(request)

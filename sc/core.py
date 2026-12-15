@@ -62,6 +62,7 @@ async def serve(argv: list[str] | None = None) -> int:
             asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
     media_tools = _media_tools(settings) if (settings.media_tools and home is not None) else None
     brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses, media_tools=media_tools)
+    mind_task = _start_mind(settings, store, brain, bus)
     app = create_app(settings, brain, tokens)
 
     tls = {}
@@ -84,12 +85,41 @@ async def serve(argv: list[str] | None = None) -> int:
     try:
         await server.serve()
     finally:
+        if mind_task is not None:
+            brain.mind_loop.stop()
+            mind_task.cancel()
         if bus is not None:
             bus.stop()
         await llm.close()
         store.close()
         logger.info("sc-core stopped")
     return 0
+
+
+def _start_mind(settings, store, brain, bus):
+    """Facts, core blocks, nightly reflection, decide and heartbeat (sc/mind.py, sc/agency.py).
+    The loop runs as a task here because uvicorn runs with lifespan off."""
+    if not (settings.mind or settings.decide or settings.heartbeat):
+        return None
+    from sc.agency import Agency
+    from sc.facts import FactStore
+    from sc.mind import Mind
+
+    agency = None
+    if settings.decide or settings.heartbeat:
+        checklist = settings.heartbeat_path
+        if not checklist.is_file():
+            checklist = settings.persona_path.with_name("heartbeat.md")
+        agency = Agency(settings, brain, bus=bus, checklist_path=checklist)
+        brain.agency = agency
+    facts = FactStore(store)
+    mind = Mind(settings, facts, brain, agency=agency)
+    if settings.mind:
+        brain.mind = mind
+    logging.getLogger("sc.core").info("mind on (facts=%s decide=%s heartbeat=%s): %s", settings.mind,
+                                      settings.decide, settings.heartbeat, facts.stats())
+    brain.mind_loop = mind
+    return asyncio.get_running_loop().create_task(mind.run(), name="sc-mind")
 
 
 def _media_tools(settings):

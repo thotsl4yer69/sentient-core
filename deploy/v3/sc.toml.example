@@ -42,3 +42,14 @@ session_idle_s = 1800.0
 history_turns = 8
 memory_top_k = 6
 memory_min_score = 0.35
+
+# Cortana's mind (README section 21). All on by default; each runs only while nobody is talking.
+# mind = true                      # facts with history, her notes on the owner, "forget that ..."
+# mind_owner = "jack"
+# mind_consolidate_idle_s = 300.0  # a conversation must be this quiet before facts are updated
+# mind_reflect_hour = 3            # nightly revision of her notes (at most 3 lines change)
+# decide = true                    # "it's too dark in here" -> she picks one KEEP action, or nothing
+# heartbeat = true                 # looks at the house every 30 min, 8 AM-10 PM; speaks rarely
+# heartbeat_active_hours = "08:00-22:00"
+# heartbeat_max_per_day = 4
+# heartbeat_actions = []           # entity ids she may act on by herself, e.g. ["media_player.mami_minutes_tv"]
