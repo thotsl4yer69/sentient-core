@@ -41,7 +41,7 @@ include = ["sentient*", "sc*"]
 
 [tool.setuptools.package-data]
 "sc.feed" = ["web/*"]
-"sc.avatar" = ["*.js"]
+"sc.avatar" = ["web/*", "web/models/*", "web/moves/*", "web/vendor/*", "web/vendor/three/*", "web/vendor/three/addons/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

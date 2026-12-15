@@ -1,30 +1,41 @@
-"""sc-avatar's HTTP server (standard library only: http.server and http.client).
+"""sc-avatar: the ATHENA screen (standard library only: http.server and http.client).
 
-    /                 -> redirect to /airi/
-    /airi/...         -> the AIRI build (precompressed .gz copies are used when the browser
-                         accepts gzip; unknown extension-less paths get the app, for its router)
-    /airi/sc-shim.js  -> shim.js (insecure-context fill-ins + first-visit AIRI settings)
-    /airi/ca.crt      -> the local CA certificate (deploy/v3/make-cert.sh), to install on a phone or PC
-    /airi/v1/...      -> sc-core on loopback, with the configured person's token added:
-                         POST chat/completions (streamed), POST audio/speech, GET models.
-                         GET audio/voices is answered here. POST audio/transcriptions (the browser
-                         microphone, HTTPS only in browsers) goes through ffmpeg to sc-stt.
-                         Nothing else is passed on.
+ATHENA is the Orin's one screen: Cortana's 3D avatar with lip sync, chat, the model picker and the
+Orin's apps. The page is sc/avatar/web/ (three.js and the CC0 Athena model are vendored there).
+
+    /                 -> the ATHENA page (index.html)
+    /<file>           -> sc/avatar/web/<file>; text files gzipped when the browser accepts it, every
+                         file with an ETag so a revisit costs a 304 (the Orin's WiFi sends slowly)
+    /airi/...         -> 301 to / (the old AIRI page's address, kept for bookmarks)
+    /api/chat         POST -> sc-core /v1/chat/completions (streamed), the configured person's token added
+    /api/speech       POST -> sc-core /v1/audio/speech (WAV from sc-core's Piper voice: the page's lip
+                         sync is computed from this audio)
+    /api/transcribe   POST -> ffmpeg -> sc-stt (browser microphone; browsers allow it on HTTPS only)
+    /api/models       GET / POST {"id"} -> sc-model-picker on loopback (one model loaded at a time;
+                         the same picker that serves Home Assistant's select.orin_model)
+    /api/apps         GET -> up/down of the Orin's apps (sc.apps probes, cached)
+    /api/avatars      GET -> the models in web/models (.vrm / .glb), named from their VRM metadata
+    /api/moves        GET -> the moves in web/moves (.vrma) and the words that ask for each
+                         (moves/moves.json, optional). A file dropped into either folder is
+                         offered on the next request: no restart, no rebuild.
+    /api/status       GET -> sc-core up?, RAM, temperature, KEEP's address
+    /ca.crt           -> the local CA certificate (deploy/v3/make-cert.sh), to install on a phone or PC
     /healthz          -> {"status": "ok"}
 
 Environment (sc-avatar.service sets these):
-    SC_AVATAR_DIR     the AIRI build (default /opt/sc/airi); must contain index.html
+    SC_AVATAR_DIR     the page (default: sc/avatar/web beside this file); must contain index.html
     SC_AVATAR_HOST    bind address (default 0.0.0.0: any browser on the LAN)
     SC_AVATAR_PORT    default 8780
     SC_AVATAR_CORE    sc-core's host:port (default 127.0.0.1:8770)
     SC_AVATAR_TOKENS  sc-core's token file (default /etc/sc/tokens)
-    SC_AVATAR_USER    whose token the avatar talks with (default jack): memory is that person's
-    SC_AVATAR_VOICE   the voice name AIRI shows (default alba); sc-core speaks with its own Piper voice
+    SC_AVATAR_USER    whose token the screen talks with (default jack): memory is that person's
     SC_AVATAR_STT     sc-stt's (whisper-server) host:port (default 127.0.0.1:18081)
+    SC_AVATAR_PICKER  sc-model-picker's loopback HTTP host:port (default 127.0.0.1:8773)
+    SC_AVATAR_KEEP    KEEP's address for the link back (default http://192.168.1.143/keep-home/orin)
     SC_AVATAR_TLS_PORT  also serve HTTPS on this port (e.g. 8781), with SC_AVATAR_TLS_CERT and
                       SC_AVATAR_TLS_KEY (default /etc/sc/tls/server.{crt,key}). Browsers only allow the
                       microphone on HTTPS. Plain HTTP on SC_AVATAR_PORT keeps working.
-    SC_AVATAR_CA      the CA certificate offered at /airi/ca.crt (default /etc/sc/tls/ca.crt)
+    SC_AVATAR_CA      the CA certificate offered at /ca.crt (default /etc/sc/tls/ca.crt)
 """
 
 from __future__ import annotations
@@ -36,12 +47,13 @@ import json
 import logging
 import os
 import re
-import shutil
 import ssl
 import subprocess
 import sys
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -51,88 +63,47 @@ from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("sc.avatar")
 
-BASE = "/airi/"
-API = BASE + "v1/"
-SHIM = BASE + "sc-shim.js"
+WEB = Path(__file__).with_name("web")
 MAX_BODY = 1 << 20
 MAX_AUDIO = 10 << 20  # one spoken turn: a few hundred KB of webm/opus, at most ~1 MB of WAV
 CONFIG_ERROR = 78  # systemd: RestartPreventExitStatus=78
-# The sc-core endpoints the page may reach. Everything else under /airi/v1/ is a 404.
-PROXIED = frozenset({("POST", "chat/completions"), ("POST", "audio/speech"), ("GET", "models")})
+APPS_TTL_S = 15
 TYPES = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-    ".json": "application/json", ".map": "application/json", ".webmanifest": "application/manifest+json",
-    ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-    ".webp": "image/webp", ".gif": "image/gif", ".ico": "image/x-icon", ".avif": "image/avif",
-    ".wasm": "application/wasm", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
-    ".otf": "font/otf", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
-    ".mp4": "video/mp4", ".webm": "video/webm", ".txt": "text/plain; charset=utf-8",
-    ".md": "text/plain; charset=utf-8",
+    ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+    ".webp": "image/webp", ".ico": "image/x-icon", ".glb": "model/gltf-binary", ".wasm": "application/wasm",
+    ".vrm": "model/gltf-binary", ".vrma": "model/gltf-binary",
+    ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
 }
-# The previous build's index.html sent insecure contexts away to its old text chat.
-INSECURE_REDIRECT = re.compile(
-    r"(?:<!-- Orin candidate needs HTTPS[^>]*-->\s*)?<script>\s*if \(!window\.isSecureContext\)[^<]*</script>\s*")
-FALLBACK_MODEL = "cortana"
-ASSISTANT_NAME = "Cortana"  # sc-core's persona; AIRI labels replies "AIRI" by default
-# Fixes to the AIRI build, applied as a file is served (the build on disk stays as restored).
-# A fix whose text isn't found exactly once is skipped with a warning, never half-applied.
-PATCHES: dict[str, list[tuple[str, str]]] = {
-    "assets/auxiliary-DNBG2ed9.js": [
-        # AIRI's chat drops stream pieces that are only whitespace from the reply it shows (not from
-        # what it speaks), so Gemma's "parameters" "," " " "Jack" showed as "parameters,Jack".
-        ("if (speechOnly.trim()) {", "if (speechOnly.trim() || (speechOnly && buildingMessage.content)) {"),
-        # The name over each reply (English strings; every other language falls back to them).
-        ('"airi": "AIRI",', f'"airi": "{ASSISTANT_NAME}",'),
-    ],
-    "assets/pages-CuW_ZXIP.js": [
-        # The top-corner "Sign in" button and the phone drawer's account row open AIRI's cloud
-        # sign-in, which this avatar doesn't use (it talks to sc-core). Hidden, not removed.
-        ('title: "Sign in",\n\t\t\t\ttype: "button",',
-         'title: "Sign in",\n\t\t\t\tstyle: { display: "none" },\n\t\t\t\ttype: "button",'),
-        ('onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))',
-         ('style: { display: "none" },\n\t\t\t\t\t\t\t'
-          'onClick: _cache[0] || (_cache[0] = ($event) => openPanel("account"))')),
-    ],
-}
-# Changes whenever PATCHES do. Browsers that cached a file before it was patched (assets/ used to be
-# served "immutable") refetch it once when they see a new revision: shim.js does that.
-PATCH_REV = hashlib.sha256(json.dumps(PATCHES, sort_keys=True).encode()).hexdigest()[:12]
-# AIRI wraps each user turn as "[YYYY-MM-DD HH:MM] text\n[Context]\n- source: ..." where the context
-# carries AIRI's own runtime prompt (its <|ACT {...}|> emotion tokens, emoji rules). sc-core has its
-# own persona and memory: it gets the person's words only, and AIRI's control tokens never reach it.
-STAMP = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
-CONTEXT = "\n[Context]\n"
+COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb", ".vrm", ".vrma"}
+# Big files that change only with a release: the browser may reuse them for a day without asking.
+# moves/ is not one: a reworked move must show on the next page load (the ETag makes the check a 304).
+LONG_CACHE = ("vendor/", "models/")
+# Control tokens some chat front ends put in turns; sc-core never needs them.
 CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
 
 @dataclass(frozen=True)
 class Config:
-    dist: Path
+    web: Path
     token: str  # never logged
     host: str = "0.0.0.0"
     port: int = 8780
     core_host: str = "127.0.0.1"
     core_port: int = 8770
     user: str = "jack"
-    voice: str = "alba"
     stt_host: str = "127.0.0.1"
     stt_port: int = 18081
+    picker_host: str = "127.0.0.1"
+    picker_port: int = 8773
+    keep_url: str = "http://192.168.1.143/keep-home/orin"
     ca_cert: Path | None = None
 
 
-def human_text(text: str, role: str) -> str:
-    """What the person said (user) or the reply's words (assistant), without AIRI's wrapping."""
-    if role == "user":
-        cut = text.find(CONTEXT)
-        if cut >= 0:
-            text = text[:cut]
-        text = STAMP.sub("", text, count=1)
-    return CONTROL.sub("", text).strip()
-
-
 def clean_chat(raw: bytes) -> bytes:
-    """AIRI's chat request as sc-core should see it: no system prompt, plain turns."""
+    """The page's chat request as sc-core should see it: user/assistant turns only, plain text.
+    sc-core has its own persona and memory, so a system prompt from the browser is dropped."""
     try:
         body = json.loads(raw)
     except ValueError:
@@ -148,7 +119,7 @@ def clean_chat(raw: bytes) -> bytes:
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
         if not isinstance(content, str):
             continue
-        text = human_text(content, m["role"])
+        text = CONTROL.sub("", content).strip()
         if text:
             messages.append({"role": m["role"], "content": text})
     body["messages"] = messages
@@ -164,16 +135,139 @@ def load_token(path: Path, user: str) -> str:
     raise LookupError(f"no '{user} chat <token>' line in {path}")
 
 
+def web_revision(web: Path) -> str:
+    """Changes whenever a page file changes: index.html asks for athena.css/.mjs?v=<this>."""
+    h = hashlib.sha256()
+    for p in sorted(web.glob("*")):
+        if p.is_file():
+            h.update(p.name.encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def meminfo(path: Path = Path("/proc/meminfo")) -> tuple[float, float] | None:
+    """(used, total) in GB, used = total - available."""
+    try:
+        kv = {}
+        for line in path.read_text().splitlines():
+            k, _, v = line.partition(":")
+            if v.strip():
+                kv[k] = int(v.split()[0])
+        total, avail = kv["MemTotal"], kv["MemAvailable"]
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+    return (total - avail) / 1048576, total / 1048576
+
+
+def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
+    """The hottest thermal zone in °C (the Orin's CPU/GPU/SoC zones)."""
+    best = None
+    for zone in root.glob("thermal_zone*/temp"):
+        try:
+            with zone.open("rb") as f:
+                raw = f.read()
+            c = int((raw or b"").strip()) / 1000
+        except (OSError, ValueError, TypeError, AttributeError):  # Tegra zones can answer EAGAIN
+            continue
+        if 0 < c < 150 and (best is None or c > best):
+            best = c
+    return best
+
+
+DEFAULT_AVATAR = "models/lillith.vrm"
+
+
+def vrm_title(path: Path) -> tuple[str, str]:
+    """(title, author) from a VRM's metadata (VRM 0.x or 1.0); ("", "") for a plain glTF."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(20)
+            if head[:4] != b"glTF":
+                return "", ""
+            length = int.from_bytes(head[12:16], "little")
+            gltf = json.loads(f.read(length))
+    except (OSError, ValueError):
+        return "", ""
+    ext = gltf.get("extensions", {})
+    meta = (ext.get("VRMC_vrm") or {}).get("meta") or (ext.get("VRM") or {}).get("meta") or {}
+    authors = meta.get("authors")
+    author = ", ".join(authors) if isinstance(authors, list) else str(meta.get("author") or "")
+    return str(meta.get("name") or meta.get("title") or ""), author
+
+
+def list_avatars(web: Path) -> list[dict]:
+    out = []
+    for p in sorted((web / "models").glob("*")):
+        if p.suffix.lower() not in (".vrm", ".glb") or p.name.startswith((".", "_")):
+            continue
+        title, author = vrm_title(p)
+        out.append({"url": f"models/{p.name}", "name": title or p.stem.replace("-", " ").replace("_", " ").title(),
+                    "author": author, "kind": p.suffix.lower()[1:], "mb": round(p.stat().st_size / 1048576, 1)})
+    return out
+
+
+def list_moves(web: Path) -> list[dict]:
+    """moves/*.vrma, with the words for each from moves/moves.json ({"jump": ["jump", "hop"], ...});
+    a move without words is asked for by its file name (dashes read as spaces)."""
+    words: dict = {}
+    try:
+        words = json.loads((web / "moves" / "moves.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    out = []
+    for p in sorted((web / "moves").glob("*.vrma")):
+        name = p.stem
+        if name.startswith((".", "_")):
+            continue
+        said = words.get(name) if isinstance(words.get(name), list) else []
+        out.append({"name": name, "words": [str(w) for w in said] or [name.replace("-", " ")],
+                    "hidden": name in ("idle", "talk")})
+    return out
+
+
+class AppStatus:
+    """sc.apps probes, run in parallel and cached for APPS_TTL_S (several browsers may ask)."""
+
+    HIDDEN = frozenset({"avatar", "avatar_mic"})  # this screen itself
+
+    def __init__(self, check=None):
+        self._check = check
+        self._lock = threading.Lock()
+        self._at = 0.0
+        self._value: dict | None = None
+
+    def _run(self) -> dict:
+        from sc import apps as A
+
+        listed = tuple(a for a in A.APPS if a.id not in self.HIDDEN)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = dict(zip([a.id for a in listed],
+                               pool.map(lambda a: (A.http_probe if a.port else A.unit_probe)(a), listed)))
+        return A.check(listed, http=lambda a: results[a.id], unit=lambda a: results[a.id])
+
+    def get(self) -> dict:
+        with self._lock:
+            if self._value is None or time.monotonic() - self._at > APPS_TTL_S:
+                state = dict((self._check or self._run)())
+                summary = state.pop("_summary", {})
+                self._value = {
+                    "apps": [{"id": k, **v} for k, v in state.items()],
+                    "summary": summary.get("text", ""), "down": summary.get("down", []),
+                }
+                self._at = time.monotonic()
+            return self._value
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
     def __init__(self, cfg: Config, handler: type[BaseHTTPRequestHandler], *, port: int | None = None,
-                 tls: ssl.SSLContext | None = None):
+                 tls: ssl.SSLContext | None = None, apps: AppStatus | None = None):
         self.cfg = cfg
-        self.shim = Path(__file__).with_name("shim.js").read_bytes()
-        self.model: str | None = None  # sc-core's model id, asked for once it answers
-        self.patched: dict[str, tuple[bytes, bytes]] = {}  # rel -> (body, gzipped body)
+        self.files: dict[str, tuple[float, bytes, bytes | None, str]] = {}  # rel -> (mtime, body, gz, etag)
+        self.files_lock = threading.Lock()
+        self.apps = apps or AppStatus()
         super().__init__((cfg.host, cfg.port if port is None else port), handler)
         if tls is not None:
             # The handshake runs in the request's own thread (first read), so a slow or refusing
@@ -188,6 +282,24 @@ class Server(ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
+    def file(self, rel: str, path: Path) -> tuple[bytes, bytes | None, str]:
+        """(body, gzipped body or None, etag), cached until the file changes."""
+        mtime = path.stat().st_mtime
+        with self.files_lock:
+            hit = self.files.get(rel)
+            if hit and hit[0] == mtime:
+                return hit[1], hit[2], hit[3]
+        body = path.read_bytes()
+        if rel == "index.html":
+            body = body.replace(b"__REV__", web_revision(self.cfg.web).encode())
+        gz = gzip.compress(body, 6) if path.suffix.lower() in COMPRESS and len(body) > 1024 else None
+        if gz is not None and len(gz) >= len(body) * 0.95:
+            gz = None
+        etag = '"' + hashlib.sha256(body).hexdigest()[:20] + '"'
+        with self.files_lock:
+            self.files[rel] = (mtime, body, gz, etag)
+        return body, gz, etag
+
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
@@ -195,8 +307,8 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     protocol_version = "HTTP/1.1"
     # Socket timeout, for idle keep-alive connections and for each write. The Orin's WiFi can send as
-    # slowly as ~20 KB/s shared by a browser's 6 connections: one 256 KB write then takes minutes, and a
-    # shorter timeout reset the connection mid-file ("Failed to fetch", AIRI's "Startup failed").
+    # slowly as ~20 KB/s shared by a browser's 6 connections: a shorter timeout reset the connection
+    # mid-file.
     timeout = 900
 
     # ── plumbing ──────────────────────────────────────────────────────────
@@ -209,7 +321,8 @@ class Handler(BaseHTTPRequestHandler):
             status = int(code)
         except (TypeError, ValueError):
             status = 0
-        if path.startswith(API) or status >= 400:
+        quiet = ("/api/apps", "/api/status", "/api/models")
+        if (path.startswith("/api/") and path not in quiet + ("/api/avatars", "/api/moves")) or status >= 400:
             log.info("%s %s %s %s", self.client_address[0], self.command, path, status or code)
 
     def do_GET(self) -> None:
@@ -238,128 +351,143 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, code: str, message: str) -> None:
         self._json(status, {"error": {"message": message, "type": "invalid_request_error", "code": code}})
 
-    def _route(self) -> None:
-        path = urlsplit(self.path).path
-        try:
-            if path in ("/", "/airi"):
-                self.send_response(302)
-                self.send_header("Location", BASE)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            elif path == "/healthz":
-                self._json(200, {"status": "ok"})
-            elif path.startswith(API):
-                self._api(path[len(API):])
-            elif self.command == "POST":
-                self.close_connection = True  # the body was not read
-                self._error(405, "method_not_allowed", "Only /airi/v1/ takes POST.")
-            elif path == SHIM:
-                self._send(200, self.server.shim, TYPES[".js"], {"Cache-Control": "no-cache"})
-            elif path == BASE + "ca.crt":
-                ca = self.server.cfg.ca_cert
-                if ca is None or not ca.is_file():
-                    self._error(404, "not_found", "No local CA here (deploy/v3/make-cert.sh makes one).")
-                else:
-                    self._send(200, ca.read_bytes(), "application/x-x509-ca-cert",
-                               {"Content-Disposition": 'attachment; filename="sentient-core-ca.crt"',
-                                "Cache-Control": "no-cache"})
-            elif path.startswith(BASE):
-                self._static(unquote(path[len(BASE):]))
-            else:
-                self._error(404, "not_found", "Not here: the avatar is at /airi/.")
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-
-    # ── the app ───────────────────────────────────────────────────────────
-    def _model(self) -> str:
-        if self.server.model is None:
-            try:
-                conn = http.client.HTTPConnection(self.server.cfg.core_host, self.server.cfg.core_port, timeout=3)
-                conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + self.server.cfg.token})
-                data = json.loads(conn.getresponse().read())
-                conn.close()
-                self.server.model = str(data["data"][0]["id"])
-            except (OSError, ValueError, LookupError, TypeError):
-                return FALLBACK_MODEL  # sc-core not up yet: ask again next time
-        return self.server.model
-
-    def _index(self) -> None:
-        html = (self.server.cfg.dist / "index.html").read_text(encoding="utf-8")
-        html = INSECURE_REDIRECT.sub("", html, count=1)
-        conf = json.dumps({"model": self._model(), "voice": self.server.cfg.voice, "user": self.server.cfg.user,
-                           "patched": sorted(BASE + rel for rel in PATCHES), "patchRev": PATCH_REV})
-        conf = conf.replace("<", "\\u003c")
-        inject = f'<script>window.__SC_AVATAR__={conf}</script><script src="{SHIM}"></script>'
-        html = html.replace("<head>", "<head>\n    " + inject, 1)
-        self._send(200, html.encode("utf-8"), TYPES[".html"], {"Cache-Control": "no-cache"})
-
-    def _static(self, rel: str) -> None:
-        if rel in ("", "index.html"):
-            self._index()
-            return
-        root = self.server.cfg.dist.resolve()
-        target = (root / rel).resolve()
-        if root not in target.parents or not target.is_file():
-            if "." not in rel.rsplit("/", 1)[-1]:
-                self._index()  # a client-side route such as /airi/settings/modules
-            else:
-                self._error(404, "not_found", "No such file.")
-            return
-        ctype = TYPES.get(target.suffix.lower(), "application/octet-stream")
-        patched = patched_asset(self.server, rel, target)
-        if patched is not None:
-            gzipped = "gzip" in (self.headers.get("Accept-Encoding") or "")
-            extra = {"Cache-Control": "no-cache", "Vary": "Accept-Encoding", "X-Content-Type-Options": "nosniff"}
-            if gzipped:
-                extra["Content-Encoding"] = "gzip"
-            self._send(200, patched[1] if gzipped else patched[0], ctype, extra)
-            return
-        gz = target.with_name(target.name + ".gz")
-        has_gz = gz.is_file()
-        use_gz = has_gz and "gzip" in (self.headers.get("Accept-Encoding") or "")
-        src = gz if use_gz else target
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(src.stat().st_size))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if use_gz:
-            self.send_header("Content-Encoding", "gzip")
-        if has_gz:
-            self.send_header("Vary", "Accept-Encoding")
-        # Files under assets/ carry a content hash in their name; the rest may change.
-        cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache"
-        self.send_header("Cache-Control", cache)
-        self.end_headers()
-        if self.command != "HEAD":
-            with src.open("rb") as f:
-                shutil.copyfileobj(f, self.wfile, 64 * 1024)
-
-    # ── sc-core ───────────────────────────────────────────────────────────
-    def _api(self, endpoint: str) -> None:
+    def _body(self, limit: int) -> bytes | None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        limit = MAX_AUDIO if endpoint == "audio/transcriptions" else MAX_BODY
         if length < 0 or length > limit:
             self.close_connection = True
             self._error(413, "body_too_large", "Request body too large.")
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _route(self) -> None:
+        path = urlsplit(self.path).path
+        try:
+            if path == "/healthz":
+                self._json(200, {"status": "ok"})
+            elif path.startswith("/api/"):
+                try:
+                    self._api(path[len("/api/"):])
+                except (BrokenPipeError, ConnectionResetError):
+                    raise
+                except Exception:  # one bad request must not drop the connection without an answer
+                    log.exception("%s %s failed", self.command, path)
+                    self.close_connection = True
+                    self._json(500, {"error": {"message": "sc-avatar failed on this request (see its log).",
+                                               "type": "server_error", "code": "internal"}})
+            elif self.command == "POST":
+                self.close_connection = True  # the body was not read
+                self._error(405, "method_not_allowed", "Only /api/ takes POST.")
+            elif path in ("/ca.crt", "/airi/ca.crt"):
+                self._ca()
+            elif path == "/airi" or path.startswith("/airi/"):
+                self.send_response(301)  # the old AIRI page's address
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._static(unquote(path.lstrip("/")))
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _ca(self) -> None:
+        ca = self.server.cfg.ca_cert
+        if ca is None or not ca.is_file():
+            self._error(404, "not_found", "No local CA here (deploy/v3/make-cert.sh makes one).")
             return
-        body = self.rfile.read(length) if length else b""
+        self._send(200, ca.read_bytes(), "application/x-x509-ca-cert",
+                   {"Content-Disposition": 'attachment; filename="sentient-core-ca.crt"', "Cache-Control": "no-cache"})
+
+    # ── the page ──────────────────────────────────────────────────────────
+    def _static(self, rel: str) -> None:
+        if rel in ("", "index.html"):
+            rel = "index.html"
+        root = self.server.cfg.web.resolve()
+        target = (root / rel).resolve()
+        if root not in target.parents or not target.is_file() or target.name.startswith("."):
+            self._error(404, "not_found", "No such file.")
+            return
+        body, gz, etag = self.server.file(rel, target)
+        cache = "public, max-age=86400" if rel.startswith(LONG_CACHE) else "no-cache"
+        extra = {"ETag": etag, "Cache-Control": cache, "X-Content-Type-Options": "nosniff"}
+        if gz is not None:
+            extra["Vary"] = "Accept-Encoding"
+        if etag in (self.headers.get("If-None-Match") or ""):
+            self.send_response(304)
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        ctype = TYPES.get(target.suffix.lower(), "application/octet-stream")
+        if gz is not None and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            extra["Content-Encoding"] = "gzip"
+            body = gz
+        self._send(200, body, ctype, extra)
+
+    # ── the API ───────────────────────────────────────────────────────────
+    def _api(self, endpoint: str) -> None:
         method = self.command
-        if method == "POST" and endpoint == "audio/transcriptions":
+        limit = MAX_AUDIO if endpoint == "transcribe" else MAX_BODY
+        body = self._body(limit) if method == "POST" else b""
+        if body is None:
+            return
+        if (method, endpoint) == ("POST", "chat"):
+            self._proxy("POST", "/v1/chat/completions", clean_chat(body))
+        elif (method, endpoint) == ("POST", "speech"):
+            self._proxy("POST", "/v1/audio/speech", body)
+        elif (method, endpoint) == ("POST", "transcribe"):
             self._transcribe(body)
-            return
-        if method == "GET" and endpoint == "audio/voices":
-            name = self.server.cfg.voice
-            self._json(200, {"voices": [{"id": name, "name": f"{name.title()} (Piper, on the Orin)"}]})
-            return
-        if (method, endpoint) not in PROXIED:
-            self._error(404, "not_found", f"{method} /v1/{endpoint} is not available to the avatar.")
-            return
-        if endpoint == "chat/completions":
-            body = clean_chat(body)
-        self._proxy(method, "/v1/" + endpoint, body)
+        elif endpoint == "models" and method in ("GET", "POST"):
+            self._picker(method, body)
+        elif (method, endpoint) == ("GET", "apps"):
+            self._json(200, self.server.apps.get())
+        elif (method, endpoint) == ("GET", "status"):
+            self._status()
+        elif (method, endpoint) == ("GET", "avatars"):
+            self._json(200, {"avatars": list_avatars(self.server.cfg.web), "default": DEFAULT_AVATAR})
+        elif (method, endpoint) == ("GET", "moves"):
+            self._json(200, {"moves": list_moves(self.server.cfg.web)})
+        else:
+            self._error(404, "not_found", f"{method} /api/{endpoint} is not here.")
+
+    def _status(self) -> None:
+        cfg = self.server.cfg
+        core = False
+        try:
+            conn = http.client.HTTPConnection(cfg.core_host, cfg.core_port, timeout=3)
+            conn.request("GET", "/healthz")
+            core = conn.getresponse().status == 200
+            conn.close()
+        except OSError:
+            pass
+        out: dict = {"core": core, "keep_url": cfg.keep_url, "user": cfg.user}
+        mem = meminfo()
+        if mem:
+            out["mem_used_gb"], out["mem_total_gb"] = round(mem[0], 2), round(mem[1], 2)
+        t = temperature()
+        if t is not None:
+            out["temp_c"] = round(t, 1)
+        self._json(200, out)
+
+    def _picker(self, method: str, body: bytes) -> None:
+        cfg = self.server.cfg
+        conn = http.client.HTTPConnection(cfg.picker_host, cfg.picker_port, timeout=10)
+        try:
+            if method == "POST":
+                conn.request("POST", "/use", body=body, headers={"Content-Type": "application/json"})
+            else:
+                conn.request("GET", "/models")
+            resp = conn.getresponse()
+            self._send(resp.status, resp.read(), "application/json", {"Cache-Control": "no-store"})
+        except OSError as exc:
+            log.warning("sc-model-picker did not answer: %s", exc)
+            self._json(502, {"error": {"message": "The model picker (sc-model-picker) is not answering.",
+                                       "type": "server_error", "code": "picker_unreachable"}})
+        finally:
+            conn.close()
 
     def _transcribe(self, body: bytes) -> None:
         """OpenAI-style transcription: the multipart 'file' (any format the browser recorded), converted
@@ -423,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
                 resp = conn.getresponse()
             except OSError as exc:
                 log.warning("sc-core did not answer %s %s: %s", method, path, exc)
-                self._json(502, {"error": {"message": "sc-core is not answering.", "type": "server_error",
+                self._json(502, {"error": {"message": "Cortana (sc-core) is not answering.", "type": "server_error",
                                            "code": "core_unreachable"}})
                 return
             ctype = resp.getheader("Content-Type") or "application/octet-stream"
@@ -448,29 +576,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 self.wfile.write(chunk)
+                self.wfile.flush()
         finally:
             conn.close()  # if the browser went away mid-reply, sc-core sees it and stops the turn
 
 
-def patched_asset(server: Server, rel: str, path: Path) -> tuple[bytes, bytes] | None:
-    """The file with its PATCHES applied (and gzipped), cached; None when none apply."""
-    if rel not in PATCHES:
-        return None
-    if rel not in server.patched:
-        text = path.read_text(encoding="utf-8")
-        for old, new in PATCHES[rel]:
-            n = text.count(old)
-            if n != 1:
-                log.warning("AIRI fix not applied to %s: its text occurs %d times", rel, n)
-                continue
-            text = text.replace(old, new)
-        body = text.encode("utf-8")
-        server.patched[rel] = (body, gzip.compress(body, 6))
-    return server.patched[rel]
-
-
-def make_server(cfg: Config, *, port: int | None = None, tls: ssl.SSLContext | None = None) -> Server:
-    return Server(cfg, Handler, port=port, tls=tls)
+def make_server(cfg: Config, *, port: int | None = None, tls: ssl.SSLContext | None = None,
+                apps: AppStatus | None = None) -> Server:
+    return Server(cfg, Handler, port=port, tls=tls, apps=apps)
 
 
 def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
@@ -480,12 +593,17 @@ def tls_context(cert: Path, key: Path) -> ssl.SSLContext:
     return ctx
 
 
+def _hostport(value: str, default_host: str = "127.0.0.1") -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    return host or default_host, int(port)
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout)
     env = os.environ
-    dist = Path(env.get("SC_AVATAR_DIR", "/opt/sc/airi"))
-    if not (dist / "index.html").is_file():
-        log.error("no AIRI build at %s (index.html missing). See deploy/v3/README.md, section 13.", dist)
+    web = Path(env.get("SC_AVATAR_DIR") or WEB)
+    if not (web / "index.html").is_file():
+        log.error("no ATHENA page at %s (index.html missing)", web)
         sys.exit(CONFIG_ERROR)
     user = env.get("SC_AVATAR_USER", "jack")
     tokens = Path(env.get("SC_AVATAR_TOKENS", "/etc/sc/tokens"))
@@ -494,23 +612,25 @@ def main(argv: list[str] | None = None) -> None:
     except (OSError, LookupError) as exc:
         log.error("can't get %s's token: %s", user, exc)
         sys.exit(CONFIG_ERROR)
-    core_host, _, core_port = env.get("SC_AVATAR_CORE", "127.0.0.1:8770").rpartition(":")
-    stt_host, _, stt_port = env.get("SC_AVATAR_STT", "127.0.0.1:18081").rpartition(":")
-    cfg = Config(dist=dist, token=token, host=env.get("SC_AVATAR_HOST", "0.0.0.0"),
-                 port=int(env.get("SC_AVATAR_PORT", "8780")), core_host=core_host or "127.0.0.1",
-                 core_port=int(core_port), user=user, voice=env.get("SC_AVATAR_VOICE", "alba"),
-                 stt_host=stt_host or "127.0.0.1", stt_port=int(stt_port),
+    core = _hostport(env.get("SC_AVATAR_CORE", "127.0.0.1:8770"))
+    stt = _hostport(env.get("SC_AVATAR_STT", "127.0.0.1:18081"))
+    picker = _hostport(env.get("SC_AVATAR_PICKER", "127.0.0.1:8773"))
+    cfg = Config(web=web, token=token, host=env.get("SC_AVATAR_HOST", "0.0.0.0"),
+                 port=int(env.get("SC_AVATAR_PORT", "8780")), core_host=core[0], core_port=core[1], user=user,
+                 stt_host=stt[0], stt_port=stt[1], picker_host=picker[0], picker_port=picker[1],
+                 keep_url=env.get("SC_AVATAR_KEEP", "http://192.168.1.143/keep-home/orin"),
                  ca_cert=Path(env.get("SC_AVATAR_CA", "/etc/sc/tls/ca.crt")))
-    servers = [make_server(cfg)]
-    log.info("sc-avatar: http://%s:%d%s (sc-core %s:%d, talking as %s)", cfg.host, cfg.port, BASE,
+    apps = AppStatus()
+    servers = [make_server(cfg, apps=apps)]
+    log.info("sc-avatar: ATHENA on http://%s:%d/ (sc-core %s:%d, talking as %s)", cfg.host, cfg.port,
              cfg.core_host, cfg.core_port, user)
     tls_port = env.get("SC_AVATAR_TLS_PORT", "").strip()
     if tls_port:
         cert = Path(env.get("SC_AVATAR_TLS_CERT", "/etc/sc/tls/server.crt"))
         key = Path(env.get("SC_AVATAR_TLS_KEY", "/etc/sc/tls/server.key"))
         try:
-            servers.append(make_server(cfg, port=int(tls_port), tls=tls_context(cert, key)))
-            log.info("sc-avatar: https://%s:%s%s (certificate %s)", cfg.host, tls_port, BASE, cert)
+            servers.append(make_server(cfg, port=int(tls_port), tls=tls_context(cert, key), apps=apps))
+            log.info("sc-avatar: https://%s:%s/ (certificate %s)", cfg.host, tls_port, cert)
         except (OSError, ssl.SSLError, ValueError) as exc:
             # Plain HTTP still works; the microphone needs the certificate (deploy/v3/make-cert.sh).
             log.warning("HTTPS on :%s not started (%s): plain HTTP only", tls_port, exc)

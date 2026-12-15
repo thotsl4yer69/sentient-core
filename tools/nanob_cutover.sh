@@ -32,7 +32,8 @@ OLD_UNITS=(orin-watchdog.timer orin-watchdog.service orin-kiosk.service orin-das
            orin-voice.service orin-oracle.service orin-core.service orin-llm.service
            coretana-console.service ollama.service voice-companion.service)
 # Kept. Each one that was running before "stop" must still be running after it.
-KEEP_UNITS=(gods-eye.service tempest.service iptv-fileserver.service mosquitto.service
+# gods-eye and tempest were paused on 2026-12-15 (Jack: they can run on the ATHENA PC).
+KEEP_UNITS=(iptv-fileserver.service mosquitto.service
             redis-server.service docker.service)
 # orin-* units that are deliberately not part of the cutover (none left).
 KEEP_ORIN=()
@@ -417,11 +418,13 @@ verify() {
     if systemctl is-active -q "$u"; then ok "$u active"; else warn "$u is $(systemctl is-active "$u")"; fail=1; fi
   done
   if exists sc-avatar.service; then
-    code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8780/airi/ || true)
-    if [[ "$code" == 200 ]]; then ok "avatar page answers on :8780"; else warn "avatar page on :8780 answered '$code'"; fail=1; fi
+    code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8780/ || true)
+    if [[ "$code" == 200 ]]; then ok "ATHENA screen answers on :8780"; else warn "ATHENA on :8780 answered '$code'"; fail=1; fi
+    code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8780/api/models || true)
+    if [[ "$code" == 200 ]]; then ok "ATHENA model picker answers"; else warn "ATHENA /api/models answered '$code' (sc-model-picker's API on :8773?)"; fail=1; fi
     if [[ -f /etc/sc/tls/ca.crt ]]; then
-      code=$(curl -s -m 5 --cacert /etc/sc/tls/ca.crt -o /dev/null -w '%{http_code}' https://localhost:8781/airi/ || true)
-      if [[ "$code" == 200 ]]; then ok "avatar HTTPS answers on :8781"; else warn "avatar HTTPS on :8781 answered '$code'"; fail=1; fi
+      code=$(curl -s -m 5 --cacert /etc/sc/tls/ca.crt -o /dev/null -w '%{http_code}' https://localhost:8781/ || true)
+      if [[ "$code" == 200 ]]; then ok "ATHENA HTTPS answers on :8781"; else warn "ATHENA HTTPS on :8781 answered '$code'"; fail=1; fi
     fi
   fi
   if exists sc-agent.service; then
