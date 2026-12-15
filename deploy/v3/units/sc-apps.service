@@ -1,0 +1,40 @@
+[Unit]
+Description=Sentient Core app status (sc-apps: is each Orin app up, as Home Assistant sensors over MQTT)
+PartOf=sc.target
+Wants=mosquitto.service
+After=mosquitto.service
+
+# Root only to read the model picker's MQTT login (/etc/sc/model-picker.env, root 0600). It changes
+# nothing: HTTP requests on 127.0.0.1 and `systemctl is-active`. The mosquitto bridge already carries
+# sc/state/# and homeassistant/+/sc_orin/# to Home Assistant (deploy/v3/README.md, 14).
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/sc/venv/bin/python -m sc.apps
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+MemoryMax=80M
+TasksMax=16
+Nice=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SyslogIdentifier=sc-apps
+
+[Install]
+WantedBy=sc.target

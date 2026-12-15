@@ -1,0 +1,2 @@
+# RTL2832U (RTL-SDR) dongles: let the sc group open them and start sc-sdr when one is plugged in.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2832|2838", GROUP="sc", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}+="sc-sdr.service"

@@ -99,7 +99,7 @@ async def test_capture_recovers_after_device_loss(fake_alsa):
     assert int((fake_alsa / "runs").read_text()) >= 3
 
 
-async def test_capture_waits_for_device_to_return(fake_alsa):
+async def test_capture_waits_for_device_to_return(fake_alsa, caplog):
     cards = Path(audio.CARDS)
     cards.write_text(CARDS.split(" 1 [")[0])  # USB cards unplugged
 
@@ -114,6 +114,8 @@ async def test_capture_waits_for_device_to_return(fake_alsa):
     await cap.stop()
     await task
     assert cap.device == "plughw:CARD=S3,DEV=0"
+    missing = [r for r in caplog.records if "no capture device matching" in r.getMessage()]
+    assert len(missing) == 1, "a never-plugged mic must be logged once, not every poll"
 
 
 async def test_capture_flags_digital_silence(fake_alsa):
@@ -383,3 +385,136 @@ async def test_a_reply_with_nothing_speakable_is_still_heard(tmp_path):
     rec = loop.records[-1]
     assert rec.outcome == "ok" and rec.first_audio_s is not None, "the turn ended in silence"
     assert tts.said == ["wags tail"]
+
+
+def test_wake_phrase_of_model_names_and_paths():
+    from sc.voice.loop import wake_phrase_of
+
+    assert wake_phrase_of("hey_jarvis") == "hey jarvis"
+    assert wake_phrase_of("/opt/sc/models/openwakeword/hey_jarvis_v0.1.onnx") == "hey jarvis"
+    assert wake_phrase_of("hey-cortana-v2.tflite") == "hey cortana"
+
+
+def _echo_rig(tmp_path, reply_sentences, *, lag_frames=6):
+    """A turn whose reply is fed back into the mic: the fake wake detector
+    'hears' any playback whose text contains "jarvis", and keeps firing for
+    lag_frames frames after it (openWakeWord scores trail the audio)."""
+    from dataclasses import replace
+
+    import numpy as np
+
+    from sc.voice.config import VoiceSettings
+    from sc.voice.loop import VoiceLoop
+
+    frame = np.zeros(1280, dtype=np.int16)
+
+    class Vad:
+        def process(self, pcm):
+            return []
+
+        def reset(self):
+            pass
+
+    class Wake:
+        def __init__(self):
+            self.hot = 0
+            self.fed = 0
+            self.resets = 0
+
+        def detected(self, f):
+            self.fed += 1
+            if sink.text and "jarvis" in sink.text.lower():
+                self.hot = lag_frames
+                return True
+            if self.hot:
+                self.hot -= 1
+                return True
+            return False
+
+        def reset(self):
+            self.resets += 1
+            self.hot = 0
+
+    class Stt:
+        async def transcribe(self, pcm):
+            return "say something"
+
+    class Tts:
+        rate = 16000
+
+        async def synth(self, text):
+            return text.encode()
+
+    class Core:
+        turn_id = "t-1"
+
+        async def stream(self, text):
+            for s in reply_sentences:
+                yield s + " "
+
+        async def cancel(self, turn_id=None):
+            pass
+
+    class Sink:
+        text = ""
+        played: list
+
+        def __init__(self):
+            self.played = []
+
+        async def play(self, pcm, rate):
+            self.text = pcm.decode()
+            self.played.append(self.text)
+            try:
+                for _ in range(4):  # the mic hears the speaker while it plays
+                    await loop._on_frame(frame)
+                    await asyncio.sleep(0)
+                return True
+            finally:
+                self.text = ""
+
+        def stop(self):
+            pass
+
+    sink, wake = Sink(), Wake()
+    s = replace(VoiceSettings(), status_path=tmp_path / "status.json", playback_guard_ms=0)
+    loop = VoiceLoop(s, source=None, sink=sink, vad=Vad(), stt=Stt(), tts=Tts(), core=Core(), wake=wake)
+    return loop, sink, wake, frame
+
+
+async def test_own_wake_phrase_in_a_reply_does_not_barge_in(tmp_path):
+    """CI end-to-end, 2026-12-13: a reply ending "... Hey Jarvis." fed back into the
+    mic barged in on itself (outcomes ['barge_in', 'no_speech'])."""
+    import numpy as np
+
+    loop, sink, wake, frame = _echo_rig(tmp_path, ["What is my dog called?", "Hey Jarvis."])
+    loop._set("thinking")
+    loop._current = None
+    await loop._turn(np.zeros(16000, dtype=np.int16), 0.0)
+    assert [r.outcome for r in loop.records] == ["ok"], loop.records
+    assert loop.status.barge_ins == 0
+    assert sink.played == ["What is my dog called?", "Hey Jarvis."]
+    # The detector's trailing hits (echo, lag) fall in the tail and are withheld,
+    # and it is reset before it is fed again.
+    loop.state = "speaking"
+    resets = wake.resets
+    for _ in range(3):
+        await loop._on_frame(frame)
+    assert loop.status.barge_ins == 0 and wake.resets == resets
+    loop._self_wake_until = 0.0
+    await loop._on_frame(frame)
+    assert wake.resets == resets + 1 and loop.status.barge_ins == 0
+
+
+async def test_barge_in_still_works_on_sentences_without_the_wake_phrase(tmp_path):
+    """The guard is per sentence: a person saying the wake word while Cortana
+    speaks any other sentence still stops her."""
+    import numpy as np
+
+    loop, sink, wake, _frame = _echo_rig(tmp_path, ["One.", "Two.", "Three."])
+    real = wake.detected
+    wake.detected = lambda f: real(f) or sink.text == "Two."   # the person speaks over sentence two
+    await loop._turn(np.zeros(16000, dtype=np.int16), 0.0)
+    assert loop.records[-1].outcome == "barge_in"
+    assert loop.status.barge_ins == 1
+    assert "Three." not in sink.played

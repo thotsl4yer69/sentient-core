@@ -1,0 +1,27 @@
+[Unit]
+Description=Sentient Core radio (sc-sdr: rtl_433 on the Orin's RTL-SDR dongle, to MQTT)
+# udev starts this when the dongle is plugged in (deploy/v3/sdr/99-sc-sdr.rules); it stops
+# when rtl_433 loses the dongle. Without a dongle nothing runs.
+After=mosquitto.service
+Wants=mosquitto.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+ExecStart=/opt/sc/bin/sc-sdr
+Restart=on-failure
+RestartSec=10
+MemoryMax=150M
+CPUQuota=150%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SyslogIdentifier=sc-sdr

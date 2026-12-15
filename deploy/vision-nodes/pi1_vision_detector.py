@@ -49,9 +49,12 @@ from mjpeg_server import MJPEGServer
 CAMERA_SIZE = (640, 640)
 MODEL_PATH = "/usr/share/hailo-models/yolov8s_h8.hef"
 
-MQTT_BROKER = "192.168.1.159"
-MQTT_PORT = 1883
-MQTT_USER = "sentient"
+# Home Assistant's broker (KEEP, on the Pi 5). The Orin's mosquitto bridge carries
+# sentient/sensor/vision/# on to sc-core, which gives Cortana a summary (sc/senses.py).
+# The old Jetson broker at 192.168.1.159 is gone, and the Orin's own broker is loopback-only.
+MQTT_BROKER = os.environ.get("MQTT_BROKER", "192.168.1.143")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_USER = os.environ.get("MQTT_USER", "sentient")
 MQTT_PASS = os.environ["MQTT_PASS"]
 CAMERA_ID = "pi1"
 LOCATION = "portable"

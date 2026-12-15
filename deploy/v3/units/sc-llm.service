@@ -7,10 +7,15 @@ After=docker.service network-online.target
 # The model file is local (/opt/sc/models), so a cold boot needs no network.
 # The memory cap is docker --memory: a unit MemoryMax does not reach inside the
 # container's cgroup. CUDA on Tegra is unified memory; check tegrastats too.
+# Page cache is not reclaimed fast enough for the model's GPU buffers on Tegra:
+# right after the install's multi-GB downloads llama-server failed with
+# "cudaMalloc out of memory" / NvMap error 12 until the cache was dropped
+# (nano-desktop, 2026-12-12). Dropping it before each start costs a little I/O.
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/sc/llm.env
+ExecStartPre=-/bin/sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
 ExecStartPre=-/usr/bin/docker rm -f sc-llm
 ExecStart=/usr/bin/docker run --rm --name sc-llm --runtime nvidia --network host \
     --memory=${SC_LLM_MEMORY} --memory-swap=${SC_LLM_MEMORY} \

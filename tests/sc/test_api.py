@@ -19,12 +19,12 @@ from sc.memory import MemoryStore
 def make_client(tmp_path, encoder, tokens):
     made = []
 
-    def _make(llm_url: str, **settings_over):
+    def _make(llm_url: str, speech=None, **settings_over):
         raw, store_tokens = tokens
         settings = replace(Settings(), db_path=tmp_path / "sc.db", **settings_over)
         store = MemoryStore(settings.db_path, encoder)
         brain = Brain(settings, store, LLMClient(llm_url, "fake"), voice_enabled=True)
-        app = create_app(settings, brain, store_tokens)
+        app = create_app(settings, brain, store_tokens, speech=speech)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sc")
         made.append((client, brain, store))
         return client, brain, raw
@@ -242,4 +242,49 @@ async def test_speakerphone_household_never_speaks_a_private_chat(make_client, f
     await c.post("/v1/chat/completions", json=user("when do the bins go out?"), headers=auth(raw["jack"]))
     assert "Tuesday" in json.dumps(fake_llm.requests[-1]["messages"]), \
         "what was said in the room is fine to recall to someone who was there"
+    await c.aclose()
+
+
+class FakeSpeech:
+    """Stands in for Piper: 0.1 s of a fixed pattern per call, counted."""
+
+    rate = 22050
+
+    def __init__(self):
+        self.calls = []
+
+    async def get(self):
+        return self
+
+    async def synth(self, text):
+        self.calls.append(text)
+        return bytes(range(256)) * 17  # 4352 bytes of int16 PCM
+
+
+async def test_audio_speech_returns_wav_for_a_chat_token(make_client, fake_llm):
+    speech = FakeSpeech()
+    c, _, raw = make_client(fake_llm.url, speech=speech)
+    assert (await c.post("/v1/audio/speech", json={"input": "Hello Jack"})).status_code == 401
+    r = await c.post("/v1/audio/speech", json={"model": "tts-1", "input": "Hello Jack", "voice": "alloy",
+                                               "response_format": "mp3"}, headers=auth(raw["jack"]))
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
+    assert r.content[:4] == b"RIFF" and r.content[8:12] == b"WAVE"
+    assert int.from_bytes(r.content[24:28], "little") == 22050, "sample rate in the header"
+    assert int.from_bytes(r.content[40:44], "little") == 4352 and len(r.content) == 44 + 4352
+    r = await c.post("/v1/audio/speech", json={"input": "Hi", "response_format": "pcm"}, headers=auth(raw["jack"]))
+    assert r.headers["content-type"] == "audio/pcm" and r.headers["x-sample-rate"] == "22050" and len(r.content) == 4352
+    assert speech.calls == ["Hello Jack", "Hi"]
+    await c.aclose()
+
+
+async def test_audio_speech_limits_and_disabled(make_client, fake_llm):
+    c, _, raw = make_client(fake_llm.url, speech=FakeSpeech(), tts_max_chars=20)
+    r = await c.post("/v1/audio/speech", json={"input": "   "}, headers=auth(raw["jack"]))
+    assert r.status_code == 400
+    r = await c.post("/v1/audio/speech", json={"input": "x" * 21}, headers=auth(raw["jack"]))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "input_too_long"
+    await c.aclose()
+    c, _, raw = make_client(fake_llm.url)  # no tts_voice configured, nothing injected
+    r = await c.post("/v1/audio/speech", json={"input": "Hello"}, headers=auth(raw["jack"]))
+    assert r.status_code == 404 and r.json()["error"]["code"] == "speech_disabled"
     await c.aclose()

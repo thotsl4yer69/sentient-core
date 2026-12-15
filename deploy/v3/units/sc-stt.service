@@ -8,8 +8,20 @@ User=sc
 Group=sc
 EnvironmentFile=-/etc/sc/stt.env
 Environment=SC_STT_MODEL=/opt/sc/models/whisper/ggml-base.en.bin SC_STT_THREADS=4
+# whisper-server only grows its CUDA pool on the first transcription. On Tegra that allocation fails
+# (NvMap error 12, "CUDA error: out of memory", abort) when page cache holds the free RAM, which it
+# always does hours after boot: nano-desktop, 2026-12-13, first voice turn after a 43 GB delete.
+# So drop the page cache (as root, "+") and transcribe one second of silence right after start,
+# while the memory is free. The pool stays allocated for the life of the process.
+ExecStartPre=+-/bin/sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
 ExecStart=/opt/sc/bin/whisper-server -m ${SC_STT_MODEL} --host 127.0.0.1 --port 18081 \
     -t ${SC_STT_THREADS} --language en --no-timestamps
+ExecStartPost=-/bin/sh -c 'for i in $$(seq 60); do curl -sf -o /dev/null http://127.0.0.1:18081/ && break; sleep 1; done; \
+    python3 -c "import sys, wave; w = wave.open(sys.argv[1], chr(119) + chr(98)); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(bytes(32000)); w.close()" /tmp/warmup.wav && \
+    curl -sf -o /dev/null -m 60 -F file=@/tmp/warmup.wav -F response_format=json http://127.0.0.1:18081/inference && echo "warm-up transcription ok"'
+# A CUDA abort otherwise spends 15+ s attaching gdb for a backtrace before the restart.
+Environment=GGML_NO_BACKTRACE=1
+TimeoutStartSec=180
 Restart=always
 RestartSec=2
 MemoryMax=900M

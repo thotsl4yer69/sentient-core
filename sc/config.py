@@ -74,6 +74,30 @@ class Settings:
     memory_top_k: int = 6
     memory_min_score: float = 0.35
     models_dir: Path | None = None
+    # /v1/audio/speech (OpenAI shape) for clients that play speech themselves, e.g. AIRI's avatar,
+    # whose lip sync follows the audio it plays. Off unless a Piper voice is set here.
+    tts_voice: Path | None = None
+    tts_max_chars: int = 2000
+
+    # MQTT: the Orin's own mosquitto, bridged to Home Assistant's broker. The password comes from
+    # the environment (SC_MQTT_PASSWORD, from /etc/sc/mqtt.env), never from this file.
+    mqtt_host: str = "127.0.0.1"
+    mqtt_port: int = 1883
+    mqtt_user: str = ""
+    mqtt_password: str = ""
+    # Cortana controls KEEP's house through Home Assistant (sc/home.py). How long a turn waits
+    # for Home Assistant to confirm a command before she answers anyway.
+    home_control: bool = False
+    home_wait_voice_s: float = 4.0
+    home_wait_chat_s: float = 15.0
+    # Camera detections and radio in her context (sc/senses.py).
+    senses: bool = False
+    # Media tools (sc/media.py): Spotify and TV apps through KEEP, Jellyfin search, DLNA push.
+    media_tools: bool = False
+    jellyfin_url: str = ""                       # e.g. http://192.168.1.168:8096 (as the TVs reach it)
+    jellyfin_key_path: str = "/etc/sc/jellyfin.key"  # one line: a Jellyfin API key (not in sc.toml)
+    dlna_renderer: str = "samsung"               # which DLNA TV "the Samsung" means (name or maker match)
+    media_router: bool = True                    # let the model pick a media tool when the rules don't
 
     @property
     def lan_exposed(self) -> bool:
@@ -96,7 +120,7 @@ def _coerce(name: str, value: Any, default: Any) -> Any:
         if isinstance(value, (list, tuple)):
             return tuple(str(v) for v in value)
         return tuple(part.strip() for part in str(value).split(",") if part.strip())
-    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key"}:
+    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key", "tts_voice"}:
         return Path(str(value)).expanduser() if value not in (None, "") else None
     return str(value)
 
@@ -112,6 +136,8 @@ def load_settings(
             data = tomllib.load(handle)
         known = {f.name for f in fields(Settings)}
         unknown = set(data) - known
+        if "mqtt_password" in data:
+            raise ValueError(f"mqtt_password must not be in {config_path}: set SC_MQTT_PASSWORD (/etc/sc/mqtt.env)")
         if unknown:
             raise ValueError(f"unknown settings in {config_path}: {sorted(unknown)}")
         values.update(data)

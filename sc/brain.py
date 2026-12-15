@@ -9,7 +9,10 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
+from sc import media
 from sc.config import Settings
+from sc.home import Command, HomeControl, Miss
+from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, people
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
@@ -50,12 +53,16 @@ class TurnResult:
 
 
 class Brain:
-    def __init__(self, settings: Settings, store: MemoryStore, llm: LLMClient, *, voice_enabled: bool = False):
+    def __init__(self, settings: Settings, store: MemoryStore, llm: LLMClient, *, voice_enabled: bool = False,
+                 home: HomeControl | None = None, senses=None, media_tools: media.MediaTools | None = None):
         self.settings = settings
         self.store = store
         self.llm = llm
         self.persona = load_persona(settings.persona_path)
-        self.capabilities = Capabilities(voice=voice_enabled)
+        self.voice_enabled = voice_enabled
+        self.home = home
+        self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
+        self.media = media_tools  # sc.media.MediaTools: Spotify, TV apps, Jellyfin, the Samsung
         self._db_check: tuple[float, bool] = (0.0, True)
         self.engine = TurnEngine(
             llm,
@@ -91,10 +98,17 @@ class Brain:
             log = await asyncio.to_thread(self.store.history, session, self.settings.history_turns)
             history = history_from_log(log, session)
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
+        house = self.home.describe() if self.home is not None else None
+        seen = self.senses.describe() if self.senses is not None else None
+        note = await self._house_command(text, speaker, req.kind) if house else None
+        just_now = None
+        if note:
+            just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
+                        "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
-            capabilities=self.capabilities,
+            capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None),
             session=session,
             speaker=speaker,
             kind=req.kind,
@@ -102,12 +116,79 @@ class Brain:
             history=history,
             user_text=user_line,
             timezone=self.settings.timezone,
+            context=[house, seen, just_now],
         )
         turn = Turn(kind=req.kind, user=speaker)
         # Log and remember after recall, so this message can't recall itself.
         await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id)
-        await asyncio.to_thread(self.store.remember, session, speaker, text)
+        if note is None:  # a house command is not a fact about anyone
+            await asyncio.to_thread(self.store.remember, session, speaker, text)
         return turn, session, messages, len(memories)
+
+    async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
+        """Run a house or media command found in the message; the note tells the model what really
+        happened. Media rules go first, then the house rules, then (for requests that clearly want
+        media but matched nothing) the model picks a media tool."""
+        wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+        call = None
+        if self.media is not None:
+            try:
+                call = media.parse(text)
+            except Exception:  # a parser bug must never cost the reply
+                logger.exception("media parser failed")
+        if call is not None:
+            return await self._media(call, speaker, wait)
+        try:
+            found = parse_house(text, self.home.catalog)
+        except Exception:  # a parser bug must never cost the reply
+            logger.exception("house parser failed")
+            return None
+        if isinstance(found, Miss):
+            return f"Nothing was changed. {found.note}"
+        if isinstance(found, Command):
+            note = await self.home.run(found, speaker, wait)
+            if (self.media is not None and self.media.jellyfin is not None and found.entity == "script.keep_play_movie"
+                    and found.data.get("action") == "play" and "couldn't find" in note):
+                # Not in the Orin archive: try Jellyfin on ATHENA.
+                return await self._media(media.ToolCall("jellyfin", found.data.get("title", ""),
+                                                        "media_player.mami_minutes_tv"), speaker, wait)
+            return note
+        if self.media is not None and self.settings.media_router and media.wants_media(text):
+            routed = await self._route_media(text)
+            if routed is not None:
+                return await self._media(routed, speaker, wait)
+        return None
+
+    async def _route_media(self, text: str) -> media.ToolCall | None:
+        """Ask the model which media tool fits (grammar-constrained JSON, a few tokens)."""
+        turn = Turn(kind="background", user="media-router")
+        extra = {"response_format": {"type": "json_schema",
+                                     "json_schema": {"name": "route", "schema": media.ROUTE_SCHEMA}}}
+        try:
+            raw = await asyncio.wait_for(self.engine.complete(turn, media.route_prompt(text), max_tokens=60,
+                                                              temperature=0.0, extra=extra), 8.0)
+        except (asyncio.TimeoutError, TurnRejected, TurnPreempted, LLMError) as exc:
+            logger.info("media router gave up: %s", exc)
+            return None
+        call = media.from_route(raw)
+        logger.info("media router: %r -> %s", text[:80], call)
+        return call
+
+    async def _media(self, call: media.ToolCall, speaker: str, wait: float) -> str:
+        if call.tool == "movie":
+            cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
+                          {"title": call.query, "action": "play", **({"where": call.target} if call.target else {})})
+            return await self._house_command_run(cmd, speaker, wait)
+        resolved = await self.media.resolve(call)
+        if isinstance(resolved, str):
+            return resolved
+        cmd = Command(media.SCRIPT, media.SCRIPT, resolved.what, resolved.command_data())
+        return await self._house_command_run(cmd, speaker, max(wait, 9.0))  # the script waits up to 8 s
+
+    async def _house_command_run(self, cmd: Command, speaker: str, wait: float) -> str:
+        if self.home is None:
+            return f"Home Assistant isn't connected, so '{cmd.what}' was NOT done."
+        return await self.home.run(cmd, speaker, wait)
 
     async def respond(self, req: TurnRequest, prepared=None) -> AsyncIterator[tuple[str, TurnResult]]:
         """Yield ``(delta, result)`` pairs; ``result`` is the same object each

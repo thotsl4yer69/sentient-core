@@ -10,9 +10,30 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 | `sc-voice` | USB mic/speaker, wake word, VAD, Piper TTS, barge-in | — |
 | `sc-feed` (optional, `--feed`) | news + AI timeline PWA; posts written in sc-core's background lane | 127.0.0.1:8771 |
 
+## Status on nano-desktop (192.168.1.160), 2026-12-13
+
+- **Cutover done 2026-12-12** with `tools/nanob_cutover.sh go`: install, text test, enable at
+  boot, then `verify` PASS after a cold reboot.
+- **ATHENA and ORACLE are deleted** (code, units, venvs, Ollama and its models, `_retired/`),
+  2026-12-12 and 2026-12-13. **Rollback is not possible**: `nanob_cutover.sh rollback` has nothing
+  to put back. Recovery is from backups only: the 2026-12-09 full backup
+  (`/mnt/orin-ai/backups/orin-backup-20261209T225724243235Z.tar.age`, also copied off the Orin and
+  sha256-checked) and the nightly v3 backup (section 10).
+- ATHENA's memories were in SQLite, not Redis (Redis was empty); the facts worth keeping were
+  imported with `sc.migrate --athena-*` (section 5).
+- Kept on the Orin: Gods Eye, T3MP3ST, IPTV playlist, media containers, mosquitto, redis.
+  KEEP in Home Assistant is the one dashboard, so `sc-feed` is off.
+- Rebuilt from the previous build, 2026-12-13: the AIRI 3D avatar with lip sync on any browser at
+  home, `http://192.168.1.160:8780/` (section 13); the previous build's models, one at a time
+  (section 11); a model picker in KEEP (section 14).
+- `sudo bash tools/nanob_cutover.sh verify` is the health check: it must end `Result: PASS`.
+
+Sections 0-9 below are the runbook as it was followed. Where they talk about keeping the old
+stack, stopping it reversibly or rolling back, that no longer applies on nano-desktop.
+
 The old `sentient-*` units, Redis, mosquitto and Ollama are **not touched** by the
-installer. They are stopped (not disabled) for the trial and retired one at a
-time only after v3 passes acceptance.
+installer itself; on a fresh device they are stopped for the trial and retired
+only after v3 passes acceptance.
 
 Run every step on nanob from a checkout of this branch. Each step's check must
 pass before the next.
@@ -47,8 +68,9 @@ it is really gone (`systemctl cat <unit>`, `ls -l <path>`), not renamed. Then
 rerun with the list you found. `--unit` and `--etc` replace the profile's
 lists rather than adding to them, so name everything you want kept, e.g.
 `--unit airi.service --unit mosquitto.service --unit redis-server.service ...`.
-The old memories are in Redis; the backup takes a live snapshot with
+The old memories may be in Redis; the backup takes a live snapshot with
 `redis-cli --rdb`, and `sc.migrate` (step 5) imports them read-only. Stop Redis only after that import, never before.
+(On nano-desktop Redis was empty and ATHENA's memories were in SQLite; step 5 covers both.)
 
 ## 2. Free the GPU, the port and the microphone (reversible)
 
@@ -91,6 +113,21 @@ sudo -u sc env SC_CONFIG=/etc/sc/sc.toml /opt/sc/venv/bin/python -m sc.migrate -
 ```
 Read-only on Redis. Old memories become Jack's private memories.
 
+ATHENA kept its memory in SQLite, not Redis (on nano-desktop Redis was empty). Import it
+the same way, read-only. The sc user needs read access, so give it copies:
+```sh
+sudo install -d -m 750 -o root -g sc /var/tmp/athena
+sudo install -m 440 -o root -g sc /mnt/orin-ai/data/memory.db /mnt/orin-ai/data/explicit-memory-v1.sqlite3 /var/tmp/athena/
+sudo -u sc env SC_CONFIG=/etc/sc/sc.toml /opt/sc/venv/bin/python -m sc.migrate --owner jack \
+  --athena-memory /var/tmp/athena/memory.db --athena-explicit /var/tmp/athena/explicit-memory-v1.sqlite3 --dry-run
+# same without --dry-run, then: sudo systemctl restart sc-core && sudo rm -rf /var/tmp/athena
+```
+Imported: explicit and observed facts, active explicit records. Not imported: facts the old
+model inferred, its summaries, forgotten/superseded records, and (unless
+`--athena-conversations`) the conversation log, which on nano-desktop was commands, test
+prompts and speech-to-text of the TV. Done on nano-desktop 2026-12-13: 4 of 6 facts,
+store 31 -> 35, recall checked through sc-core.
+
 ## 6. Acceptance (campaign/TARGET.md)
 
 ```sh
@@ -114,6 +151,9 @@ power-cycles, `text` passing within 120 s each time (enable at boot first:
 Every result is appended to `sc-acceptance.jsonl`; paste it into `campaign/LOG.md`.
 
 ## 7. AIRI
+
+On nano-desktop AIRI is served by the Orin itself and needs none of this: see section 13.
+The steps below are for an AIRI running elsewhere that talks to sc-core directly.
 
 AIRI → Settings → Providers → Chat → **OpenAI Compatible**:
 
@@ -149,12 +189,13 @@ sudo systemctl enable sc.target sc-llm sc-core sc-stt sc-voice
 # retire old units one at a time (each reversible):
 sudo python3 tools/orin_reconcile.py prepare --unit sentient-web-chat.service --airi-url ...
 ```
-Roll back at any point:
+Rolling back (only while the old stack still exists on the device):
 ```sh
 sudo systemctl disable --now sc-voice sc-stt sc-core sc-llm sc.target
 sudo systemctl start sentient-core.target orin-voice.service
 ```
 `/var/lib/sc` (memory), `/etc/sc` (config, tokens) and `/opt/sc` stay in place.
+On nano-desktop there is nothing to roll back to: the old stack was deleted on 2026-12-12/13.
 
 ## 9. Feed: private news + AI timeline (optional)
 
@@ -188,3 +229,206 @@ Breaking push: set `ntfy_url` to a self-hosted ntfy topic. Rollback:
 just goes unused). The feed database is `/var/lib/sc/feed.db`, separate from
 memory.
 
+
+On nano-desktop the feed is **off** (2026-12-13): KEEP in Home Assistant is the
+one dashboard there, and `tools/nanob_cutover.sh verify` fails if sc-feed is
+switched back on.
+
+## 10. Nightly backup of v3's own state
+
+`/var/lib/sc` (memory, feed) and `/etc/sc` (config, tokens) are not covered by
+`tools/orin_backup.py`. `sc-backup.timer` makes an age-encrypted copy every
+night at 03:40: SQLite online backups (integrity-checked, taken as the `sc`
+user so the live databases are never touched by root), `/etc/sc` and the sc
+unit files, with a SHA256SUMS manifest inside. The newest 14 are kept.
+
+```sh
+sudo install -m 755 deploy/v3/sc-backup.sh /usr/local/sbin/sc-backup
+sudo install -m 644 deploy/v3/units/sc-backup.service deploy/v3/units/sc-backup.timer /etc/systemd/system/
+age-keygen -y identity.txt | sudo tee /etc/sc/backup.recipients     # public key only; keep identity.txt off the Orin
+printf 'SC_BACKUP_DIR=/mnt/orin-ai/backups/sc-v3\nSC_BACKUP_REQUIRE_MOUNT=/mnt/orin-ai\n' | sudo tee /etc/sc/backup.env
+sudo systemctl daemon-reload && sudo systemctl enable --now sc-backup.timer
+sudo systemctl start sc-backup && journalctl -u sc-backup -n 3
+```
+
+Restore (on a machine holding the identity):
+```sh
+age -d -i identity.txt sc-<stamp>.tar.age | tar -x && (cd sc && sha256sum -c SHA256SUMS)
+sudo systemctl stop sc.target
+sudo cp -a sc/etc-sc/. /etc/sc/ && sudo install -o sc -g sc -m 600 sc/var-lib-sc/*.db /var/lib/sc/
+sudo rm -f /var/lib/sc/*.db-wal /var/lib/sc/*.db-shm && sudo systemctl start sc.target
+```
+
+## 11. Models: one loaded at a time (`sc-model`)
+
+The Orin has 8 GB shared by CPU and GPU, so sc-llm serves one model; `sc-model` swaps it,
+as the previous build's switcher did. Models are listed in `/etc/sc/models.conf`
+(`deploy/v3/models.conf.example`); the files live in `/opt/sc/models` (a hardlink from
+`/mnt/orin-ai/models/gguf` costs no space, both are on the NVMe).
+```sh
+sudo install -m 755 deploy/v3/sc-model.sh /usr/local/sbin/sc-model
+sudo install -m 640 -o root -g sc deploy/v3/models.conf.example /etc/sc/models.conf
+sudo sc-model                     # list, * = loaded
+sudo sc-model use huihui-qwen3-4b # restart sc-llm on it, require an answer, else put the old one back
+```
+nano-desktop: `gemma4-e2b` (default), `huihui-qwen3-4b` (Qwen3 4B Instruct 2507, abliterated) and
+the previous build's 3B models: Qwen2.5 3B, Qwen2.5 Coder 3B, Llama 3.2 3B, Granite 4.2 3B, Qwen3 4B
+and StarCoder2 3B (a code-completion model: it doesn't chat). They are the same files the previous
+build validated, fetched again by sha256 from Ollama's registry. A switch takes 15-60 s, during
+which the assistant can't answer. Home Assistant can switch too (section 14).
+
+## 12. Speech for AIRI's avatar (`/v1/audio/speech`)
+
+AIRI's lip sync follows the audio AIRI plays, so for the avatar AIRI needs a speech provider.
+sc-core serves OpenAI's `/v1/audio/speech` with the same Piper voice as sc-voice when
+`tts_voice` is set in `/etc/sc/sc.toml` (off otherwise):
+```toml
+tts_voice = "/opt/sc/models/piper/en_GB-alba-medium.onnx"
+```
+In AIRI: Settings → Providers → Speech → OpenAI Compatible, same base URL and token as chat.
+Any requested format is answered with WAV (`pcm` gives raw 16-bit). Same token scopes as chat.
+
+## 13. The avatar: AIRI with lip sync on any browser at home (`sc-avatar`)
+
+`sc-avatar` serves the previous build's AIRI web build (VRM avatar "AIRI Neon Siren", wLipSync lip
+sync) on plain HTTP, port 8780, and passes its chat and speech to sc-core on loopback with one
+person's token (`SC_AVATAR_USER`, default `jack`; the avatar then shares that person's memory).
+The page never holds a token, and only chat, speech and the model list are reachable through it.
+```sh
+# the AIRI build: from the 2026-12-09 backup, airi/apps/stage-web/dist (built for the path /airi/)
+sudo install -d /opt/sc/airi && sudo tar -xzf airi-dist.tgz -C /opt/sc/airi
+sudo deploy/v3/install.sh --avatar          # sc-avatar.service; needs tts_voice (section 12)
+```
+Open `http://<orin>:8780/` (it goes to `/airi/`). First visit in a browser: AIRI is set to sc-core
+for chat and speech and to the Neon Siren VRM; AIRI's own settings work as usual after that.
+
+Plain HTTP makes the page an insecure context, where browsers hide the AudioWorklet that AIRI's
+lip sync runs in, Web Locks, `crypto.subtle` and the microphone. `sc/avatar/shim.js` runs the
+lip-sync worklet on the page instead and fills in the others, so the avatar talks with a moving
+mouth in Chrome, Edge, Firefox and Safari. The microphone stays off over HTTP: type, or talk to
+the Orin's speakerphone (sc-voice). AIRI adds a time stamp and its own prompt to every message;
+sc-avatar passes sc-core the words only, so sc-core's persona and memory stay as they are.
+One AIRI bug is fixed as the file is served (`PATCHES` in `sc/avatar/server.py`; the build on
+disk is untouched): its chat dropped stream pieces that are only a space, so replies showed as
+"parameters,Jack" while the voice said them right.
+VRM files are large (14 MB gzipped): the first load takes a while over WiFi, then the browser
+keeps them.
+
+## 14. Model picker in Home Assistant (`sc-model-picker`)
+
+`select.orin_model` in Home Assistant lists the models in `/etc/sc/models.conf` whose file is
+present; choosing one runs `sc-model use` (section 11). `sensor.orin_model_status` says
+`Ready`, `Switching to ...` or why a switch failed. It goes over MQTT discovery: the Orin's
+mosquitto, then its bridge to Home Assistant's broker. Add these to the bridge's connection
+(nano-desktop: `/etc/mosquitto/conf.d/ha-bridge.conf`) and restart mosquitto:
+```
+topic sc/state/# out 1
+topic sc/cmd/# in 1
+topic homeassistant/select/sc_orin/# out 1
+topic homeassistant/sensor/sc_orin/# out 1
+topic homeassistant/binary_sensor/sc_orin/# out 1
+```
+```sh
+sudo deploy/v3/install.sh --model-picker    # MQTT user sc-model (/etc/sc/model-picker.env), the units
+```
+
+`--model-picker` also installs `sc-apps`, which checks every 30 s whether each Orin app is up
+(web apps: an HTTP request on 127.0.0.1, any answer below 500 counts; background services:
+`systemctl is-active`) and publishes `binary_sensor.orin_app_<id>` (attributes detail, url)
+and `sensor.orin_apps_up` ("19 of 19 up") with the same MQTT login. sc-sdr and sc-feed count
+as idle on purpose, not down. KEEP's Orin tab (Jack only) shows them and opens each app inside
+KEEP; `nanob-cutover/iframe_check.mjs` checks each app loads in a frame the way KEEP embeds it.
+The list of apps is `APPS` in `sc/apps.py`.
+
+
+## 15. Cortana controls the house (KEEP) and has senses (`home_control`, `senses`)
+
+Everything goes over MQTT: sc-core talks to the Orin's own mosquitto, whose bridge to Home
+Assistant's broker carries these topics (`/etc/mosquitto/conf.d/ha-bridge.conf`):
+
+```
+topic sc/home/cmd out 1          # Cortana's commands
+topic sc/home/refresh out 1      # "send the catalog again"
+topic sc/home/catalog in 1       # what KEEP lets her control (retained)
+topic sc/home/result in 1        # what Home Assistant did
+topic sentient/sensor/vision/# in 0   # pi1's camera detections
+topic rtl_433/# in 0                  # Home Assistant's rtl_433 app (RTL-SDR)
+```
+
+`sudo deploy/v3/install.sh --house` adds the MQTT user `sc-core` (`/etc/sc/mqtt.env`, root 0600,
+read by sc-core.service). Then in `/etc/sc/sc.toml`: `home_control = true`, `senses = true`.
+
+**House** (`sc/home.py`): KEEP's automation "KEEP Cortana: publish what she can control" publishes
+the catalog: KEEP's scripts (`script.keep_*`, not *find radio sensors*), House Mode, media players
+in a room or on KEEP's pages, lights in a room. Commands are found by rules, not by the model: a
+scene by name ("movie mode", "goodnight"), "set the house to away", "pause the TV", "mute the
+lounge tv", "volume on party time to 30", "turn on the lounge lamp", "play Aliens on Kodi"
+(KEEP's movie script), "suggest a movie". Questions never run anything. "KEEP Cortana: run her
+commands" re-checks the entity and the action, runs it and answers; Cortana is told what Home
+Assistant said, under "Just now in the house", so she reports what happened. Commands are not
+stored as memories.
+
+**Senses** (`sc/senses.py`): a few lines in every prompt: what the camera sees now and saw in the
+last 30 minutes (confidence 0.5 and up), what the radio heard in the last hour, and plainly when
+a source is quiet. pi1's detector publishes to Home Assistant's broker (`MQTT_BROKER`, default
+192.168.1.143; `MQTT_USER`/`MQTT_PASS` from its service's environment).
+
+## 16. ORACLE, the crystal ball (`sc-oracle`)
+
+The ESP32-C3 ball speaks MQTT to Home Assistant's broker; the bridge already carries
+`orin/oracle/#` in and `orin-ai/#` out. `sc-oracle.service` answers requests on `orin/oracle/#`
+(JSON `{"id", "mode": "fortune"|"answer"|"yesno", "seeker", "question"}` or plain text) on
+`orin-ai/oracle/answer` with the old engine's fields, plus `state` and `status`. Answers come from
+sc-core's background lane (token line `oracle background <token>` in `/etc/sc/tokens`): the loaded
+model, people first. If sc-core can't answer in 60 s the ball gets a fixed answer
+(`"source": "fallback"`). Home Assistant's "Oracle engine (Orin)" device shows it.
+
+## 17. HTTPS for the avatar: the microphone (`SC_AVATAR_TLS_PORT`)
+
+```
+sudo deploy/v3/make-cert.sh 192.168.1.160 nano-desktop nano-desktop.lan
+sudo systemctl restart sc-avatar
+```
+
+sc-avatar then also serves https://192.168.1.160:8781/airi/ (plain http://…:8780 keeps working).
+Install the CA once per device: open http://192.168.1.160:8780/airi/ca.crt and trust it (Android:
+Settings › Security › Encryption & credentials › Install a certificate › CA certificate; Windows:
+double-click › Install › Local Machine › Trusted Root Certification Authorities). On HTTPS the shim
+turns AIRI's microphone on; speech goes to `/airi/v1/audio/transcriptions` → ffmpeg → sc-stt.
+
+## 18. Cortana is Home Assistant's conversation agent (`sc-agent`, `sc-wyoming`)
+
+Home Assistant talks to Cortana with its built-in **Ollama** integration: `sc-agent` serves the
+Ollama API on `:11434` (only to Home Assistant's Pi and loopback) and turns each request into a
+streamed sc-core turn as `SC_AGENT_USER` (jack), so Assist and KEEP share her persona, household
+memory and house control with voice and the avatar. Only the latest user message goes through;
+sc-core keeps the history. `sc-wyoming` gives Home Assistant the Orin's Whisper (`sc-stt`) as a
+Wyoming speech-to-text on `:10300`, so Assist hears whole sentences.
+
+In Home Assistant: Ollama entry `http://192.168.1.160:11434` with a conversation agent "Cortana"
+(model `cortana:latest`, no AI tools, history 0); Wyoming entry `192.168.1.160:10300`
+(`stt.sc_stt`); Assist pipeline **Cortana** (Cortana + sc-stt + Piper en_GB cori) is preferred.
+
+Measured 2026-12-14 on Gemma 4 E2B: first token 0.2 s; sc-voice's first spoken chunk ready 0.5 s
+and synthesised 0.2 s later (first audio ~0.7 s). Closing the stream cancels the turn.
+
+## 19. Media tools (`media_tools`)
+
+`sc/media.py` turns requests into tool calls: rules first, then (for requests that clearly want
+media but match no rule) the model picks a tool from a fixed JSON schema (`media_router`).
+
+| Tool | Where it runs |
+|---|---|
+| `spotify` | KEEP script `keep_cortana_media`: Alexa text command "play … on Spotify" on an Echo (Party Time by default; bathroom, bedroom, upstairs, echo pop, home theatre by name). Needs Spotify linked in the Alexa app. |
+| `tv_app` | same script: `media_player.select_source` on the LG once the LG webOS TV integration is paired; until then she says so. |
+| `jellyfin` | searched on the Orin (`jellyfin_url`, key in `/etc/sc/jellyfin.key`); the next unwatched episode for a show; played with `play_url` on the LG (cast), Kodi or the Play Room TV, or pushed to the Samsung by DLNA (`dlna_renderer`). A film not in the Orin archive falls back to Jellyfin. |
+| `movie` | KEEP's `keep_play_movie` (the Orin archive), as before. |
+
+## 20. Radio and network (`sc-sdr`, `sc-net`)
+
+`sc-sdr` runs rtl_433 when an RTL-SDR dongle is plugged into the Orin (udev starts it,
+`deploy/v3/sdr/`; the DVB driver is blacklisted) and publishes `rtl_433/orin/*`, bridged to Home
+Assistant (`topic rtl_433/orin/# out 0`). To register sensors in Home Assistant, start the
+rtl_433 MQTT Auto Discovery app for a while, as its docs advise. `sc-net` publishes the Orin's
+traffic (Wi-Fi, Tailscale, per service, top peers) as `sensor.orin_network_*`, shown on KEEP's
+House view; it counts with its own iptables chains (no target, RETURN: it never drops).

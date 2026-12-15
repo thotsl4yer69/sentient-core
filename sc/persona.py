@@ -27,6 +27,8 @@ CHAT_RULES = "This is a typed chat. Keep replies tight; use short paragraphs or 
 class Capabilities:
     voice: bool
     memory: bool = True
+    home: bool = False     # KEEP's house through Home Assistant (sc/home.py)
+    senses: bool = False   # camera detections and radio (sc/senses.py)
 
     def describe(self) -> str:
         can = ["hold a conversation and keep context within it"]
@@ -34,11 +36,17 @@ class Capabilities:
             can.append("remember what people tell you across conversations and recall it later")
         if self.voice:
             can.append("listen and speak through the speakerphone")
-        cannot = [
-            "see cameras or sensors (none are connected to you right now)",
-            "run commands, change settings or control devices",
-            "browse the internet",
-        ]
+        if self.home:
+            can.append("control the house through KEEP (its scenes, House Mode, media players and lights)")
+        if self.senses:
+            can.append("see what the camera has detected and what the radio receiver has picked up "
+                       "(summarised below; you can't look at pictures)")
+        cannot = []
+        if not self.senses:
+            cannot.append("see cameras or sensors (none are connected to you right now)")
+        cannot.append("run commands or change settings on computers" if self.home
+                      else "run commands, change settings or control devices")
+        cannot.append("browse the internet")
         return (
             "What you can do right now: " + "; ".join(can) + ".\n"
             "What you cannot do right now: " + "; ".join(cannot) + "."
@@ -77,6 +85,7 @@ def build_messages(
     user_text: str,
     timezone: str,
     now: float | None = None,
+    context: list[str] | None = None,
 ) -> list[dict[str, str]]:
     now = time.time() if now is None else now
     tz = ZoneInfo(timezone)
@@ -91,6 +100,10 @@ def build_messages(
         f"People in this conversation: {present}. The latest message is from {speaker.capitalize()}.",
         VOICE_RULES if kind == "voice" else CHAT_RULES,
     ]
+    for block in context or []:
+        if block:
+            lines.append("")
+            lines.append(block)
     if memories:
         lines.append("")
         lines.append("## Things you remember (what people told you; may be out of date)")

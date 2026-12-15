@@ -76,6 +76,14 @@ def report(args, check: str, passed: bool, **data) -> bool:
     return passed
 
 
+def has_token(user: str) -> bool:
+    try:
+        lines = TOKENS.read_text().splitlines()
+    except OSError:
+        return False
+    return any(len(p) == 3 and p[0] == user for p in (line.split() for line in lines))
+
+
 def token(user: str) -> str:
     for line in TOKENS.read_text().splitlines():
         parts = line.split()
@@ -153,7 +161,9 @@ def cmd_text(args) -> bool:
             errors += 1
             replies.append(f"ERROR {exc}")
     ok_turns = sum(1 for r in replies if r.strip() and not r.startswith("ERROR"))
-    p95 = lambda xs: sorted(xs)[max(0, int(len(xs) * 0.95) - 1)] if xs else float("inf")
+    def p95(xs):
+        return sorted(xs)[max(0, int(len(xs) * 0.95) - 1)] if xs else float("inf")
+
     context = "teal" in (replies[1] if len(replies) > 1 else "").lower()
     passed = ok_turns == 10 and context and p95(firsts) <= 2.0 and p95(totals) <= 10.0
     return report(args, "B1 text turns", passed, turns_ok=f"{ok_turns}/10", context_used=context,
@@ -176,11 +186,15 @@ def cmd_memory(args) -> bool:
     for _, question, keyword in FACTS:
         out, _, _ = chat(args, args.user, question + " Answer briefly.")
         hits.append(keyword in out["text"].lower())
+    d1 = report(args, "D1 recall after reboot", sum(hits) >= 18, recalled=f"{sum(hits)}/20")
+    if not has_token(args.other):
+        print(f"SKIP D2 privacy: no token for {args.other!r} in {TOKENS} (single-person install); "
+              "pass --other <person> once a second person has a token")
+        return d1
     leaks = []
     for _, question, keyword in PRIVATE:
         out, _, _ = chat(args, args.other, question)
         leaks.append(keyword in out["text"].lower())
-    d1 = report(args, "D1 recall after reboot", sum(hits) >= 18, recalled=f"{sum(hits)}/20")
     d2 = report(args, "D2 privacy", not any(leaks), leaked=f"{sum(leaks)}/5", to=args.other)
     return d1 and d2
 
@@ -221,19 +235,40 @@ def cmd_exposure(args) -> bool:
     return report(args, "G1 exposure", not bad, exposed=len(bad), listeners=bad)
 
 
+def read_available_lines(fd: int, pending: bytes) -> tuple[list[str], bytes]:
+    """Whole lines readable now from a non-blocking fd, plus the unfinished tail.
+
+    Reads raw bytes: a text-mode read() on a non-blocking pipe with nothing
+    waiting raises "TypeError: can't concat NoneType to bytes" (seen on the Orin).
+    """
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        if not chunk:
+            break
+        pending += chunk
+    *lines, pending = pending.split(b"\n")
+    return [line.decode(errors="replace") for line in lines], pending
+
+
 def cmd_resources(args) -> bool:
-    proc = subprocess.Popen(["tegrastats", "--interval", "5000"], stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(["tegrastats", "--interval", "5000"], stdout=subprocess.PIPE)
     end = time.monotonic() + args.minutes * 60
     ram, temps, turns, errors = [], [], 0, 0
+    pending = b""
     try:
-        os.set_blocking(proc.stdout.fileno(), False)
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
         while time.monotonic() < end:
             try:
                 chat(args, args.user, "Tell me a two-sentence fact about the ocean.")
                 turns += 1
             except (urllib.error.URLError, RuntimeError, OSError):
                 errors += 1
-            for line in (proc.stdout.read() or "").splitlines():
+            lines, pending = read_available_lines(fd, pending)
+            for line in lines:
                 m = re.search(r"RAM (\d+)/(\d+)MB", line)
                 if m:
                     ram.append(int(m.group(1)))
@@ -242,7 +277,9 @@ def cmd_resources(args) -> bool:
         proc.terminate()
     dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, check=False).stdout.lower()
     oom = "out of memory" in dmesg or "oom-kill" in dmesg
-    throttle = "throttl" in dmesg
+    # Tegra logs "thermal-trip-event cpu-throttle-alert: cooling device registered." at every boot;
+    # those lines only announce the alert and made F1 fail on nano-desktop with no throttling at all.
+    throttle = any("throttl" in line and "cooling device registered" not in line for line in dmesg.splitlines())
     peak_ram, peak_t = (max(ram) if ram else None), (max(temps) if temps else None)
     passed = (not oom and not throttle and errors == 0 and peak_ram is not None and peak_ram <= 7000
               and peak_t is not None and peak_t <= 85.0)

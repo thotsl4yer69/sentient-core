@@ -1,0 +1,18 @@
+[Unit]
+Description=Sentient Core backup (encrypted copy of /etc/sc and /var/lib/sc)
+Documentation=file:/opt/sc/deploy/v3/README.md
+After=local-fs.target
+
+# Not PartOf=sc.target: the backup runs while v3 runs and must not be stopped with it.
+# Settings (SC_BACKUP_DIR, SC_BACKUP_KEEP, SC_BACKUP_REQUIRE_MOUNT) go in /etc/sc/backup.env;
+# the age public key(s) in /etc/sc/backup.recipients.
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/sc/backup.env
+ExecStart=/usr/local/sbin/sc-backup
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min
+UMask=0077
+SyslogIdentifier=sc-backup

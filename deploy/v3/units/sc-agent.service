@@ -1,0 +1,49 @@
+[Unit]
+Description=Sentient Core agent (sc-agent: Cortana as Home Assistant's conversation agent, Ollama API on the LAN)
+PartOf=sc.target
+Wants=sc-core.service network-online.target
+
+After=sc-core.service network-online.target
+
+# Home Assistant's Ollama integration (on the Pi, 192.168.1.143) calls http://<orin>:11434/api/chat;
+# each call is a streamed sc-core turn as SC_AGENT_USER (household memory, house control).
+# Only SC_AGENT_ALLOW may connect. No token from Home Assistant (plain LAN HTTP, Jack's choice).
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+Environment=PYTHONUNBUFFERED=1 SC_AGENT_HOST=0.0.0.0 SC_AGENT_PORT=11434 SC_AGENT_MODEL=cortana
+Environment=SC_AGENT_CORE=127.0.0.1:8770 SC_AGENT_TOKENS=/etc/sc/tokens SC_AGENT_USER=jack
+Environment=SC_AGENT_ALLOW=192.168.1.143,127.0.0.1,::1
+ExecStart=/opt/sc/venv/bin/python -m sc.agent
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+MemoryMax=120M
+CPUQuota=100%
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+SyslogIdentifier=sc-agent
+
+[Install]
+WantedBy=sc.target

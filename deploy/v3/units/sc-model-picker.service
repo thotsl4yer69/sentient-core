@@ -1,0 +1,40 @@
+[Unit]
+Description=Sentient Core model picker (the Orin's model as a Home Assistant select, over MQTT)
+PartOf=sc.target
+Wants=mosquitto.service
+After=mosquitto.service sc-llm.service
+
+# Root, because a choice runs `sc-model use ID` (rewrites /etc/sc/llm.env, restarts sc-llm).
+# MQTT login: /etc/sc/model-picker.env (root, 0600). The mosquitto bridge to Home Assistant must
+# carry sc/state/# and homeassistant/+/sc_orin/# out and sc/cmd/# in (deploy/v3/README.md, 14).
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/sc/venv/bin/python -m sc.modelpicker
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+MemoryMax=150M
+TasksMax=32
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/sc /run
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SyslogIdentifier=sc-model-picker
+
+[Install]
+WantedBy=sc.target

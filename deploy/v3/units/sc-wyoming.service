@@ -1,0 +1,49 @@
+[Unit]
+Description=Sentient Core Wyoming STT (sc-wyoming: the Orin's Whisper as Home Assistant's speech-to-text)
+PartOf=sc.target
+Wants=sc-stt.service network-online.target
+
+After=sc-stt.service network-online.target
+
+# Home Assistant's Wyoming integration connects to <orin>:10300; audio goes to sc-stt on loopback.
+# Only SC_WYOMING_ALLOW may connect.
+
+
+[Service]
+Type=simple
+User=sc
+Group=sc
+Environment=PYTHONUNBUFFERED=1 SC_WYOMING_HOST=0.0.0.0 SC_WYOMING_PORT=10300
+Environment=SC_WYOMING_STT=127.0.0.1:18081
+Environment=SC_WYOMING_ALLOW=192.168.1.143,127.0.0.1,::1
+ExecStart=/opt/sc/venv/bin/python -m sc.wyoming_stt
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+MemoryMax=120M
+CPUQuota=100%
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+UMask=0077
+SyslogIdentifier=sc-wyoming
+
+[Install]
+WantedBy=sc.target
