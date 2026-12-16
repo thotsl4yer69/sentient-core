@@ -263,3 +263,14 @@ async def test_every_request_carries_sampling_and_timings_are_read(fake_llm):
     _read_timings({"prompt_n": "junk"}, stats)
     _read_timings(None, stats)
     assert stats.cached_tokens == 790
+
+
+async def test_what_was_said_earlier_in_the_conversation_counts(tmp_path, fake_llm):
+    brain, store = _brain(tmp_path, fake_llm.url, memory_min_score=0.99)   # recall finds nothing
+    await _say(brain, "my dog is called Biscuit")
+    await _say(brain, "what's my dog called?")
+    assert "Nothing saved answers this" not in fake_llm.requests[-1]["messages"][0]["content"]
+    await _say(brain, "what's my dentist's name?")
+    await _say(brain, "what's my dentist's name?")       # asking twice isn't telling
+    assert "Nothing saved answers this" in fake_llm.requests[-1]["messages"][0]["content"]
+    store.close()

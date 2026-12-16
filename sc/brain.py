@@ -155,7 +155,7 @@ class Brain:
                 logger.exception("mind blocks failed")
         unknown = None
         if personal_question(text) and forgot is None and note is None:
-            unknown = await self._unknown(session, speaker, text, memories, run)
+            unknown = await self._unknown(session, speaker, text, memories, run, history)
         tools = ()
         if self.harness is not None and self.settings.agent:
             tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))
@@ -203,11 +203,18 @@ class Brain:
         while len(self._scratch) > 32:  # a test run that never ends can't grow this without bound
             self._scratch.pop(next(iter(self._scratch)))
 
-    async def _unknown(self, session: Session, speaker: str, text: str, memories: list, run) -> str | None:
-        """The memory gate for a question about the speaker's own life: None when something stored talks
-        about what's asked; otherwise the note that tells her to say she doesn't know."""
+    async def _unknown(self, session: Session, speaker: str, text: str, memories: list, run,
+                       history: list | None = None) -> str | None:
+        """The memory gate for a question about the speaker's own life: None when something stored, or
+        something people said earlier in this conversation, talks about what's asked; otherwise the note
+        that tells her to say she doesn't know. Her own earlier replies don't count (they could be
+        made up), and neither do earlier questions (asking isn't telling)."""
         about = subject_words(text)
         found = [m.text for m in memories]
+        for h in history or []:
+            said = str(h.get("content", "")) if isinstance(h, dict) else ""
+            if h.get("role") == "user" and said and not said.rstrip().endswith("?") and not personal_question(said):
+                found.append(said)
         if run is not None:
             found += [st.result.text for st in run.steps if st.result.ok and st.tool in ("recall", "note")]
         if self.mind is not None:

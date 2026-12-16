@@ -9,15 +9,16 @@ on:
     branches-ignore: [main]
 permissions:
   contents: read
-concurrency:
-  group: sc-eval-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   eval:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[eval]')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # On the job, not the workflow: a push without [eval] skips the job and mustn't cancel a running eval.
+    concurrency:
+      group: sc-eval-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
