@@ -14,7 +14,8 @@ Orin's apps. The page is sc/avatar/web/ (three.js and the CC0 Athena model are v
     /api/models       GET / POST {"id"} -> sc-model-picker on loopback (one model loaded at a time;
                          the same picker that serves Home Assistant's select.orin_model)
     /api/apps         GET -> up/down of the Orin's apps (sc.apps probes, cached)
-    /api/avatars      GET -> the avatars: web/models (.vrm / .glb) and the ones added from the screen
+    /api/avatars      GET -> the avatars: web/models (.vrm / .glb, and .orb: a fairy-orb preset, a few
+                         bytes of JSON drawn by orb.mjs in 2D) and the ones added from the screen
                          (SC_AVATAR_STATE/avatars, served as /user-avatars/...), named from their VRM
                          metadata, with the one chosen on any screen as "default"
     /api/avatar       POST {"url"} -> remember the chosen avatar for every screen (SC_AVATAR_STATE)
@@ -88,7 +89,7 @@ TYPES = {
     ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
     ".webp": "image/webp", ".ico": "image/x-icon", ".glb": "model/gltf-binary", ".wasm": "application/wasm",
-    ".vrm": "model/gltf-binary", ".vrma": "model/gltf-binary",
+    ".vrm": "model/gltf-binary", ".vrma": "model/gltf-binary", ".orb": "application/json",
     ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
 }
 COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb", ".vrm", ".vrma"}
@@ -101,6 +102,8 @@ MAX_ADDED = 12  # avatars added from the screen
 MIN_FREE = 512 << 20  # disk left free after an upload
 THUMB_MAX = 600 << 10  # bigger thumbnails aren't offered to the picker (the Orin's WiFi is slow)
 USER = "user-avatars/"
+ORB = ".orb"  # a fairy-orb preset (shipped in web/models only; never added from the screen)
+ORB_MAX = 4 << 10
 # Control tokens some chat front ends put in turns; sc-core never needs them.
 CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
@@ -295,7 +298,33 @@ def vrm_thumbnail(path: Path) -> tuple[bytes, str] | None:
     return (data, mime) if len(data) == size else None
 
 
+def orb_preset(path: Path) -> dict | None:
+    """A .orb preset: {"name", "design", "color", "glow"}; None if it isn't one."""
+    try:
+        if path.stat().st_size > ORB_MAX:
+            return None
+        j = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(j, dict):
+        return None
+    out = {k: j.get(k) for k in ("name", "design", "color", "glow")}
+    if not all(isinstance(out[k], str) and out[k] for k in ("design", "color")):
+        return None
+    if not (isinstance(out["glow"], str) and re.fullmatch(r"#[0-9a-fA-F]{6}", out["glow"])):
+        out["glow"] = "#6fcbff"
+    if not isinstance(out["name"], str) or not out["name"].strip():
+        out["name"] = path.stem.replace("-", " ").replace("_", " ").title()
+    return out
+
+
 def _avatar(url: str, p: Path, added: bool) -> dict:
+    if p.suffix.lower() == ORB:
+        orb = orb_preset(p) or {}
+        return {"url": url, "name": orb.get("name") or p.stem.title(), "author": "Sentient Core", "kind": "orb",
+                "mb": round(p.stat().st_size / 1048576, 1), "added": False,
+                "licence": "Original design, drawn in 2D (no 3D model)", "thumb": False,
+                "orb": {k: orb[k] for k in ("design", "color", "glow")} if orb else None}
     got = gltf_json(p)
     version, meta = vrm_meta(got[0]) if got else ("", {})
     title, author = vrm_title(p) if got else ("", "")
@@ -316,7 +345,10 @@ def list_avatars(web: Path, state: Path | None = None) -> list[dict]:
         if folder is None or not folder.is_dir():
             continue
         for p in sorted(folder.glob("*")):
-            if p.suffix.lower() not in (".vrm", ".glb") or p.name.startswith((".", "_")) or not p.is_file():
+            kinds = (".vrm", ".glb", ORB) if not added else (".vrm", ".glb")
+            if p.suffix.lower() not in kinds or p.name.startswith((".", "_")) or not p.is_file():
+                continue
+            if p.suffix.lower() == ORB and orb_preset(p) is None:
                 continue
             out.append(_avatar(prefix + p.name, p, added))
     return out
@@ -330,9 +362,12 @@ def avatar_path(web: Path, state: Path | None, url: str) -> Path | None:
         root, name = added_dir(state), url[len(USER):]
     else:
         return None
-    if not name or "/" in name or "\\" in name or name.startswith(".") or Path(name).suffix.lower() not in (".vrm", ".glb"):
+    kinds = (".vrm", ".glb", ORB) if url.startswith("models/") else (".vrm", ".glb")
+    if not name or "/" in name or "\\" in name or name.startswith(".") or Path(name).suffix.lower() not in kinds:
         return None
     p = root / name
+    if p.suffix.lower() == ORB and p.is_file() and orb_preset(p) is None:
+        return None
     return p if p.is_file() else None
 
 
