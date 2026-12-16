@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MOVES = WEB / "moves"
 FPS = 30
 KNEE_RADIUS = 0.055
-LOOPS = ("idle", "talk", "crouch", "fold-arms")
+LOOPS = ("idle", "talk")
+FINGER = re.compile(r"Thumb|Index|Middle|Ring|Little")
 KEYED = ("wave", "raise-arms", "turn-around", "blow-kiss", "nod", "spell")
 
 PARENT = {
@@ -307,8 +308,23 @@ def test_the_kiss_touches_her_lips_then_goes_out_low_with_the_palm_up():
     assert max(x["up"] for x, _ in after) < 0.2, "the hand rises above her face after the kiss"
 
 
-def test_she_kneels_upright_with_her_head_up():
-    m = move("kneel")
+@pytest.mark.parametrize("name", sorted(set(ALL) - set(LOOPS)))
+def test_one_shot_moves_start_and_end_standing(name):
+    # The page cross-fades into a move in 0.35 s and out in 0.5 s: a move that starts or ends low
+    # drops her to the floor or pops her up in that time.
+    idle_y = move("idle")["frames"][0]["hips"][1] / move("idle")["rest_hips_y"]
+    m = move(name)
+    for where, f in (("starts", m["frames"][0]), ("ends", m["frames"][-1])):
+        y = f["hips"][1] / m["rest_hips_y"]
+        assert abs(y - idle_y) < 0.06, f"{name} {where} {abs(y - idle_y) * 100:.0f}% of her height away from standing"
+        idle = move("idle")["frames"][0]["rot"]
+        worst, bone = max((qangle(f["rot"][b], idle[b]), b) for b in idle if b in f["rot"] and not FINGER.search(b))
+        assert worst < (45 if name == "jump" else 15), f"{name} {where} with {bone} {worst:.0f}° from standing: it snaps in the cross-fade"
+
+
+@pytest.mark.parametrize(("name", "most_lean"), [("kneel", 25), ("crouch", 32)])
+def test_she_stays_upright_with_her_head_up_when_low(name, most_lean):
+    m = move(name)
     stand = m["frames"][0]["hips"][1]
     low = min(f["hips"][1] for f in m["frames"])
     for i, f in enumerate(m["frames"]):
@@ -319,5 +335,5 @@ def test_she_kneels_upright_with_her_head_up():
         lean = math.degrees(math.atan2(torso[2], torso[1]))
         face = qrot(wq["head"], (0, 0, 1))
         down = math.degrees(math.atan2(-face[1], math.hypot(face[0], face[2])))
-        assert lean < 25, f"at {m['times'][i]:.2f} s she hunches {lean:.0f}° over her knee"
-        assert down < 30, f"at {m['times'][i]:.2f} s her head hangs {down:.0f}° down"
+        assert lean < most_lean, f"{name} at {m['times'][i]:.2f} s: she hunches {lean:.0f}° forward"
+        assert down < 30, f"{name} at {m['times'][i]:.2f} s: her head hangs {down:.0f}° down"

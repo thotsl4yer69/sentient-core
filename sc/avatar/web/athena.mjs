@@ -312,16 +312,28 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
   }
   async function useAvatar(url) {
     if (switching || url === modelUrl) return;
-    const a = list.find(x => x.url === url);
-    localStorage.setItem('athena.avatar', url);
-    await postJson('api/avatar', { url }).catch(() => null); // remembered for every screen
+    const a = list.find(x => x.url === url), before = modelUrl;
+    const remember = u => { localStorage.setItem('athena.avatar', u); return postJson('api/avatar', { url: u }).catch(() => null); };
+    await remember(url); // remembered for every screen
     const inPlace = avatar.kind === 'vrm' && /\.vrm$/i.test(url);
-    if (!inPlace || params.get('model')) { location.href = location.pathname; return; } // the lighting differs: reload
+    if (!inPlace || params.get('model')) { // the lighting differs (or ?model= pins one): reload, keeping the other settings
+      const keep = new URLSearchParams(location.search); keep.delete('model');
+      location.href = location.pathname + (keep.size ? `?${keep}` : '');
+      return;
+    }
     switching = true;
     speaker.stop();
     modelUrl = url; paint();
     say(`Loading ${a?.name || 'avatar'}… ${a && a.mb > 15 ? 'big ones take a few minutes the first time over the Orin\'s WiFi.' : ''}`);
-    try { await avatar.swap(url); avatar.setView(view); say(''); } catch (e) { say(`${a?.name || 'That avatar'} didn't load: ${e.message || e}`); }
+    try {
+      await avatar.swap(url); avatar.setView(view); say('');
+    } catch (e) {
+      // put the one that worked back, so the screen isn't left empty and the next load isn't broken
+      const back = before && before !== url && /\.vrm$/i.test(before) ? before : '';
+      modelUrl = back; paint();
+      say(`${a?.name || 'That avatar'} didn't load (${e.message || e}).${back ? ' Putting the last one back.' : ''}`);
+      if (back) { await remember(back); await avatar.swap(back).then(() => avatar.setView(view)).catch(() => null); }
+    }
     switching = false;
   }
   async function removeAvatar(a) {

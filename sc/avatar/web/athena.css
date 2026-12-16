@@ -128,9 +128,12 @@ button{cursor:pointer}
   .wordmark{font-size:17px}
   .chip{font-size:11px;padding:4px 8px}
   #chip-orin{display:none}
-  .stage-controls{left:12px;bottom:10px}
-  .stage-controls button{padding:6px 10px;font-size:12px}
+  .stage-controls{left:12px;bottom:10px;gap:6px;max-width:calc(100% - 24px);flex-wrap:wrap}
+  .stage-controls button{padding:6px 9px;font-size:12px}
   #moves-menu{left:12px;bottom:52px;grid-template-columns:repeat(3,auto)}
+  #avatar-panel{left:12px;bottom:52px;width:calc(100% - 24px);max-height:calc(100% - 64px)}
+  #avatar-grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr))}
+  .av-pic{width:56px;height:56px}
   #side{border-left:none;border-top:1px solid var(--line)}
   #chat{min-height:52dvh;padding:14px 14px 10px}
   #messages{max-height:none}

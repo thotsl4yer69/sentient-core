@@ -222,22 +222,33 @@ export class Avatar {
 
   async loadMove(name) {
     if (this.moves[name]) return this.moves[name];
+    const vrm = this.vrm;
     const loader = new GLTFLoader();
     loader.register(p => new VRMAnimationLoaderPlugin(p));
     const gltf = await new Promise((resolve, reject) => loader.load(`moves/${encodeURIComponent(name)}.vrma`, resolve, undefined, reject));
     const anim = gltf.userData.vrmAnimations?.[0];
     if (!anim) throw new Error(`${name}.vrma has no VRM animation`);
-    const clip = createVRMAnimationClip(anim, this.vrm);
+    // the avatar was swapped while the file came in: this clip would drive the wrong skeleton
+    if (!vrm || this.vrm !== vrm) throw new Error('avatar changed');
+    const clip = createVRMAnimationClip(anim, vrm);
     clip.name = name;
     this.moves[name] = clip;
     return clip;
   }
 
-  /** Play a one-shot move (a .vrma in moves/), then go back to idle. Resolves when it starts. */
+  /** Play a one-shot move (a .vrma in moves/), then go back to idle. Resolves when it starts.
+   *  If the avatar is swapped while the move's file loads, it plays on the new one instead. */
   async play(name) {
     if (this.kind !== 'vrm') return false;
-    await this.ready;
-    const clip = await this.loadMove(name);
+    let clip;
+    for (let tries = 0; ; tries++) {
+      await this.ready;
+      const vrm = this.vrm;
+      try { clip = await this.loadMove(name); } catch (e) { if (this.vrm === vrm || tries > 2) throw e; }
+      if (clip && this.loaded && this.vrm === vrm) break;
+      clip = null;
+      if (tries > 2) return false;
+    }
     const action = this.mixer.clipAction(clip);
     action.reset();
     action.setLoop(THREE.LoopOnce, 1);
