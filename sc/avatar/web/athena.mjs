@@ -1,6 +1,7 @@
 // ATHENA screen: Cortana chat (sc-core), spoken replies with lip sync, model picker, Orin apps.
 import { Avatar, Speaker } from './avatar.mjs';
 import { licence, lighten, postJson, readGlb, upload } from './avatars.mjs';
+import { isOrb, ORB_COLOR_KEY, ORB_COLORS, OrbStage } from './orb-stage.mjs';
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -20,10 +21,12 @@ const [avatarList, moveList] = await Promise.all([
 const known = avatarList.avatars.map(a => a.url);
 let modelUrl = params.get('model') || (avatarList.can_add ? avatarList.default : localStorage.getItem('athena.avatar'));
 if (!modelUrl || (known.length && !known.includes(modelUrl))) modelUrl = avatarList.default;
-const avatar = new Avatar($('avatar'), {
-  model: modelUrl, view,
-  onstatus: s => { $('loading').textContent = s; },
-});
+const onstatus = s => { $('loading').textContent = s; };
+// A .orb preset is the 2D fairy orb: no 3D model, so the WebGL canvas and the framing button go.
+const avatar = isOrb(modelUrl)
+  ? new OrbStage($('stage'), { model: modelUrl, color: localStorage.getItem(ORB_COLOR_KEY), onstatus })
+  : new Avatar($('avatar'), { model: modelUrl, view, onstatus });
+if (avatar.kind === 'orb') { $('avatar').style.display = 'none'; $('view').hidden = true; }
 const speaker = new Speaker(avatar, {
   speechUrl: 'api/speech',
   onstate: s => { if (s === 'speaking') setState('speaking'); else if (!busy) setState('ready'); },
@@ -156,7 +159,7 @@ async function send(text) {
   bubble('user', text);
   history.push({ role: 'user', content: text });
   save();
-  const found = findMove(text);
+  const found = avatar.kind === 'vrm' ? findMove(text) : null; // only the 3D body has moves
   if (found?.move) doMove(found.move);
   const note = screenNote(found);
   setState('thinking');
@@ -286,10 +289,12 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
     pick.title = [a.name, a.author && `by ${a.author}`, a.licence].filter(Boolean).join(' · ');
     const pic = document.createElement(a.thumb ? 'img' : 'span');
     pic.className = 'av-pic';
-    if (a.thumb) { pic.src = `api/avatar-thumb?url=${encodeURIComponent(a.url)}`; pic.alt = ''; pic.loading = 'lazy'; } else pic.textContent = a.name.slice(0, 1);
+    if (a.thumb) { pic.src = `api/avatar-thumb?url=${encodeURIComponent(a.url)}`; pic.alt = ''; pic.loading = 'lazy'; }
+    else if (a.kind === 'orb') { pic.classList.add('orb'); pic.style.setProperty('--glow', a.orb?.glow || '#6fcbff'); }
+    else pic.textContent = a.name.slice(0, 1);
     const name = document.createElement('b'); name.textContent = a.name;
     const small = document.createElement('small');
-    small.textContent = `${a.mb} MB${a.added ? ' · added' : ''}${a.url === modelUrl ? ' · on screen' : ''}`;
+    small.textContent = `${a.kind === 'orb' ? '2D light' : `${a.mb} MB`}${a.added ? ' · added' : ''}${a.url === modelUrl ? ' · on screen' : ''}`;
     pick.append(pic, name, small);
     pick.onclick = () => useAvatar(a.url);
     el.append(pick);
@@ -301,9 +306,24 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
     }
     return el;
   }
+  // colours for the orb on this screen (a new orb pick goes back to that orb's own colour)
+  function paintColors() {
+    const row = $('orb-colors');
+    row.hidden = avatar.kind !== 'orb';
+    if (row.hidden) return;
+    row.replaceChildren(...Object.entries(ORB_COLORS).map(([id, c]) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.title = c.name; b.setAttribute('aria-label', `${c.name} light`);
+      b.setAttribute('aria-pressed', String(avatar.color === id));
+      b.style.setProperty('--glow', c.glow);
+      b.onclick = () => { avatar.setColor(id); localStorage.setItem(ORB_COLOR_KEY, id); paintColors(); };
+      return b;
+    }));
+  }
   function paint() {
     grid.replaceChildren(...list.map(card));
     $('avatar-add').hidden = !canAdd;
+    paintColors();
   }
   async function refresh() {
     const j = await getJson('api/avatars', null);
@@ -315,7 +335,8 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
     const a = list.find(x => x.url === url), before = modelUrl;
     const remember = u => { localStorage.setItem('athena.avatar', u); return postJson('api/avatar', { url: u }).catch(() => null); };
     await remember(url); // remembered for every screen
-    const inPlace = avatar.kind === 'vrm' && /\.vrm$/i.test(url);
+    const sameKind = u => (avatar.kind === 'orb' ? isOrb(u) : avatar.kind === 'vrm' && /\.vrm$/i.test(u));
+    const inPlace = sameKind(url);
     if (!inPlace || params.get('model')) { // the lighting differs (or ?model= pins one): reload, keeping the other settings
       const keep = new URLSearchParams(location.search); keep.delete('model');
       location.href = location.pathname + (keep.size ? `?${keep}` : '');
@@ -323,13 +344,14 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
     }
     switching = true;
     speaker.stop();
+    if (avatar.kind === 'orb') { localStorage.removeItem(ORB_COLOR_KEY); avatar.colorOverride = null; }
     modelUrl = url; paint();
     say(`Loading ${a?.name || 'avatar'}… ${a && a.mb > 15 ? 'big ones take a few minutes the first time over the Orin\'s WiFi.' : ''}`);
     try {
       await avatar.swap(url); avatar.setView(view); say('');
     } catch (e) {
       // put the one that worked back, so the screen isn't left empty and the next load isn't broken
-      const back = before && before !== url && /\.vrm$/i.test(before) ? before : '';
+      const back = before && before !== url && sameKind(before) ? before : '';
       modelUrl = back; paint();
       say(`${a?.name || 'That avatar'} didn't load (${e.message || e}).${back ? ' Putting the last one back.' : ''}`);
       if (back) { await remember(back); await avatar.swap(back).then(() => avatar.setView(view)).catch(() => null); }
