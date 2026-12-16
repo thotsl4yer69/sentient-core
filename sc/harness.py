@@ -459,8 +459,9 @@ _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
     "house": "You couldn't read or change the house for this. Say so plainly; never claim a change happened.",
-    "memory": ("Nothing you've been told or saved answers this. Say plainly that you don't know or weren't "
-               "told; don't guess, and don't invent a name, number, date or detail."),
+    "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
+               "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
+               "weren't told; don't guess, and don't invent a name, number, date or detail."),
     "lookup": ("You couldn't look this up offline. Answer only if you're sure from your own knowledge, and say "
                "it's from memory and might be out of date; otherwise say you don't know."),
     "task": "That couldn't be done. Say plainly what didn't happen.",

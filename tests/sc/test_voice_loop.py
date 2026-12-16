@@ -341,7 +341,7 @@ async def test_vad_trigger_mode_answers_every_utterance(models, tts, person, fak
     assert "morning" in loop.records[0].transcript.lower()
 
 
-async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_proc):
+async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_proc, tmp_path):
     # temperature 0: the check is that the remembered fact reaches the model and
     # is used, not how a 0.5B test model rolls its dice.
     url, tok = await asyncio.to_thread(core_proc, real_llm_url, temperature=0.0)
@@ -361,4 +361,6 @@ async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_pro
     assert last.outcome == "ok" and last.reply.strip(), summary
     print(f"\nreal model reply: {last.reply!r}; first audio {last.first_audio_s}s")
     assert last.first_audio_s is not None, f"answered but said nothing: {summary}"
-    assert "biscuit" in last.reply.lower(), summary
+    core_log = (tmp_path / "core.log").read_text(errors="replace").splitlines()
+    trail = [ln[-240:] for ln in core_log if "memory gate" in ln or " kind=voice " in ln or "remember" in ln.lower()]
+    assert "biscuit" in last.reply.lower(), (summary, trail)
