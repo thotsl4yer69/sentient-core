@@ -88,7 +88,8 @@ fi
 # ── rollback ────────────────────────────────────────────────────────────
 rollback() {
   local dir=$1 pkg site
-  [[ -d "$dir" && -f "$dir/manifest" && -d "$dir/code/sc" && -f "$dir/sc.db" ]] || die "no complete backup at $dir"
+  [[ -d "$dir" && -f "$dir/manifest" && -d "$dir/code/sc" ]] || die "no complete backup at $dir"
+  # a run stopped before the purge step has no database copy: the database was never touched then
   say "rolling back from $dir"
   pkg=$(pkg_dir); site=$(dirname "$pkg")
   run systemctl stop sc-core.service
@@ -97,8 +98,12 @@ rollback() {
   run cp -a "$dir/code/sc" "$site/"
   for d in "$dir"/code/sentient_core-*.dist-info; do [[ -d "$d" ]] && run cp -a "$d" "$site/"; done
   [[ -f "$dir/sc-source" ]] && run cp "$dir/sc-source" "$VENV/.sc-source"
-  run rm -f "$DB-wal" "$DB-shm"
-  run install -m 0600 -o sc -g sc "$dir/sc.db" "$DB"
+  if [[ -f "$dir/sc.db" ]]; then
+    run rm -f "$DB-wal" "$DB-shm"
+    run install -m 0600 -o sc -g sc "$dir/sc.db" "$DB"
+  else
+    warn "no database copy in $dir: the purge hadn't run, so the database is left as it is"
+  fi
   [[ -f "$dir/voice.toml" ]] && run install -m 0640 -o root -g sc "$dir/voice.toml" "$ETC/voice.toml"
   run systemctl start sc-core.service
   restart_extras

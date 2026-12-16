@@ -621,3 +621,11 @@ then a final check that ends `RESULT: PASS` or `RESULT: FAIL`:
 
 Any failure rolls everything back, except a failed eval gate: then the purge and avatars stay and the
 harness is switched off with a drop-in (`sc-core.service.d/61-cortana-harness-off.conf`).
+
+The run and `rollback` re-start themselves in their own session, so a dropped SSH connection (a phone
+going to sleep) doesn't stop them: the terminal only watches the log, and Ctrl+C stops the watching.
+Reconnect and `tail -f /mnt/orin-ai/backups/cortana-everything/latest.log` to see where it's up to.
+Stopping the run itself (`kill` on its pid) rolls everything back once the current step ends. A run
+killed hard (power cut, `kill -9`, or the first version of this script losing its session) leaves its
+run folder unfinished: the next run refuses to start until `rollback` has undone it, and `rollback`
+always leaves sc-core running.

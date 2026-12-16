@@ -184,6 +184,19 @@ if [[ $CMD == check ]]; then
   if check_all; then echo "RESULT: PASS"; exit 0; else echo "RESULT: FAIL"; exit 1; fi
 fi
 
+unfinished_run() {  # newest run that neither finished nor was undone
+  local d
+  for d in $(ls -1d "$BACKUPS"/2*/ 2>/dev/null | sort -r); do
+    d=${d%/}
+    [[ -f $d/manifest && ! -f $d/rolled-back ]] || continue
+    [[ -f $d/finished ]] && return 0
+    # runs from before these markers: finished if their log reached a result
+    grep -Eq '^RESULT: (PASS|FAIL)' "$d/deploy.log" 2>/dev/null && return 0
+    echo "$d"; return 0
+  done
+  return 0
+}
+
 # ── rollback ────────────────────────────────────────────────────────────
 rollback_run() {
   local dir=$1 d
@@ -203,14 +216,41 @@ rollback_run() {
     systemctl restart sc-core.service || true
   fi
   [[ -f $dir/library.created ]] && rmdir "$(cat "$dir/library.created")" 2>/dev/null || true
+  systemctl is-active -q sc-core.service || systemctl start sc-core.service || warn "couldn't start sc-core"
+  touch "$dir/rolled-back"
   say "rolled back. Cortana is as she was before $(sed -n 's/^stamp=//p' "$dir/manifest")"
 }
 
 if [[ $CMD == rollback ]]; then
-  dir=${ARG:-$(ls -1d "$BACKUPS"/*/ 2>/dev/null | tail -1)}
-  [[ -n $dir ]] || die "no runs in $BACKUPS"
-  rollback_run "${dir%/}"
+  if [[ -z $ARG ]]; then  # the newest run not already undone
+    for d in $(ls -1d "$BACKUPS"/2*/ 2>/dev/null | sort -r); do
+      [[ -f ${d%/}/rolled-back ]] || { ARG=${d%/}; break; }
+    done
+  fi
+  [[ -n $ARG ]] || die "nothing to undo in $BACKUPS"
+  rollback_run "${ARG%/}"
+  if prev=$(unfinished_run) && [[ -n $prev ]]; then
+    warn "an earlier run didn't finish either ($prev): run rollback once more to undo it too"
+  fi
   exit 0
+fi
+
+# ── keep going if the connection drops ──────────────────────────────────
+# A run stops sc-core for a while; if the SSH session that started it dies, bash gets SIGHUP and the
+# run would die with Cortana stopped. So install and rollback re-start themselves in their own session
+# (setsid, no terminal) and this terminal only watches the log. Ctrl+C or a dropped connection stops
+# the watching, not the run. Reconnect and run: tail -f LOG
+if [[ $CMD != check && $DRY == 0 && -z ${SC_EVERYTHING_DETACHED:-} ]]; then
+  install -d -m 0700 "$BACKUPS"
+  LOG=$BACKUPS/$CMD-$(date +%Y%m%d-%H%M%S).log
+  : > "$LOG"
+  SC_EVERYTHING_DETACHED=1 setsid nohup bash "$0" "$@" > "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  ln -sfn "$LOG" "$BACKUPS/latest.log"
+  say "running in the background (pid $pid): a dropped connection won't stop it"
+  say "watching $LOG (Ctrl+C stops watching only; to watch again: tail -f $BACKUPS/latest.log)"
+  tail --pid="$pid" -n +1 -f "$LOG" || true
+  wait "$pid" 2>/dev/null && exit 0 || exit $?
 fi
 
 # ── install ─────────────────────────────────────────────────────────────
@@ -220,6 +260,10 @@ llm_up || die "the model server at $(llm_url) isn't answering: start sc-llm (sud
 free_kb=$(df -Pk "$NVME" | awk 'NR==2 {print $4}')
 (( free_kb > 2000000 )) || die "less than 2 GB free on $NVME"
 discover_library
+if prev=$(unfinished_run) && [[ -n $prev ]]; then
+  if (( DRY )); then warn "an earlier run didn't finish ($prev): the real run will ask you to undo it first"
+  else die "an earlier run didn't finish ($prev), so Cortana may be half updated. Undo it first: sudo bash $0 rollback"; fi
+fi
 
 if (( DRY )); then
   say "dry run: nothing below is executed"
@@ -245,6 +289,7 @@ exec > >(tee -a "$RUN/deploy.log") 2>&1
 say "run folder: $RUN"
 
 fail_all() {
+  trap - HUP INT TERM
   warn "$1"
   warn "rolling back everything"
   rollback_run "$RUN" || warn "rollback hit a problem: backups are in $RUN"
@@ -253,9 +298,12 @@ fail_all() {
   exit 1
 }
 
+trap 'fail_all "the run was stopped by a signal"' HUP INT TERM
+
 say "1/5 memory purge + new code"
 if ! SC_PURGE_BACKUPS="$RUN/purge" bash "$PURGE"; then
   # cortana-purge.sh rolls itself back when it fails
+  touch "$RUN/rolled-back"
   echo "RESULT: FAIL (memory purge or code install; it rolled itself back). Log: $RUN/deploy.log"
   exit 1
 fi
@@ -318,6 +366,7 @@ echo
 say "final check"
 if check_all; then
   echo
+  touch "$RUN/finished"
   echo "RESULT: PASS. Eval gate $EVAL. Report: $RUN/eval-report.json"
   echo "Undo all of it: sudo bash $0 rollback"
   echo "Now press New chat on the ATHENA screen and say hello."
@@ -325,6 +374,7 @@ if check_all; then
 fi
 if [[ -f $DROP_OFF ]] && body=$(health_json) && [[ $(health_get "$body" db) == ok ]] \
    && bash "$PURGE" check >/dev/null 2>&1; then
+  touch "$RUN/finished"
   echo
   echo "RESULT: FAIL (eval gate $EVAL). The purge and avatars are in and working; the new harness is"
   echo "switched off so she answers the old way. Eval output: $RUN/eval.log"
