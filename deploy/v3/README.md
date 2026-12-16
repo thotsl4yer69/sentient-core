@@ -579,3 +579,45 @@ their words from every store: chat log, memories, facts, her notes, lessons, dia
 It also stops facts going into greetings (the full list only when Jack asks about himself; other facts
 by relevance), and makes ATHENA's New chat start fresh instead of replaying sc-core's last half hour.
 `sudo bash deploy/v3/cortana-purge.sh check` exits 0 only when nothing is left.
+
+## 22. Cortana's harness: tools, checks, skills, timers, notes, offline library (`agent`, `work`)
+
+The model is the same; what's around it is new (`sc/harness.py`, `sc/tools.py`, `sc/workspace.py`,
+`sc/knowledge.py`, `sc/jobs.py`, `sc/context.py`):
+
+* **Rules first, model second.** Clock, dates, sums, conversions, timers, notes, house state and memory
+  lookups are answered by plain code when the question is clear (no model call). Otherwise a short
+  plan/act loop runs: each step is JSON forced by a grammar (`response_format` json_schema), one tool
+  per step, with step and time limits per kind (voice 2 steps/10 s, chat 4/45 s, background 6/140 s).
+* **Tools:** `clock`, `calc` (safe, no eval), `convert`, `house_state`, `house_do`, `timer`, `note`,
+  `recall`, `lookup`, `later` (hands a question to the idle lane and tells you when it's answered).
+* **Says she doesn't know.** Her reply gets a "What you found just now" block; anything that failed
+  or found nothing tells her to say so rather than guess, and figures in her reply are checked
+  against what the tools returned (logged when they differ).
+* **Skills:** when a multi-step answer works, the idle lane writes it down as a skill and reuses it for
+  similar questions; skills that keep failing retire themselves. `GET /v1/work` lists them,
+  `POST /v1/work/skills/{id}/forget` drops one.
+* **Timers and notes** are per person, ring through MQTT `sc/cortana/notice` (the "Cortana notice"
+  automation speaks them), and survive restarts.
+* **Context:** the prompt is fitted to `llm_ctx` (4096), dropping the least useful parts first; long
+  talks get a running summary.
+* **Offline library:** text files (.md .txt .html .pdf ...) in `knowledge_dirs`, ZIM files in
+  `knowledge_zims` (needs `pip install libzim`), or a running kiwix-serve at `kiwix_url`. Whatever
+  exists is used; nothing is downloaded. Drop your own notes and manuals into `/mnt/orin-ai/library`.
+
+New tables only (notes, timers, skills, jobs, summaries), so rolling back to the old code still opens
+the database. `python -m sc.evals --gate` runs 40 tasks the old way and with the harness against the
+loaded model and fails if the harness scores under 75 %, is slower than 12 s for half the voice
+questions, or does worse than the old way.
+
+**One run for everything (16 Dec):** `deploy/v3/cortana-everything.sh` does the memory purge and new
+code (cortana-purge.sh), the ATHENA avatars (athena-update.sh), the library drop-in, the eval gate,
+then a final check that ends `RESULT: PASS` or `RESULT: FAIL`:
+
+    cd /mnt/orin-ai/sentient-core && git fetch && git checkout cortana-learns && git pull
+    sudo bash deploy/v3/cortana-everything.sh --dry-run
+    sudo bash deploy/v3/cortana-everything.sh
+    sudo bash deploy/v3/cortana-everything.sh rollback     # undo all of it
+
+Any failure rolls everything back, except a failed eval gate: then the purge and avatars stay and the
+harness is switched off with a drop-in (`sc-core.service.d/61-cortana-harness-off.conf`).
