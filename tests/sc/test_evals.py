@@ -39,7 +39,9 @@ async def model():
                               else {"answer": "done"})
         else:
             system = body["messages"][0]["content"]
-            found = system.split("## What you found just now", 1)[-1][:300] if "What you found" in system else ""
+            found = system.split("## What you found just now", 1)[-1][:300] if "## What you found just now" in system else ""
+            if not found and "## Things you remember" in system:   # answered from memory, no search block
+                found = system.rsplit("## Things you remember", 1)[-1][:300]
             # Says it doesn't know only when the prompt tells it nothing stored answers: that's the
             # memory gate working, not the stand-in being cautious.
             if "Nothing saved answers this" in system or "Nothing you've been told or saved answers this" in system:

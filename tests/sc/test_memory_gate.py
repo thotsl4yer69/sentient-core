@@ -283,11 +283,10 @@ def test_plain_and_curly_abstention():
     assert abstained("I wasn’t told that.")
 
 
-async def test_notes_miss_is_overridden_when_she_remembers(tmp_path, fake_llm, monkeypatch):
-    # The harness's notes search can miss while the turn's own memories hold the answer; the reply prompt
-    # must then point her at what she remembers instead of saying "found nothing".
+async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_llm, monkeypatch):
+    # When the turn's own memories answer a personal question, the notes search adds nothing but noise,
+    # and a miss ("found nothing") talked the small CI model out of the answer.
     from sc import harness
-    from sc.harness import _COULDNT, KNOWN_ELSEWHERE
 
     brain, store = _brain(tmp_path, fake_llm.url)
 
@@ -304,8 +303,10 @@ async def test_notes_miss_is_overridden_when_she_remembers(tmp_path, fake_llm, m
     brain.harness = NotesMiss()
     s = store.open_session(["jack"], idle_s=60, now=1000.0)
     store.remember(s, "jack", "My dog is called Pepper", now=1000.0)
-    monkeypatch.setattr(harness, "found_block", lambda run: "## What you found just now\n" + _COULDNT["memory"])
+    monkeypatch.setattr(harness, "found_block", lambda run: "## What you found just now\nNOTES-MISSED")
     await _say(brain, "what's my dog called?")
     system = fake_llm.requests[-1]["messages"][0]["content"]
-    assert KNOWN_ELSEWHERE in system and _COULDNT["memory"] not in system and "Pepper" in system
+    assert "NOTES-MISSED" not in system and "Pepper" in system
+    await _say(brain, "what's my mum's name?")          # not remembered: the search result stays
+    assert "NOTES-MISSED" in fake_llm.requests[-1]["messages"][0]["content"]
     store.close()
