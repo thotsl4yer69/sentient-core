@@ -12,8 +12,8 @@ test scripts all survived. This works by the facts' own words instead, everywher
 * /etc/sc/voice.toml: "Biscuit" taken out of the speech-to-text hint;
 * /opt/sc/personality/*.md: only reported (it's her personality; not edited).
 
-Words that might be real for Jack (Sarah, Blue Mountains, Jaguar) are never removed; --check lists
-where they appear so he can decide.
+Sarah, the Blue Mountains/Moss Vale trip and fuse 12 for the fuel pump were made up as well (Jack, 16 Dec)
+and go too. "I drive a 2004 Jaguar X-Type" is true and stays: nothing matches it.
 
     sudo /opt/sc/venv/bin/python tools/sc_mind_purge.py              # list what would go, change nothing
     sudo /opt/sc/venv/bin/python tools/sc_mind_purge.py --apply      # back up, then purge
@@ -45,11 +45,16 @@ TEST_TERMS = [
     r"night shifts? on thursdays?", r"cat (called |named )?pixel\b", r"pixel only eats", r"visit iceland",
     r"dave in eaglehawk", r"mechanic is (called )?dave", r"\bf81\b", r"keeping a jetson cool",
     r"witty about mondays", r"\bquick test\b", r"i'?m testing you",
+    # Jack, 16 Dec: these were made up too (they used to be listed as "possibly real").
+    r"\bsarah\b", r"blue mountains", r"moss vale", r"\bfuse (?:number |no\.? ?|#)?12\b",
+    r"\bfuse\b[^.\n]{0,40}\bfuel pump\b", r"\bfuel pump\b[^.\n]{0,40}\bfuse\b",
 ]
-# Possibly real: shown by --check, never removed.
-ASK_TERMS = [r"\bsarah\b", r"blue mountains", r"\bjaguar\b"]
+# Possibly real: shown by --check, never removed. Jack confirmed "I drive a 2004 Jaguar X-Type" is true,
+# so nothing is left to ask about; the list stays for the next unsure word.
+ASK_TERMS: list[str] = []
 
-ROW_TABLES = ("memories", "facts", "lessons", "episodes")   # a matching row is deleted whole; other tables are only listed
+ROW_TABLES = ("memories", "facts", "lessons", "episodes", "talk_summaries", "notes")
+FTS = {"episodes": "episodes_fts", "notes": "notes_fts"}   # row table -> its search index (same rowid)   # a matching row is deleted whole; other tables are only listed
 
 
 def rx(terms: list[str]) -> re.Pattern:
@@ -78,10 +83,15 @@ def find(db: sqlite3.Connection, pat: re.Pattern) -> dict[str, list[tuple]]:
                 if isinstance(val, str) and pat.search(val):
                     hits.setdefault(table, []).append((row[0], col, val))
                     break
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='episodes_fts'").fetchone():
-        for rowid, val in db.execute("SELECT rowid, summary FROM episodes_fts"):
-            if isinstance(val, str) and pat.search(val):
-                hits.setdefault("episodes_fts", []).append((rowid, "summary", val))
+    for fts in FTS.values():   # search indexes: recall reads these too
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (fts,)).fetchone():
+            continue
+        cols = [r[1] for r in db.execute(f'PRAGMA table_info("{fts}")')]
+        for row in db.execute(f'SELECT rowid, {", ".join(cols)} FROM "{fts}"'):
+            for col, val in zip(cols, row[1:]):
+                if isinstance(val, str) and pat.search(val):
+                    hits.setdefault(fts, []).append((row[0], col, val))
+                    break
     return hits
 
 
@@ -119,10 +129,10 @@ def purge(db: sqlite3.Connection, pat: re.Pattern, now: float) -> dict[str, list
                 db.execute("UPDATE core_blocks SET text=? WHERE rowid=?", (keep, rowid))
                 changed.append({"rowid": rowid, "before": text, "after": keep})
             removed["core_blocks"] = changed
-        elif table == "episodes_fts":
+        elif table in FTS.values():
             for rowid, _, _ in rows:
-                db.execute("DELETE FROM episodes_fts WHERE rowid=?", (rowid,))
-            removed["episodes_fts"] = [r[0] for r in rows]
+                db.execute(f'DELETE FROM "{table}" WHERE rowid=?', (rowid,))
+            removed[table] = [r[0] for r in rows]
         elif table in ROW_TABLES:
             cols = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")') if r[1] != "embedding"]
             sel = ", ".join(f'"{c}"' for c in cols)
@@ -132,8 +142,9 @@ def purge(db: sqlite3.Connection, pat: re.Pattern, now: float) -> dict[str, list
                 if row is not None:
                     gone.append(dict(zip(cols, row)))
                     db.execute(f'DELETE FROM "{table}" WHERE rowid=?', (rowid,))
-                    if table == "episodes":
-                        db.execute("DELETE FROM episodes_fts WHERE rowid=?", (rowid,))
+                    fts = FTS.get(table)
+                    if fts and db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (fts,)).fetchone():
+                        db.execute(f'DELETE FROM "{fts}" WHERE rowid=?', (rowid,))
             removed[table] = gone
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone():
         n = db.execute("UPDATE sessions SET last_active = MIN(last_active, ?) WHERE last_active > ?",
@@ -213,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.db.is_file():
         print(f"no database at {args.db}", file=sys.stderr)
         return 2
-    test, ask = rx(TEST_TERMS), rx(ASK_TERMS)
+    test = rx(TEST_TERMS)
+    ask = rx(ASK_TERMS) if ASK_TERMS else None
     now = time.time()
     persona = sorted(args.personality.glob("*.md")) if args.personality.is_dir() else []
 
@@ -221,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
         hits = find(db, test)
         live = open_sessions(db, now)
-        maybe = find(db, ask)
+        maybe = find(db, ask) if ask else {}
         db.close()
         voice = scan_files([args.voice_toml], rx([r"\bbiscuit\b"]))
         files = scan_files(persona, test)
@@ -234,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             print("  " + f)
         print(f"open sessions that would replay old turns: {live}")
         if maybe:
-            print("possibly real, NOT removed (Sarah, Blue Mountains, Jaguar); check these are true:")
+            print("possibly real, NOT removed; check these are true:")
             print("\n".join(summary(maybe)))
         print("RESULT:", "CLEAN" if left == 0 else f"{left} still there")
         return 0 if left == 0 else 1

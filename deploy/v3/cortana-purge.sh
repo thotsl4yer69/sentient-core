@@ -118,6 +118,36 @@ if [[ $CMD == rollback ]]; then
 fi
 
 # ── install ─────────────────────────────────────────────────────────────
+# Run on its own when started by hand: a dropped SSH session can't stop it halfway. cortana-everything.sh
+# runs this as one of its steps and sets SC_PURGE_FROM_DEPLOY=1, so that run stays in charge.
+deploy_running() {  # a cortana-everything.sh install or rollback (not a check or dry run) is going
+  pgrep -fa 'cortana-everything\.sh' 2>/dev/null | grep -v -e ' check' -e '--dry-run' | grep -q .
+}
+if (( ! DRY )) && [[ ${SC_PURGE_FROM_DEPLOY:-0} != 1 && -z ${SC_PURGE_DETACHED:-} ]]; then
+  install -d -m 0700 "$BACKUPS"
+  LOG=$BACKUPS/$CMD-$(date +%Y%m%d-%H%M%S).log
+  SC_PURGE_DETACHED=1 setsid nohup bash "$0" "$@" > "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  ln -sfn "$LOG" "$BACKUPS/latest.log"
+  say "running on its own now, so a dropped connection won't stop it; log: $LOG"
+  say "if you get cut off, see where it's up to with: tail -f $BACKUPS/latest.log"
+  tail --pid="$pid" -n +1 -f "$LOG" 2>/dev/null || true
+  wait "$pid" 2>/dev/null; exit $?
+fi
+if [[ ${SC_PURGE_FROM_DEPLOY:-0} != 1 ]]; then
+  if (( DRY )); then
+    deploy_running && warn "cortana-everything.sh is still running: the real purge will wait for it to finish"
+  else
+    waited=0
+    while deploy_running; do
+      (( waited % 60 == 0 )) && say "cortana-everything.sh is still running; waiting for it to finish (${waited}s so far)"
+      (( waited >= ${SC_PURGE_WAIT_S:-5400} )) && die "cortana-everything.sh is still running after ${waited}s; nothing changed. Run this again once it ends."
+      sleep 10; waited=$(( waited + 10 ))
+    done
+    (( waited )) && say "cortana-everything.sh has finished; going ahead"
+  fi
+fi
+
 SRC_ID=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
 say "purge from $REPO ($SRC_ID)"
 if (( DRY )); then

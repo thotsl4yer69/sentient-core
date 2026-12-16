@@ -215,7 +215,7 @@ rollback_run() {
   systemctl daemon-reload
   if [[ -f $dir/knowledge.created ]]; then rm -f "$(cat "$dir/knowledge.created")"{,-wal,-shm}; fi
   if [[ -d $dir/purge ]] && d=$(ls -1d "$dir"/purge/*/ 2>/dev/null | tail -1) && [[ -n $d ]]; then
-    SC_PURGE_BACKUPS="$dir/purge" bash "$PURGE" rollback "${d%/}" || warn "code/database rollback hit a problem ($d)"
+    SC_PURGE_FROM_DEPLOY=1 SC_PURGE_BACKUPS="$dir/purge" bash "$PURGE" rollback "${d%/}" || warn "code/database rollback hit a problem ($d)"
   else
     systemctl restart sc-core.service || true
   fi
@@ -272,7 +272,7 @@ fi
 if (( DRY )); then
   say "dry run: nothing below is executed"
   say "1/5 memory purge + new code:"
-  SC_PURGE_BACKUPS="$BACKUPS/<time>/purge" bash "$PURGE" --dry-run | sed 's/^/      /'
+  SC_PURGE_FROM_DEPLOY=1 SC_PURGE_BACKUPS="$BACKUPS/<time>/purge" bash "$PURGE" --dry-run | sed 's/^/      /'
   say "2/5 ATHENA page:"
   if avatar_installed; then SC_ATHENA_BACKUPS="$BACKUPS/<time>/athena" bash "$ATHENA" --dry-run | sed 's/^/      /'
   else warn "sc-avatar isn't installed, this part would be skipped"; fi
@@ -310,7 +310,7 @@ fail_all() {
 trap 'fail_all "the run was stopped by a signal"' HUP INT TERM
 
 say "1/5 memory purge + new code"
-if ! SC_PURGE_BACKUPS="$RUN/purge" bash "$PURGE"; then
+if ! SC_PURGE_FROM_DEPLOY=1 SC_PURGE_BACKUPS="$RUN/purge" bash "$PURGE"; then
   # cortana-purge.sh rolls itself back when it fails
   touch "$RUN/rolled-back"
   echo "RESULT: FAIL (memory purge or code install; it rolled itself back). Log: $RUN/deploy.log"
