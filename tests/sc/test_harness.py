@@ -536,3 +536,13 @@ def test_found_block_clock_and_later_notes():
     run = AgentRun(kinds=["task"])
     run.steps.append(SimpleNamespace(tool="later", args={}, result=ToolResult(True, "Started on it in the background.")))
     assert "get back to them" in found_block(run)
+
+
+def test_found_block_timer_confirmation_names_what_and_when():
+    from types import SimpleNamespace
+
+    from sc.harness import AgentRun, found_block
+    from sc.tools import ToolResult
+    run = AgentRun(kinds=["task"])
+    run.steps.append(SimpleNamespace(tool="timer", args={}, result=ToolResult(True, "Set 'bins' for 7 PM (in 4 hours).")))
+    assert "what it's for and when" in found_block(run)

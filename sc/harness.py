@@ -505,6 +505,8 @@ def found_block(run: AgentRun) -> str | None:
         lines.append("Give the exact figure from the calculation, rounded sensibly; don't redo the maths.")
     if any(st.tool == "clock" and st.result.ok for st in run.steps):
         lines.append("Use the date, weekday and day count from the clock exactly as given; don't count days yourself.")
+    if any(st.tool == "timer" and st.result.ok and st.result.text.startswith("Set ") for st in run.steps):
+        lines.append("Confirm it in a few words: say what it's for and when, as the timer line gives them.")
     if any(st.tool == "later" and st.result.ok for st in run.steps):
         lines.append("You've started on it in the background: say you're on it and will get back to them, and "
                      "don't answer it now.")
