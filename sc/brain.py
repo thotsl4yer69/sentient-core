@@ -162,6 +162,9 @@ class Brain:
                 # The notes search missed, but what she remembers or what was said earlier in this talk
                 # answers it and sits in the prompt: "found nothing" would only talk her out of it.
                 found = None
+        if run is not None:
+            logger.info("harness: kinds=%s ended=%s why=%s steps=%s prompt_note=%s", run.kinds, run.ended, run.why,
+                        [(st.tool, st.result.ok) for st in run.steps], "kept" if found else "none")
         tools = ()
         if self.harness is not None and self.settings.agent:
             tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))
