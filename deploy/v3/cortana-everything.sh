@@ -61,7 +61,9 @@ say()  { printf '\033[1m[cortana]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[cortana] WARNING:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31m[cortana] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || die "run with sudo"
+# SC_DEPLOY_TEST=1 is for tests/unit/test_cortana_everything.py, which runs this with stubbed
+# systemctl/curl in a temp folder as a normal user.
+[[ $EUID -eq 0 || ${SC_DEPLOY_TEST:-0} == 1 ]] || die "run with sudo"
 [[ -x $VENV/bin/python ]] || die "$VENV not found: this isn't a v3 Orin"
 for f in "$PURGE" "$ATHENA" "$REPO/sc/harness.py" "$REPO/sc/evals.py" "$REPO/tools/sc_mind_purge.py"; do
   [[ -f $f ]] || die "$f is missing: git pull the cortana-learns branch first"
@@ -72,7 +74,8 @@ llm_url() {
   (cd / && SC_CONFIG="$ETC/sc.toml" "$VENV/bin/python" -I -c 'from sc.config import load_settings
 print(load_settings().llm_url)' 2>/dev/null) || echo "http://127.0.0.1:18080"
 }
-llm_up() { curl -s --max-time 10 "$(llm_url)/health" | grep -q '"ok"'; }
+# grep reads a here-string, not a pipe: under pipefail, grep -q quitting early can fail the pipeline
+llm_up() { grep -q '"ok"' <<<"$(curl -s --max-time 10 "$(llm_url)/health" || true)"; }
 
 health_json() {  # sc-core's /healthz as JSON (with the chat token, so the full report comes back)
   local url tok=""
@@ -121,7 +124,7 @@ discover_library() {
   if [[ -n ${SC_KIWIX_URL:-} ]]; then LIB_KIWIX=$SC_KIWIX_URL
   else
     for u in http://127.0.0.1:8081 http://127.0.0.1:8090 http://127.0.0.1:8000; do
-      if curl -s --max-time 3 "$u/catalog/v2/root.xml" 2>/dev/null | grep -qi 'opds\|<feed'; then LIB_KIWIX=$u; break; fi
+      if grep -qi 'opds\|<feed' <<<"$(curl -s --max-time 3 "$u/catalog/v2/root.xml" 2>/dev/null || true)"; then LIB_KIWIX=$u; break; fi
     done
   fi
 }
@@ -168,7 +171,8 @@ check_all() {  # prints one line per part; returns 0 only when every required pa
   if avatar_installed; then
     local up=0
     for _ in $(seq 1 15); do
-      if systemctl is-active -q sc-avatar.service && curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$AVATAR_URL/" | grep -q 200
+      if systemctl is-active -q sc-avatar.service \
+         && [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$AVATAR_URL/" || true) == 200 ]]
       then up=1; break; fi
       sleep 2
     done
@@ -258,7 +262,7 @@ SRC_ID=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
 say "deploying $REPO ($SRC_ID): purge, harness, avatars, library, eval gate"
 llm_up || die "the model server at $(llm_url) isn't answering: start sc-llm (sudo systemctl start sc-llm) and run this again"
 free_kb=$(df -Pk "$NVME" | awk 'NR==2 {print $4}')
-(( free_kb > 2000000 )) || die "less than 2 GB free on $NVME"
+(( free_kb > ${SC_MIN_FREE_KB:-2000000} )) || die "less than 2 GB free on $NVME"
 discover_library
 if prev=$(unfinished_run) && [[ -n $prev ]]; then
   if (( DRY )); then warn "an earlier run didn't finish ($prev): the real run will ask you to undo it first"
@@ -288,8 +292,13 @@ printf 'stamp=%s\nfrom=%s\nto=%s\n' "$STAMP" "$(cat "$VENV/.sc-source" 2>/dev/nu
 exec > >(tee -a "$RUN/deploy.log") 2>&1
 say "run folder: $RUN"
 
+EVAL_PID=""
 fail_all() {
   trap - HUP INT TERM
+  if [[ -n $EVAL_PID ]] && kill -0 "$EVAL_PID" 2>/dev/null; then  # stopped mid-eval: end it first
+    kill -TERM "$EVAL_PID" 2>/dev/null || true
+    sleep 2; kill -KILL "$EVAL_PID" 2>/dev/null || true
+  fi
   warn "$1"
   warn "rolling back everything"
   rollback_run "$RUN" || warn "rollback hit a problem: backups are in $RUN"
@@ -338,11 +347,16 @@ if [[ ${SC_EVERYTHING_SKIP_EVAL:-0} == 1 ]]; then
 else
   say "4/5 eval gate: 40 tasks, old way then new harness (this takes a while; sc-core is stopped meanwhile)"
   systemctl stop sc-core.service
+  # In the background with wait: bash holds a trap until a foreground command ends, so a kill during
+  # an hour-long eval would otherwise leave sc-core stopped until the eval finished.
+  (cd / && SC_CONFIG="$ETC/sc.toml" exec timeout "$EVAL_TIMEOUT" "$VENV/bin/python" -I -m sc.evals --gate \
+       --report "$RUN/eval-report.json") > >(tee "$RUN/eval.log") 2>&1 &
+  EVAL_PID=$!
   set +e
-  (cd / && SC_CONFIG="$ETC/sc.toml" timeout "$EVAL_TIMEOUT" "$VENV/bin/python" -I -m sc.evals --gate \
-       --report "$RUN/eval-report.json") 2>&1 | tee "$RUN/eval.log"
-  rc=${PIPESTATUS[0]}
+  wait "$EVAL_PID"
+  rc=$?
   set -e
+  EVAL_PID=""
   case $rc in
     0) EVAL=passed ;;
     1) EVAL=failed ;;
