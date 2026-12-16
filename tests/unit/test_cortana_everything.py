@@ -223,6 +223,20 @@ exec "{sys.executable}" "$@"
         self.assertLess(calls.index("stop sc-core.service"),
                         len(calls) - 1 - calls[::-1].index("start sc-core.service"))
 
+    def test_blackbox_vault_is_never_added_to_the_library(self):
+        nvme = self.root / "nvme"
+        for d in ("blackbox/vault", "BLACKBOX/Vault", "notes"):
+            (nvme / d).mkdir(parents=True)
+        (nvme / "vault-link").symlink_to(nvme / "blackbox" / "vault")
+        r = self._run(SC_LIBRARY_DIRS=f"{nvme / 'vault-link'}:{nvme / 'BLACKBOX' / 'Vault'}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = next(x for x in (self.root / "dropin" / "60-cortana-library.conf").read_text().splitlines()
+                    if "SC_KNOWLEDGE_DIRS" in x)
+        self.assertNotIn("blackbox", line.lower())
+        self.assertIn(str(nvme / "library"), line)
+        self.assertIn(str(nvme / "notes"), line)
+        self.assertIn("BLACKBOX stays separate", r.stderr)
+
     def test_eval_fail_keeps_core_up_with_harness_off(self):
         r = self._run(FAKE_EVAL_MODE="fail")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
