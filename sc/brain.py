@@ -156,6 +156,12 @@ class Brain:
         unknown = None
         if personal_question(text) and forgot is None and note is None:
             unknown = await self._unknown(session, speaker, text, memories, run, history)
+            if unknown is None and found:
+                # The notes search missed but what she remembers, or what was said earlier in this talk,
+                # answers it: don't let "found nothing" talk her out of it (CI 16 Dec: the dog's name).
+                from sc.harness import _COULDNT, KNOWN_ELSEWHERE
+
+                found = found.replace(_COULDNT["memory"], KNOWN_ELSEWHERE)
         tools = ()
         if self.harness is not None and self.settings.agent:
             tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))

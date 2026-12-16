@@ -281,3 +281,31 @@ def test_plain_and_curly_abstention():
     assert plain("don’t") == "don't"
     assert abstained("I don’t know your dentist’s name.")
     assert abstained("I wasn’t told that.")
+
+
+async def test_notes_miss_is_overridden_when_she_remembers(tmp_path, fake_llm, monkeypatch):
+    # The harness's notes search can miss while the turn's own memories hold the answer; the reply prompt
+    # must then point her at what she remembers instead of saying "found nothing".
+    from sc import harness
+    from sc.harness import _COULDNT, KNOWN_ELSEWHERE
+
+    brain, store = _brain(tmp_path, fake_llm.url)
+
+    class NotesMiss:
+        def wanted(self, text):
+            return ["memory"]
+
+        async def run(self, *a):
+            return harness.AgentRun(kinds=["memory"])
+
+        def tool_names(self, *a):
+            return []
+
+    brain.harness = NotesMiss()
+    s = store.open_session(["jack"], idle_s=60, now=1000.0)
+    store.remember(s, "jack", "My dog is called Pepper", now=1000.0)
+    monkeypatch.setattr(harness, "found_block", lambda run: "## What you found just now\n" + _COULDNT["memory"])
+    await _say(brain, "what's my dog called?")
+    system = fake_llm.requests[-1]["messages"][0]["content"]
+    assert KNOWN_ELSEWHERE in system and _COULDNT["memory"] not in system and "Pepper" in system
+    store.close()

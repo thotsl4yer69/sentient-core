@@ -455,6 +455,8 @@ _NEEDS = {
     "lookup": ("lookup",),
     "task": ("timer", "note", "later"),
 }
+KNOWN_ELSEWHERE = ("Your notes search missed, but what you remember or what was said earlier in this conversation "
+                   "answers this: answer from it plainly.")
 _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
