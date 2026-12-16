@@ -154,9 +154,11 @@ wait_up || { say "sc-avatar didn't come back; putting the backup back"; cp -a "$
     install -m 0644 "$BACKUPS/$STAMP/sc-avatar.service" "$UNITDIR/sc-avatar.service"; systemctl daemon-reload
   fi
   systemctl restart sc-avatar.service; die "update rolled back: journalctl -u sc-avatar -n 50"; }
-want=$(sha256sum "$SRC/moves/jump.vrma" | cut -d' ' -f1)
-got=$(served_sha moves/jump.vrma)
-[[ $got == "$want" ]] || die "sc-avatar is up but serves a different jump.vrma (rollback: sudo bash $0 rollback)"
+for f in "$SRC"/moves/*.vrma; do
+  m=moves/$(basename "$f")
+  [[ $(served_sha "$m") == "$(sha256sum "$f" | cut -d' ' -f1)" ]] \
+    || die "sc-avatar is up but serves an old $m (rollback: sudo bash $0 rollback)"
+done
 avatars=$( (cd / && "$VENV/bin/python" -I - "$URL/api/avatars" <<'PY'
 import json, sys, urllib.request
 with urllib.request.urlopen(sys.argv[1], timeout=10) as r:
