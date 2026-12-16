@@ -44,7 +44,27 @@ button{cursor:pointer}
 #moves-menu[hidden]{display:none}
 #moves-menu button{padding:7px 10px;border-radius:9px;border:1px solid var(--line);background:#261b3d;font-size:13px;text-transform:capitalize}
 #moves-menu button:hover{border-color:var(--accent2)}
-#avatars{flex:1;min-width:0;background:#1a1328;border:1px solid var(--line);border-radius:10px;padding:9px}
+#avatar-panel{position:absolute;left:18px;bottom:64px;z-index:3;width:min(420px,calc(100% - 36px));max-height:min(70%,560px);
+  overflow-y:auto;padding:12px;border-radius:14px;background:#1c1430ee;border:1px solid var(--line);backdrop-filter:blur(10px)}
+#avatar-panel[hidden]{display:none}
+#avatar-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
+.av{position:relative}
+.av-pick{width:100%;display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 6px;border-radius:11px;
+  border:1px solid var(--line);background:#261b3d;text-align:center}
+.av-pick:hover{border-color:var(--accent2)}
+.av.on .av-pick{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.av-pic{width:72px;height:72px;border-radius:9px;object-fit:cover;background:#1a1328;display:grid;place-items:center;
+  font-size:28px;font-weight:700;color:var(--muted)}
+.av-pick b{font-size:13px;font-weight:600;line-height:1.2;word-break:break-word}
+.av-pick small{font-size:11px;color:var(--muted)}
+.av-rm{position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;border:1px solid var(--line);
+  background:#1a1328;font-size:11px;line-height:1}
+.av-rm:hover{border-color:var(--bad);color:var(--bad)}
+#avatar-add{margin-top:10px;width:100%;padding:9px;border-radius:10px;border:1px dashed var(--line);background:transparent;font-size:13px}
+#avatar-add:hover{border-color:var(--accent)}
+#avatar-add:disabled{opacity:.5;cursor:wait}
+#avatar-status{margin-top:8px;font-size:12px;color:var(--muted);min-height:1em}
+#avatar-status:empty{display:none}
 #loading{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:var(--muted);font-size:14px;z-index:1}
 #loading:empty{display:none}
 .stage-controls{position:absolute;left:18px;bottom:18px;display:flex;gap:8px;z-index:2}

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# athena-update.sh: put this checkout's ATHENA page (sc/avatar/web: moves, avatar, scripts) on the
-# Orin, with a backup first. Touches only sc-avatar: the page it serves and, when that page is the
-# installed package's, sc/avatar/*.py beside it. sc-core, the models and the database are left alone,
-# and only sc-avatar is restarted.
+# athena-update.sh: put this checkout's ATHENA page (sc/avatar/web: moves, avatars, scripts) on the
+# Orin, with a backup first. Touches only sc-avatar: the page it serves, sc/avatar/*.py beside it
+# when that page is the installed package's, sc-avatar.service when this checkout's differs, and the
+# folder for avatars added from the screen (/mnt/orin-ai/sc-avatar). sc-core, the models and the
+# database are left alone, and only sc-avatar is restarted.
 #
 #   sudo bash deploy/v3/athena-update.sh              back up, copy, restart sc-avatar, check it serves the new moves
 #   sudo bash deploy/v3/athena-update.sh --dry-run    say what it would do, change nothing
@@ -19,15 +20,18 @@ PREFIX=${SC_PREFIX:-/opt/sc}
 VENV=$PREFIX/venv
 BACKUPS=${SC_ATHENA_BACKUPS:-/mnt/orin-ai/backups/athena-update}
 URL=${SC_ATHENA_URL:-http://127.0.0.1:8780}
+UNITDIR=${SC_UNIT_DIR:-/etc/systemd/system}
+STATE=${SC_ATHENA_STATE:-/mnt/orin-ai/sc-avatar}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SRC=$REPO/sc/avatar/web
+UNIT_SRC=$REPO/deploy/v3/units/sc-avatar.service
 
 DRY=0; CMD=update; ARG=""
 for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;;
     update|rollback) CMD=$a ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     /*) ARG=$a ;;
     *) echo "unknown argument: $a (try --help)" >&2; exit 2 ;;
   esac
@@ -85,6 +89,10 @@ if [[ $CMD == rollback ]]; then
   say "putting back $from/web over $WEB"
   run cp -a "$from/web/." "$WEB/"
   [[ -n $PKG && -d $from/py ]] && run cp -a "$from/py/." "$PKG/"
+  if [[ -f $from/sc-avatar.service ]]; then
+    run install -m 0644 "$from/sc-avatar.service" "$UNITDIR/sc-avatar.service"
+    run systemctl daemon-reload
+  fi
   run systemctl restart sc-avatar.service
   (( DRY )) || { wait_up || die "sc-avatar didn't come back: journalctl -u sc-avatar -n 50"; }
   say "done; reload ATHENA in the browser (Ctrl+Shift+R)"
@@ -99,7 +107,8 @@ changed=$( (cd "$SRC" && find . -type f ! -name '.*' -print0 | while IFS= read -
 done)
 if [[ -n $PKG ]]; then for f in "$REPO"/sc/avatar/*.py; do
   cmp -s "$f" "$PKG/${f##*/}" || echo "${f##*/}"
-done; fi)
+done; fi
+if [[ -f $UNIT_SRC ]] && ! cmp -s "$UNIT_SRC" "$UNITDIR/sc-avatar.service"; then echo "sc-avatar.service"; fi)
 if [[ -z $changed ]]; then
   say "nothing has changed: the Orin already has this page"
   exit 0
@@ -113,21 +122,48 @@ if [[ -n $PKG ]]; then
   run mkdir -p "$BACKUPS/$STAMP/py"
   run cp -a "$PKG"/*.py "$BACKUPS/$STAMP/py/"
 fi
-(( DRY )) || say "backup: $BACKUPS/$STAMP/web"
+unit_new=0
+if [[ -f $UNIT_SRC ]] && ! cmp -s "$UNIT_SRC" "$UNITDIR/sc-avatar.service"; then
+  unit_new=1
+  [[ -f $UNITDIR/sc-avatar.service ]] && run cp -a "$UNITDIR/sc-avatar.service" "$BACKUPS/$STAMP/sc-avatar.service"
+fi
+(( DRY )) || say "backup: $BACKUPS/$STAMP"
 run cp -r --no-preserve=mode,ownership "$SRC/." "$WEB/"
 run chmod -R a+rX "$WEB"
 if [[ -n $PKG ]]; then
   run cp --no-preserve=mode,ownership "$REPO"/sc/avatar/*.py "$PKG/"
   run chmod a+r "$PKG"/*.py
 fi
+if [[ -d $(dirname "$STATE") ]]; then
+  [[ -d $STATE ]] || say "making $STATE for avatars added from the screen"
+  run install -d -m 0750 -o sc -g sc "$STATE"
+else
+  say "$(dirname "$STATE") is missing: ATHENA will switch avatars but can't add new ones"
+fi
+if (( unit_new )); then
+  say "installing this checkout's sc-avatar.service (the old one is in the backup)"
+  run install -m 0644 "$UNIT_SRC" "$UNITDIR/sc-avatar.service"
+  run systemctl daemon-reload
+fi
 run systemctl restart sc-avatar.service
 if (( DRY )); then say "dry run: nothing changed"; exit 0; fi
 
 wait_up || { say "sc-avatar didn't come back; putting the backup back"; cp -a "$BACKUPS/$STAMP/web/." "$WEB/"
   [[ -n $PKG ]] && cp -a "$BACKUPS/$STAMP/py/." "$PKG/"
+  if [[ -f $BACKUPS/$STAMP/sc-avatar.service ]]; then
+    install -m 0644 "$BACKUPS/$STAMP/sc-avatar.service" "$UNITDIR/sc-avatar.service"; systemctl daemon-reload
+  fi
   systemctl restart sc-avatar.service; die "update rolled back: journalctl -u sc-avatar -n 50"; }
 want=$(sha256sum "$SRC/moves/jump.vrma" | cut -d' ' -f1)
 got=$(served_sha moves/jump.vrma)
 [[ $got == "$want" ]] || die "sc-avatar is up but serves a different jump.vrma (rollback: sudo bash $0 rollback)"
-say "sc-avatar serves the new moves. Reload ATHENA once with Ctrl+Shift+R (the old moves may be cached)."
+avatars=$( (cd / && "$VENV/bin/python" -I - "$URL/api/avatars" <<'PY'
+import json, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=10) as r:
+    j = json.load(r)
+print(f"{len(j['avatars'])} avatars, adding from the screen {'on' if j.get('can_add') else 'OFF'}")
+PY
+) 2>/dev/null || echo "avatar list not answering")
+say "sc-avatar serves the new moves; $avatars."
+say "Reload ATHENA once with Ctrl+Shift+R (the old page may be cached)."
 say "undo: sudo bash deploy/v3/athena-update.sh rollback"

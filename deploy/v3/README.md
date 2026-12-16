@@ -329,8 +329,19 @@ three.js 0.170 (MIT) and the model are vendored there.
   licence: everyone, modification and redistribution allowed, no credit required), textures halved by
   `tools/vrma/vrm_light.py` (26 MB -> 15 MB, 7.7 MB gzipped). Rendered with three-vrm 3.6.1 (MIT):
   MToon shading, spring-bone hair, eyes on the camera, an idle loop and a talking loop while she
-  speaks. The old ATHENA screen's Athena GLB (CC0) is still in `models/` and can be chosen in the
-  Model drawer (Avatar). Any `.vrm` or `.glb` put in `models/` shows up there.
+  speaks. Also shipped: "Vita" (VRoid Project sample, CC0, 7 MB) and the old ATHENA screen's
+  Athena GLB (CC0). Any `.vrm` or `.glb` put in `models/` is offered too.
+* **Changing avatar:** the 👤 Avatar button on the stage shows every avatar (picture from its VRM
+  metadata, size, licence on hover). Tapping one swaps it in place: the browser frees the old model
+  (meshes, textures, moves) before loading the new one, so only one is ever held, and the 3D model
+  lives in the viewing browser, not in the Orin's RAM. sc-avatar streams big files from disk instead
+  of caching them, so more avatars cost NVMe space, not memory. The choice is kept on the Orin
+  (`/mnt/orin-ai/sc-avatar/choice.json`), so every screen opens with it. **Add avatar (.vrm)** takes
+  a VRM downloaded from VRoid Hub or elsewhere: it is refused unless its licence lets anyone use it as
+  an avatar; when the licence allows edits and the file is over 12 MB, the browser scales textures
+  over 1024 px down first (the Orin's WiFi is slow); it is stored in `/mnt/orin-ai/sc-avatar/avatars`
+  (up to 12, 120 MB each) and can be removed from the same panel. Switching between a VRM and the
+  GLB reloads the page (different lighting).
 * **Moves** (`moves/*.vrma`, VRM Animation): jump, raise arms, kneel, sit, wave, dance, turn around,
   blow a kiss, nod, crouch, fold arms, cast a spell, plus the idle and talking loops. Say or type the
   move ("jump!", "can you kneel?", "turn around"): the page plays it at once and tells Cortana with
