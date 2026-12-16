@@ -14,7 +14,14 @@ Orin's apps. The page is sc/avatar/web/ (three.js and the CC0 Athena model are v
     /api/models       GET / POST {"id"} -> sc-model-picker on loopback (one model loaded at a time;
                          the same picker that serves Home Assistant's select.orin_model)
     /api/apps         GET -> up/down of the Orin's apps (sc.apps probes, cached)
-    /api/avatars      GET -> the models in web/models (.vrm / .glb), named from their VRM metadata
+    /api/avatars      GET -> the avatars: web/models (.vrm / .glb) and the ones added from the screen
+                         (SC_AVATAR_STATE/avatars, served as /user-avatars/...), named from their VRM
+                         metadata, with the one chosen on any screen as "default"
+    /api/avatar       POST {"url"} -> remember the chosen avatar for every screen (SC_AVATAR_STATE)
+    /api/avatar-thumb GET ?url= -> the picture stored in a VRM's metadata (its thumbnail)
+    /api/avatars/upload  POST ?name=<file>.vrm, the file as the body -> added to SC_AVATAR_STATE/avatars
+                         (streamed to disk; refused unless its VRM licence lets anyone use it as an avatar)
+    /api/avatars/remove  POST {"url"} -> delete an avatar added from the screen (never a shipped one)
     /api/moves        GET -> the moves in web/moves (.vrma) and the words that ask for each
                          (moves/moves.json, optional). A file dropped into either folder is
                          offered on the next request: no restart, no rebuild.
@@ -36,6 +43,13 @@ Environment (sc-avatar.service sets these):
                       SC_AVATAR_TLS_KEY (default /etc/sc/tls/server.{crt,key}). Browsers only allow the
                       microphone on HTTPS. Plain HTTP on SC_AVATAR_PORT keeps working.
     SC_AVATAR_CA      the CA certificate offered at /ca.crt (default /etc/sc/tls/ca.crt)
+    SC_AVATAR_STATE   where added avatars and the chosen avatar are kept (default $STATE_DIRECTORY, which
+                      sc-avatar.service's StateDirectory= sets to /var/lib/sc-avatar); unwritable = the
+                      screen can still switch avatars, but not add or remove them or remember the choice
+
+Memory: files over STREAM_OVER (the avatars) are streamed from disk and never held in RAM, so adding
+avatars costs disk, not memory (sc-avatar runs with MemoryMax=250M). The 3D model itself is drawn by
+the browser that shows ATHENA, so only one avatar is ever loaded, on that screen.
 """
 
 from __future__ import annotations
@@ -47,6 +61,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -79,7 +94,13 @@ TYPES = {
 COMPRESS = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".txt", ".md", ".glb", ".vrm", ".vrma"}
 # Big files that change only with a release: the browser may reuse them for a day without asking.
 # moves/ is not one: a reworked move must show on the next page load (the ETag makes the check a 304).
-LONG_CACHE = ("vendor/", "models/")
+LONG_CACHE = ("vendor/", "models/", "user-avatars/")
+STREAM_OVER = 2 << 20  # bigger files are sent from disk in chunks, not cached in RAM
+MAX_AVATAR = 120 << 20  # one added avatar
+MAX_ADDED = 12  # avatars added from the screen
+MIN_FREE = 512 << 20  # disk left free after an upload
+THUMB_MAX = 600 << 10  # bigger thumbnails aren't offered to the picker (the Orin's WiFi is slow)
+USER = "user-avatars/"
 # Control tokens some chat front ends put in turns; sc-core never needs them.
 CONTROL = re.compile(r"<\|[A-Z_]+(?:[ :][^|>]*)?\|?>")
 
@@ -99,6 +120,7 @@ class Config:
     picker_port: int = 8773
     keep_url: str = "http://192.168.1.143/keep-home/orin"
     ca_cert: Path | None = None
+    state: Path | None = None  # added avatars (state/avatars) and the chosen one (state/choice.json)
 
 
 def clean_chat(raw: bytes) -> bytes:
@@ -180,33 +202,182 @@ def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
 DEFAULT_AVATAR = "models/lillith.vrm"
 
 
-def vrm_title(path: Path) -> tuple[str, str]:
-    """(title, author) from a VRM's metadata (VRM 0.x or 1.0); ("", "") for a plain glTF."""
+def gltf_json(path: Path) -> tuple[dict, int] | None:
+    """A GLB's JSON chunk and where its binary chunk's data starts; None if it isn't a GLB."""
     try:
         with path.open("rb") as f:
             head = f.read(20)
-            if head[:4] != b"glTF":
-                return "", ""
+            if len(head) < 20 or head[:4] != b"glTF" or head[16:20] != b"JSON":
+                return None
             length = int.from_bytes(head[12:16], "little")
+            if length > 64 << 20:
+                return None
             gltf = json.loads(f.read(length))
+        return (gltf, 20 + length + 8) if isinstance(gltf, dict) else None
     except (OSError, ValueError):
+        return None
+
+
+def vrm_meta(gltf: dict) -> tuple[str, dict]:
+    """("0" or "1", the meta block) of a VRM; ("", {}) for a plain glTF."""
+    ext = gltf.get("extensions") or {}
+    if isinstance(ext.get("VRMC_vrm"), dict):
+        return "1", ext["VRMC_vrm"].get("meta") or {}
+    if isinstance(ext.get("VRM"), dict):
+        return "0", ext["VRM"].get("meta") or {}
+    return "", {}
+
+
+def vrm_title(path: Path) -> tuple[str, str]:
+    """(title, author) from a VRM's metadata (VRM 0.x or 1.0); ("", "") for a plain glTF."""
+    got = gltf_json(path)
+    if got is None:
         return "", ""
-    ext = gltf.get("extensions", {})
-    meta = (ext.get("VRMC_vrm") or {}).get("meta") or (ext.get("VRM") or {}).get("meta") or {}
+    _, meta = vrm_meta(got[0])
     authors = meta.get("authors")
-    author = ", ".join(authors) if isinstance(authors, list) else str(meta.get("author") or "")
+    author = ", ".join(map(str, authors)) if isinstance(authors, list) else str(meta.get("author") or "")
     return str(meta.get("name") or meta.get("title") or ""), author
 
 
-def list_avatars(web: Path) -> list[dict]:
+def vrm_licence(version: str, meta: dict) -> dict:
+    """What a VRM's licence says about using it here: as anyone's avatar ("use"), with its textures
+    made smaller ("modify"), plus a short line to show. Unknown counts as not allowed."""
+    if version == "1":
+        use = meta.get("avatarPermission") == "everyone"
+        modify = meta.get("modification") in ("allowModification", "allowModificationRedistribution")
+        credit = meta.get("creditNotation") == "required"
+        name = "VRM licence 1.0"
+    elif version == "0":
+        use = meta.get("allowedUserName") == "Everyone"
+        lic = str(meta.get("licenseName") or "")
+        url = str(meta.get("otherPermissionUrl") or meta.get("otherLicenseUrl") or "")
+        if "modification=" in url:
+            modify = "modification=allow" in url
+        else:
+            modify = lic in ("CC0", "CC_BY", "CC_BY_NC", "CC_BY_SA", "CC_BY_NC_SA")
+        credit = lic.startswith("CC_BY") or "credit=necessary" in url
+        name = "VRoid Hub licence" if "hub.vroid.com/license" in url else (lic or "no licence named")
+    else:
+        return {"use": True, "modify": False, "credit": False, "text": "plain glTF (no VRM licence)"}
+    bits = [name, "anyone may use it" if use else "NOT for anyone's use",
+            "edits allowed" if modify else "no edits", "credit the author" if credit else "no credit needed"]
+    return {"use": use, "modify": modify, "credit": credit, "text": ", ".join(bits)}
+
+
+def vrm_thumbnail(path: Path) -> tuple[bytes, str] | None:
+    """(image bytes, MIME type) of the picture in a VRM's metadata, read straight from the file."""
+    got = gltf_json(path)
+    if got is None:
+        return None
+    gltf, bin_at = got
+    version, meta = vrm_meta(gltf)
+    try:
+        if version == "1":
+            image = meta.get("thumbnailImage")
+        elif version == "0":
+            tex = meta.get("texture")
+            image = gltf["textures"][tex]["source"] if isinstance(tex, int) and tex >= 0 else None
+        else:
+            return None
+        if not isinstance(image, int):
+            return None
+        img = gltf["images"][image]
+        view = gltf["bufferViews"][img["bufferView"]]
+        size = int(view["byteLength"])
+        if size > 8 << 20:
+            return None
+        with path.open("rb") as f:
+            f.seek(bin_at + int(view.get("byteOffset", 0)))
+            data = f.read(size)
+    except (OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+    mime = img.get("mimeType") or ("image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
+    return (data, mime) if len(data) == size else None
+
+
+def _avatar(url: str, p: Path, added: bool) -> dict:
+    got = gltf_json(p)
+    version, meta = vrm_meta(got[0]) if got else ("", {})
+    title, author = vrm_title(p) if got else ("", "")
+    thumb = vrm_thumbnail(p) if version else None
+    return {"url": url, "name": title or p.stem.replace("-", " ").replace("_", " ").title(),
+            "author": author, "kind": p.suffix.lower()[1:], "mb": round(p.stat().st_size / 1048576, 1),
+            "added": added, "licence": vrm_licence(version, meta)["text"] if got else "",
+            "thumb": bool(thumb and len(thumb[0]) <= THUMB_MAX)}
+
+
+def added_dir(state: Path | None) -> Path | None:
+    return state / "avatars" if state else None
+
+
+def list_avatars(web: Path, state: Path | None = None) -> list[dict]:
     out = []
-    for p in sorted((web / "models").glob("*")):
-        if p.suffix.lower() not in (".vrm", ".glb") or p.name.startswith((".", "_")):
+    for folder, prefix, added in ((web / "models", "models/", False), (added_dir(state), USER, True)):
+        if folder is None or not folder.is_dir():
             continue
-        title, author = vrm_title(p)
-        out.append({"url": f"models/{p.name}", "name": title or p.stem.replace("-", " ").replace("_", " ").title(),
-                    "author": author, "kind": p.suffix.lower()[1:], "mb": round(p.stat().st_size / 1048576, 1)})
+        for p in sorted(folder.glob("*")):
+            if p.suffix.lower() not in (".vrm", ".glb") or p.name.startswith((".", "_")) or not p.is_file():
+                continue
+            out.append(_avatar(prefix + p.name, p, added))
     return out
+
+
+def avatar_path(web: Path, state: Path | None, url: str) -> Path | None:
+    """The file behind an avatar URL from list_avatars, or None (never anything outside the two folders)."""
+    if url.startswith("models/"):
+        root, name = web / "models", url[len("models/"):]
+    elif url.startswith(USER) and state is not None:
+        root, name = added_dir(state), url[len(USER):]
+    else:
+        return None
+    if not name or "/" in name or "\\" in name or name.startswith(".") or Path(name).suffix.lower() not in (".vrm", ".glb"):
+        return None
+    p = root / name
+    return p if p.is_file() else None
+
+
+def chosen_avatar(web: Path, state: Path | None) -> str:
+    """The avatar chosen on any screen (state/choice.json), if it is still there; else the default."""
+    if state is not None:
+        try:
+            url = json.loads((state / "choice.json").read_text(encoding="utf-8")).get("avatar", "")
+            if isinstance(url, str) and avatar_path(web, state, url):
+                return url
+        except (OSError, ValueError, AttributeError):
+            pass
+    return DEFAULT_AVATAR
+
+
+def save_choice(state: Path, url: str) -> None:
+    state.mkdir(parents=True, exist_ok=True)
+    tmp = state / f".choice-{uuid.uuid4().hex}.tmp"
+    tmp.write_text(json.dumps({"avatar": url}), encoding="utf-8")
+    os.replace(tmp, state / "choice.json")
+
+
+def safe_name(name: str) -> str:
+    """A file name for an added avatar: letters, digits, - and _ only, ending .vrm."""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(name or "avatar").stem).strip("-_")[:48] or "avatar"
+    return stem.lower() + ".vrm"
+
+
+def check_vrm(path: Path) -> str | None:
+    """Why a file can't be an added avatar, or None if it can."""
+    got = gltf_json(path)
+    if got is None:
+        return "That isn't a VRM file (it should be a .vrm downloaded from VRoid Hub or similar)."
+    gltf, _ = got
+    version, meta = vrm_meta(gltf)
+    if not version:
+        return "That file is a 3D model but not a VRM avatar (no VRM data in it)."
+    ext = gltf["extensions"]["VRMC_vrm" if version == "1" else "VRM"]
+    bones = (ext.get("humanoid") or {}).get("humanBones")
+    names = set(bones) if isinstance(bones, dict) else {b.get("bone") for b in bones or [] if isinstance(b, dict)}
+    if not {"hips", "head", "leftUpperArm", "rightUpperArm"} <= names:
+        return "That VRM has no humanoid skeleton, so it can't move or talk."
+    if not vrm_licence(version, meta)["use"]:
+        return "Its licence doesn't let just anyone use it as an avatar, so ATHENA won't add it."
+    return None
 
 
 def list_moves(web: Path) -> list[dict]:
@@ -407,32 +578,68 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, rel: str) -> None:
         if rel in ("", "index.html"):
             rel = "index.html"
-        root = self.server.cfg.web.resolve()
-        target = (root / rel).resolve()
-        if root not in target.parents or not target.is_file() or target.name.startswith("."):
-            self._error(404, "not_found", "No such file.")
+        if rel.startswith(USER):
+            target = avatar_path(self.server.cfg.web, self.server.cfg.state, rel)
+            if target is None:
+                self._error(404, "not_found", "No such file.")
+                return
+        else:
+            root = self.server.cfg.web.resolve()
+            target = (root / rel).resolve()
+            if root not in target.parents or not target.is_file() or target.name.startswith("."):
+                self._error(404, "not_found", "No such file.")
+                return
+        cache = "public, max-age=86400" if rel.startswith(LONG_CACHE) else "no-cache"
+        ctype = TYPES.get(target.suffix.lower(), "application/octet-stream")
+        st = target.stat()
+        if st.st_size > STREAM_OVER and rel != "index.html":
+            self._stream(target, st, ctype, cache)
             return
         body, gz, etag = self.server.file(rel, target)
-        cache = "public, max-age=86400" if rel.startswith(LONG_CACHE) else "no-cache"
         extra = {"ETag": etag, "Cache-Control": cache, "X-Content-Type-Options": "nosniff"}
         if gz is not None:
             extra["Vary"] = "Accept-Encoding"
         if etag in (self.headers.get("If-None-Match") or ""):
-            self.send_response(304)
-            for k, v in extra.items():
-                self.send_header(k, v)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._not_modified(extra)
             return
-        ctype = TYPES.get(target.suffix.lower(), "application/octet-stream")
         if gz is not None and "gzip" in (self.headers.get("Accept-Encoding") or ""):
             extra["Content-Encoding"] = "gzip"
             body = gz
         self._send(200, body, ctype, extra)
 
+    def _not_modified(self, extra: dict[str, str]) -> None:
+        self.send_response(304)
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _stream(self, path: Path, st: os.stat_result, ctype: str, cache: str) -> None:
+        """A big file (an avatar) straight from disk, 256 KB at a time: never held in RAM or gzipped
+        (VRM textures are already compressed images)."""
+        etag = f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        extra = {"ETag": etag, "Cache-Control": cache, "X-Content-Type-Options": "nosniff"}
+        if etag in (self.headers.get("If-None-Match") or ""):
+            self._not_modified(extra)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(st.st_size))
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with path.open("rb") as f:
+            while chunk := f.read(256 << 10):
+                self.wfile.write(chunk)
+
     # ── the API ───────────────────────────────────────────────────────────
     def _api(self, endpoint: str) -> None:
         method = self.command
+        if (method, endpoint) == ("POST", "avatars/upload"):
+            self._upload()  # streamed to disk, not read into memory first
+            return
         limit = MAX_AUDIO if endpoint == "transcribe" else MAX_BODY
         body = self._body(limit) if method == "POST" else b""
         if body is None:
@@ -450,11 +657,130 @@ class Handler(BaseHTTPRequestHandler):
         elif (method, endpoint) == ("GET", "status"):
             self._status()
         elif (method, endpoint) == ("GET", "avatars"):
-            self._json(200, {"avatars": list_avatars(self.server.cfg.web), "default": DEFAULT_AVATAR})
+            cfg = self.server.cfg
+            self._json(200, {"avatars": list_avatars(cfg.web, cfg.state), "default": chosen_avatar(cfg.web, cfg.state),
+                             "can_add": self._state_ok()})
+        elif (method, endpoint) == ("POST", "avatar"):
+            self._choose(body)
+        elif (method, endpoint) == ("GET", "avatar-thumb"):
+            self._thumb()
+        elif (method, endpoint) == ("POST", "avatars/remove"):
+            self._remove(body)
         elif (method, endpoint) == ("GET", "moves"):
             self._json(200, {"moves": list_moves(self.server.cfg.web)})
         else:
             self._error(404, "not_found", f"{method} /api/{endpoint} is not here.")
+
+    # ── avatars ───────────────────────────────────────────────────────────
+    def _state_ok(self) -> bool:
+        """Whether there is somewhere to keep added avatars and the choice."""
+        state = self.server.cfg.state
+        if state is None:
+            return False
+        try:
+            (state / "avatars").mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        return os.access(state / "avatars", os.W_OK)
+
+    def _url_from(self, body: bytes) -> str | None:
+        try:
+            url = json.loads(body or b"{}").get("url")
+        except (ValueError, AttributeError):
+            url = None
+        if not isinstance(url, str) or avatar_path(self.server.cfg.web, self.server.cfg.state, url) is None:
+            self._error(400, "no_such_avatar", "That avatar isn't here.")
+            return None
+        return url
+
+    def _choose(self, body: bytes) -> None:
+        url = self._url_from(body)
+        if url is None:
+            return
+        state = self.server.cfg.state
+        if not self._state_ok():
+            self._json(200, {"avatar": url, "saved": False})  # the page keeps it in the browser instead
+            return
+        save_choice(state, url)
+        log.info("avatar chosen: %s", url)
+        self._json(200, {"avatar": url, "saved": True})
+
+    def _thumb(self) -> None:
+        from urllib.parse import parse_qs
+        url = (parse_qs(urlsplit(self.path).query).get("url") or [""])[0]
+        path = avatar_path(self.server.cfg.web, self.server.cfg.state, url)
+        thumb = vrm_thumbnail(path) if path else None
+        if thumb is None or len(thumb[0]) > THUMB_MAX:
+            self._error(404, "not_found", "No picture in that avatar.")
+            return
+        self._send(200, thumb[0], thumb[1], {"Cache-Control": "public, max-age=86400",
+                                             "X-Content-Type-Options": "nosniff"})
+
+    def _upload(self) -> None:
+        from urllib.parse import parse_qs
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length <= 0 or length > MAX_AVATAR:
+            self.close_connection = True
+            self._error(413, "too_large", f"An avatar can be up to {MAX_AVATAR >> 20} MB (and needs a size).")
+            return
+        cfg = self.server.cfg
+        folder = added_dir(cfg.state)
+        if folder is None or not self._state_ok():
+            self.close_connection = True
+            self._error(503, "no_storage", "This ATHENA has nowhere to keep added avatars (SC_AVATAR_STATE).")
+            return
+        if sum(1 for p in folder.glob("*.vrm")) >= MAX_ADDED:
+            self.close_connection = True
+            self._error(409, "too_many", f"{MAX_ADDED} added avatars is the limit; remove one first.")
+            return
+        if shutil.disk_usage(folder).free - length < MIN_FREE:
+            self.close_connection = True
+            self._error(507, "disk_full", "Not enough free disk space for that avatar.")
+            return
+        name = safe_name((parse_qs(urlsplit(self.path).query).get("name") or ["avatar.vrm"])[0])
+        part = folder / f".upload-{uuid.uuid4().hex}.part"
+        try:
+            left = length
+            with part.open("wb") as f:
+                while left:
+                    chunk = self.rfile.read(min(left, 256 << 10))
+                    if not chunk:
+                        raise ConnectionError("upload cut short")
+                    f.write(chunk)
+                    left -= len(chunk)
+            why = check_vrm(part)
+            if why:
+                self._error(400, "not_an_avatar", why)
+                return
+            dest, n = folder / name, 2
+            while dest.exists():
+                dest, n = folder / f"{Path(name).stem}-{n}.vrm", n + 1
+            os.replace(part, dest)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+            raise
+        finally:
+            part.unlink(missing_ok=True)
+        log.info("avatar added: %s (%.1f MB)", dest.name, length / 1048576)
+        self._json(200, {"avatar": _avatar(USER + dest.name, dest, True)})
+
+    def _remove(self, body: bytes) -> None:
+        url = self._url_from(body)
+        if url is None:
+            return
+        if not url.startswith(USER):
+            self._error(403, "shipped_avatar", "The avatars that come with ATHENA can't be removed here.")
+            return
+        cfg = self.server.cfg
+        was_chosen = chosen_avatar(cfg.web, cfg.state) == url
+        avatar_path(cfg.web, cfg.state, url).unlink()
+        if was_chosen:
+            save_choice(cfg.state, DEFAULT_AVATAR)
+        log.info("avatar removed: %s", url)
+        self._json(200, {"removed": url, "default": chosen_avatar(cfg.web, cfg.state)})
 
     def _status(self) -> None:
         cfg = self.server.cfg
@@ -618,11 +944,13 @@ def main(argv: list[str] | None = None) -> None:
     core = _hostport(env.get("SC_AVATAR_CORE", "127.0.0.1:8770"))
     stt = _hostport(env.get("SC_AVATAR_STT", "127.0.0.1:18081"))
     picker = _hostport(env.get("SC_AVATAR_PICKER", "127.0.0.1:8773"))
+    state = env.get("SC_AVATAR_STATE") or env.get("STATE_DIRECTORY", "").split(":")[0]
     cfg = Config(web=web, token=token, host=env.get("SC_AVATAR_HOST", "0.0.0.0"),
                  port=int(env.get("SC_AVATAR_PORT", "8780")), core_host=core[0], core_port=core[1], user=user,
                  stt_host=stt[0], stt_port=stt[1], picker_host=picker[0], picker_port=picker[1],
                  keep_url=env.get("SC_AVATAR_KEEP", "http://192.168.1.143/keep-home/orin"),
-                 ca_cert=Path(env.get("SC_AVATAR_CA", "/etc/sc/tls/ca.crt")))
+                 ca_cert=Path(env.get("SC_AVATAR_CA", "/etc/sc/tls/ca.crt")),
+                 state=Path(state) if state else None)
     apps = AppStatus()
     servers = [make_server(cfg, apps=apps)]
     log.info("sc-avatar: ATHENA on http://%s:%d/ (sc-core %s:%d, talking as %s)", cfg.host, cfg.port,

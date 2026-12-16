@@ -131,6 +131,42 @@ export class Avatar {
       new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(g), transparent: true, depthWrite: false }));
     s.rotation.x = -Math.PI / 2; s.position.y = this.floor + 0.002;
     this.scene.add(s);
+    this.shadowMesh = s;
+  }
+
+  /** Change to another VRM without reloading the page. The one showing now is taken out and its
+   *  meshes, textures and moves are freed first, so only one avatar is ever held (GPU and RAM). */
+  swap(url) {
+    if (this.kind !== 'vrm' || !/\.vrm(\?|$)/i.test(url)) return Promise.reject(new Error('only VRM to VRM swaps in place'));
+    this.ready = this.ready.catch(() => null).then(() => {
+      this.unloadVrm();
+      return this.loadVrm(url);
+    }).catch(e => {
+      this.onstatus(`That avatar didn't load (${e.message || e}). Chat still works.`);
+      throw e;
+    });
+    return this.ready;
+  }
+
+  unloadVrm() {
+    this.loaded = false;
+    const vrm = this.vrm;
+    if (this.mixer) {
+      this.mixer.stopAllAction();
+      for (const clip of Object.values(this.moves)) this.mixer.uncacheClip(clip);
+      if (vrm) this.mixer.uncacheRoot(vrm.scene);
+    }
+    this.mixer = null; this.moves = {}; this.move = null; this.idle = this.talk = null; this.talking = false;
+    if (vrm) { this.scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
+    this.vrm = null; this.headBone = null; this.meta = null;
+    if (this.lookTarget) { this.scene.remove(this.lookTarget); this.lookTarget = null; }
+    if (this.shadowMesh) {
+      const s = this.shadowMesh;
+      this.scene.remove(s); s.geometry.dispose(); s.material.map?.dispose(); s.material.dispose();
+      this.shadowMesh = null;
+    }
+    this.base = {}; this.height = 0; this.camY = null; this.level = 0;
+    this.renderer.renderLists.dispose();
   }
 
   // ── VRM ───────────────────────────────────────────────────────────────

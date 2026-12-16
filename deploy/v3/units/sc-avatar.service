@@ -12,6 +12,10 @@ After=sc-core.service network-online.target
 # HTTPS on 0.0.0.0:8781 as well, once deploy/v3/make-cert.sh has made /etc/sc/tls (the browser
 # microphone only works on HTTPS; without the certificate it logs a warning and serves HTTP only).
 # Microphone audio: ffmpeg, then sc-stt on loopback (SC_AVATAR_STT).
+# Avatars: the browser draws the 3D model, so only the one on screen is ever loaded. Avatars added
+# from the screen and the chosen one are kept in SC_AVATAR_STATE, on the NVMe (the eMMC root is
+# nearly full); install.sh --avatar and athena-update.sh make that folder. Without it ATHENA still
+# switches between its own avatars, but can't add new ones or remember the choice across screens.
 
 [Service]
 Type=simple
@@ -21,6 +25,7 @@ Environment=PYTHONUNBUFFERED=1 SC_AVATAR_HOST=0.0.0.0 SC_AVATAR_PORT=8780
 Environment=SC_AVATAR_CORE=127.0.0.1:8770 SC_AVATAR_TOKENS=/etc/sc/tokens SC_AVATAR_USER=jack
 Environment=SC_AVATAR_TLS_PORT=8781 SC_AVATAR_STT=127.0.0.1:18081 SC_AVATAR_PICKER=127.0.0.1:8773
 Environment=SC_AVATAR_KEEP=http://192.168.1.143/keep-home/orin
+Environment=SC_AVATAR_STATE=/mnt/orin-ai/sc-avatar
 ExecStart=/opt/sc/venv/bin/python -m sc.avatar
 Restart=always
 RestartSec=5
@@ -31,6 +36,7 @@ TasksMax=64
 
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=-/mnt/orin-ai/sc-avatar
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

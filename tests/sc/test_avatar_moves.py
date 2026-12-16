@@ -26,7 +26,7 @@ MOVES = WEB / "moves"
 FPS = 30
 KNEE_RADIUS = 0.055
 LOOPS = ("idle", "talk", "crouch", "fold-arms")
-KEYED = ("wave", "raise-arms", "turn-around", "blow-kiss")
+KEYED = ("wave", "raise-arms", "turn-around", "blow-kiss", "nod", "spell")
 
 PARENT = {
     "spine": "hips", "chest": "spine", "upperChest": "chest", "neck": "upperChest", "head": "neck",
@@ -135,6 +135,11 @@ def move(name: str):
 
 
 def fk(frame, rest_hips_y):
+    return fk_full(frame, rest_hips_y)[0]
+
+
+def fk_full(frame, rest_hips_y):
+    """World positions and world rotations of the body bones."""
     pos, _ = skeleton()
     scale = pos["hips"][1] / rest_hips_y
     world_p, world_q = {}, {}
@@ -151,7 +156,32 @@ def fk(frame, rest_hips_y):
         world_q[b] = qmul(world_q[p], r)
         off = qrot(world_q[p], tuple(c - d for c, d in zip(pos[b], pos[p], strict=True)))
         world_p[b] = tuple(c + d for c, d in zip(world_p[p], off, strict=True))
-    return world_p
+    return world_p, world_q
+
+
+def sub(a, b):
+    return tuple(x - y for x, y in zip(a, b, strict=True))
+
+
+def angle(a, b):
+    na, nb = math.dist(a, (0, 0, 0)), math.dist(b, (0, 0, 0))
+    return math.degrees(math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b, strict=True)) / (na * nb)))))
+
+
+def arm(world_p, world_q, side):
+    """One arm in a frame: fingertips from the shoulder (out, up, forward), elbow bend, palm's up component."""
+    sign = 1 if side == "left" else -1  # her left is +X
+    hand_q = world_q[f"{side}Hand"]
+    tip = tuple(c + d for c, d in zip(world_p[f"{side}Hand"], qrot(hand_q, (sign * 0.09, 0, 0)), strict=True))
+    rel = sub(tip, world_p[f"{side}UpperArm"])
+    upper = sub(world_p[f"{side}LowerArm"], world_p[f"{side}UpperArm"])
+    lower = sub(world_p[f"{side}Hand"], world_p[f"{side}LowerArm"])
+    return {"tip": tip, "out": rel[0] * sign, "up": rel[1], "fwd": rel[2], "elbow": angle(upper, lower),
+            "palm_up": qrot(hand_q, (0, -1, 0))[1]}
+
+
+def mouth(world_p, world_q):
+    return tuple(c + d for c, d in zip(world_p["head"], qrot(world_q["head"], (0, 0.035, 0.085)), strict=True))
 
 
 def clearance(world_p):
@@ -243,3 +273,51 @@ def test_the_pip_package_carries_every_page_file():
         if path.is_file() and not path.name.startswith("."):
             rel = path.relative_to(base).as_posix()
             assert any(fnmatch(rel, p) and rel.count("/") == p.count("/") for p in patterns), f"{rel} is left out of the package"
+
+
+@pytest.mark.parametrize("name", ALL)
+def test_no_stiff_arm_held_out_in_front_at_shoulder_height(name):
+    """A straight arm pushed forward at or above her shoulder reads as a salute (the old blow kiss,
+    nod and spell all did it). Arms overhead (raise your arms) and out to the side are fine."""
+    m = move(name)
+    for i, f in enumerate(m["frames"]):
+        wp, wq = fk_full(f, m["rest_hips_y"])
+        for side in ("left", "right"):
+            a = arm(wp, wq, side)
+            stiff = a["elbow"] < 35 and a["up"] > -0.08 and a["fwd"] > 0.3
+            assert not stiff, (f"{name} at {m['times'][i]:.2f} s: her {side} arm is held out straight in front "
+                               f"(elbow {a['elbow']:.0f}°, hand {a['up'] * 100:+.0f} cm from her shoulder)")
+
+
+def test_the_kiss_touches_her_lips_then_goes_out_low_with_the_palm_up():
+    m = move("blow-kiss")
+    arms = []
+    for f in m["frames"]:
+        wp, wq = fk_full(f, m["rest_hips_y"])
+        arms.append((arm(wp, wq, "right"), math.dist(arm(wp, wq, "right")["tip"], mouth(wp, wq))))
+    lips = min(range(len(arms)), key=lambda i: arms[i][1])
+    assert arms[lips][1] < 0.06, f"her fingertips only come within {arms[lips][1] * 100:.0f} cm of her lips"
+    after = arms[lips:]
+    send = max(range(len(after)), key=lambda i: after[i][0]["fwd"])
+    a = after[send][0]
+    assert a["fwd"] > 0.35, "the kiss is not sent toward the camera"
+    assert a["up"] < 0.05, f"the hand goes out {a['up'] * 100:.0f} cm above her shoulder"
+    assert a["elbow"] > 35, f"the arm is near straight ({a['elbow']:.0f}°)"
+    assert a["palm_up"] > 0.6, "the palm does not face up as the kiss goes out"
+    assert max(x["up"] for x, _ in after) < 0.2, "the hand rises above her face after the kiss"
+
+
+def test_she_kneels_upright_with_her_head_up():
+    m = move("kneel")
+    stand = m["frames"][0]["hips"][1]
+    low = min(f["hips"][1] for f in m["frames"])
+    for i, f in enumerate(m["frames"]):
+        if f["hips"][1] > low + 0.25 * (stand - low):
+            continue
+        wp, wq = fk_full(f, m["rest_hips_y"])
+        torso = sub(wp["neck"], wp["hips"])
+        lean = math.degrees(math.atan2(torso[2], torso[1]))
+        face = qrot(wq["head"], (0, 0, 1))
+        down = math.degrees(math.atan2(-face[1], math.hypot(face[0], face[2])))
+        assert lean < 25, f"at {m['times'][i]:.2f} s she hunches {lean:.0f}° over her knee"
+        assert down < 30, f"at {m['times'][i]:.2f} s her head hangs {down:.0f}° down"
