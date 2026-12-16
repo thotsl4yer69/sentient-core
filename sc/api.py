@@ -254,7 +254,7 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
         alone = Session("api", (who.user,), 0.0, 0.0)
         facts = await asyncio.to_thread(loop.facts.visible, alone, limit=200)
         body: dict[str, Any] = {
-            "stats": await asyncio.to_thread(loop.facts.stats),
+            "stats": await asyncio.to_thread(loop.stats),
             "facts": [{"id": f.id, "subject": f.subject, "text": f.text, "ts": f.ts,
                        "heard_by": list(f.participants)} for f in facts],
             "last_run": loop.last_run,
@@ -263,7 +263,35 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
             versions = await asyncio.to_thread(loop.facts.block_versions, "self", 10)
             body["self_notes"] = [{"version": b.version, "text": b.text, "ts": b.ts, "reason": b.reason}
                                   for b in versions]
+            if loop.learn is not None:
+                lessons = await asyncio.to_thread(loop.learn.lessons, who.user)
+                body["lessons"] = [{"id": x.id, "text": x.text, "applies": x.applies, "ts": x.ts, "uses": x.uses,
+                                    "last_used": x.last_used, "pinned": x.pinned} for x in lessons]
+        if loop.learn is not None:
+            eps = await asyncio.to_thread(loop.learn.episodes, alone, 30)
+            body["episodes"] = [{"id": e.id, "summary": e.summary, "started": e.started, "ended": e.ended,
+                                 "with": list(e.participants)} for e in eps]
         return body
+
+    def _lesson(who, loop, lesson_id: int):
+        if loop.learn is None:
+            raise ApiError(404, "learn_disabled", "Learning is off on this server (learn = false).")
+        if who.user != settings.mind_owner or loop.learn.lesson_owner(lesson_id) != who.user:
+            raise ApiError(404, "no_such_lesson", "No lesson with that id that's yours.")
+
+    @app.post("/v1/mind/lessons/{lesson_id}/{action}")
+    async def mind_lesson(lesson_id: int, action: str, request: Request):
+        """forget | restore | pin | unpin one of her lessons (owner only)."""
+        who, loop = _mind(request)
+        _lesson(who, loop, lesson_id)
+        fn = {"forget": lambda: loop.learn.retire_lesson(lesson_id),
+              "restore": lambda: loop.learn.restore_lesson(lesson_id),
+              "pin": lambda: loop.learn.pin_lesson(lesson_id, True),
+              "unpin": lambda: loop.learn.pin_lesson(lesson_id, False)}.get(action)
+        if fn is None:
+            raise ApiError(404, "no_such_action", "Use forget, restore, pin or unpin.")
+        changed = await asyncio.to_thread(fn)
+        return {"lesson": lesson_id, "action": action, "changed": bool(changed)}
 
     @app.post("/v1/mind/facts/{fact_id}/forget")
     async def mind_forget(fact_id: int, request: Request):

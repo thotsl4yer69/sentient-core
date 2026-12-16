@@ -306,5 +306,6 @@ class Brain:
             "active_turn": None if active is None else {"id": active.id, "kind": active.kind},
             "queued": self.engine.queued,
             "memory": await asyncio.to_thread(self.store.stats),
-            **({"mind": await asyncio.to_thread(self.mind.facts.stats)} if self.mind is not None else {}),
+            **({"mind": await asyncio.to_thread(getattr(self.mind, "stats", self.mind.facts.stats))}
+               if self.mind is not None else {}),
         }

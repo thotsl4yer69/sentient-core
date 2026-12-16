@@ -378,7 +378,8 @@ rest() {
   fi
   ok "v3 healthy"
   say "5/5 text test (B1: 10 turns, context, first token <= 2 s, reply <= 10 s)"
-  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --report "$dir/sc-acceptance.jsonl" text \
+  # The text test talks as the owner, so its lines land in her memory: tools/sc_mind_clean.py --apply removes them.
+  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --allow-owner --report "$dir/sc-acceptance.jsonl" text \
     || die "the B1 text test failed (numbers above)"
   say "enable v3 at boot"
   systemctl enable "${V3_UNITS[@]}" 2>&1 | sed 's/^/  /'
@@ -470,7 +471,7 @@ verify() {
   code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/iptv.m3u 2>/dev/null || true)
   [[ "$code" == 200 ]] && ok "IPTV playlist served" || { warn "IPTV playlist HTTP $code"; fail=1; }
   say "text test after reboot"
-  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --report "$dir/sc-acceptance.jsonl" text || fail=1
+  python3 "$REPO/tools/sc_acceptance.py" --user "$SC_USERS" --allow-owner --report "$dir/sc-acceptance.jsonl" text || fail=1
   printf ' RAM available: %s MB\n' "$(mem_avail)"
   if (( fail )); then say "Result: FAIL (see the !! lines)"; exit 1; fi
   date -Is > "$dir/VERIFIED"

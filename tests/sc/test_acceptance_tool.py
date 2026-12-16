@@ -112,3 +112,14 @@ def test_memory_verify_two_people_still_runs_d2(acc, tmp_path, monkeypatch, caps
     assert passed is True
     assert "partner" in asked
     assert "PASS D2 privacy" in capsys.readouterr().out
+
+
+def test_talking_checks_refuse_to_run_as_the_owner(acc, monkeypatch):
+    """15 Dec: `text` and `memory --seed` ran as jack and Cortana took the fake dog Biscuit as real."""
+    monkeypatch.setattr(acc, "cmd_text", lambda args: pytest.fail("must not talk as the owner"))
+    with pytest.raises(SystemExit, match="refusing to run 'text' as jack"):
+        acc.main(["--user", "jack", "text"])
+    seen = []
+    monkeypatch.setattr(acc, "cmd_text", lambda args: seen.append(args.user) or True)
+    assert acc.main(["text"]) == 0 and seen == ["tester"]       # default is a test person
+    assert acc.main(["--user", "jack", "--allow-owner", "text"]) == 0 and seen[-1] == "jack"

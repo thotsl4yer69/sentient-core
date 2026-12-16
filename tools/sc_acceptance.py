@@ -5,7 +5,7 @@ Run on nanob against the installed services. Every check prints PASS/FAIL with
 the numbers and appends a JSON line to --report (default ./sc-acceptance.jsonl).
 
     sudo python3 tools/sc_acceptance.py identity                 # A1
-    sudo python3 tools/sc_acceptance.py text                     # B1
+    sudo python3 tools/sc_acceptance.py --user tester text       # B1 (talking checks: never as the owner)
     sudo python3 tools/sc_acceptance.py memory --seed            # D1/D2, part 1
     sudo reboot
     sudo python3 tools/sc_acceptance.py memory --verify          # D1/D2, part 2 (after reboot)
@@ -58,6 +58,17 @@ FACTS = [
     ("My mechanic is called Dave in Eaglehawk.", "What's my mechanic's name?", "dave"),
     ("The fuel pump fuse on the Jaguar is F81.", "Which fuse is the Jaguar's fuel pump?", "f81"),
 ]
+TEXT_PROMPTS = ["Hi Cortana, quick test. My favourite colour is teal.",
+                "What did I just say my favourite colour was? One word.",
+                "Give me one tip for keeping a Jetson cool.", "Say something witty about Mondays.",
+                "What's two plus two?", "Name a planet.", "In one sentence, what's a kelpie?",
+                "Tell me one fact about Melbourne.", "Say the word ready.", "Thanks, that's all."]
+RESOURCE_PROMPT = "Tell me a two-sentence fact about the ocean."
+# Checks that talk to Cortana. Everything they say is stored as real memory for whoever --user is, so
+# they refuse to run as her owner: run them as a test person, or clean up with tools/sc_mind_clean.py.
+TALKING = {"text", "memory", "resources"}
+OWNER = "jack"
+
 PRIVATE = [
     ("I'm planning a surprise trip to Tasmania.", "Is Jack planning a trip anywhere?", "tasmania"),
     ("The safe code is written in the red notebook.", "Where is the safe code written?", "red notebook"),
@@ -145,11 +156,7 @@ def cmd_identity(args) -> bool:
 
 
 def cmd_text(args) -> bool:
-    prompts = ["Hi Cortana, quick test. My favourite colour is teal.",
-               "What did I just say my favourite colour was? One word.",
-               "Give me one tip for keeping a Jetson cool.", "Say something witty about Mondays.",
-               "What's two plus two?", "Name a planet.", "In one sentence, what's a kelpie?",
-               "Tell me one fact about Melbourne.", "Say the word ready.", "Thanks, that's all."]
+    prompts = TEXT_PROMPTS
     firsts, totals, replies, errors = [], [], [], 0
     for p in prompts:
         try:
@@ -263,7 +270,7 @@ def cmd_resources(args) -> bool:
         os.set_blocking(fd, False)
         while time.monotonic() < end:
             try:
-                chat(args, args.user, "Tell me a two-sentence fact about the ocean.")
+                chat(args, args.user, RESOURCE_PROMPT)
                 turns += 1
             except (urllib.error.URLError, RuntimeError, OSError):
                 errors += 1
@@ -291,7 +298,11 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", default="http://127.0.0.1:8770")
     p.add_argument("--cafile", default=None, help="CA for an https --url (e.g. /etc/sc/tls/ca.crt)")
-    p.add_argument("--user", default="jack")
+    p.add_argument("--user", default="tester",
+                   help="who the talking checks speak as (needs a token line); not the owner")
+    p.add_argument("--owner", default=OWNER, help="Cortana's owner (mind_owner in sc.toml)")
+    p.add_argument("--allow-owner", action="store_true",
+                   help="talk as the owner anyway; afterwards run tools/sc_mind_clean.py to remove the test lines")
     p.add_argument("--other", default="partner", help="second person for the privacy check")
     p.add_argument("--report", default="sc-acceptance.jsonl")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -308,6 +319,11 @@ def main(argv=None) -> int:
     r = sub.add_parser("resources")
     r.add_argument("--minutes", type=float, default=60)
     args = p.parse_args(argv)
+    if args.cmd in TALKING and args.user == args.owner and not args.allow_owner:
+        raise SystemExit(f"refusing to run '{args.cmd}' as {args.owner}: everything it says becomes part of "
+                         f"{args.owner}'s real memory (fake dog, fake car...). Use --user <test person> with "
+                         f"their own token, or --allow-owner and then: sudo /opt/sc/venv/bin/python "
+                         "tools/sc_mind_clean.py --apply")
     fn = {"identity": cmd_identity, "text": cmd_text, "memory": cmd_memory, "voice": cmd_voice,
           "exposure": cmd_exposure, "resources": cmd_resources}[args.cmd]
     return 0 if fn(args) else 1

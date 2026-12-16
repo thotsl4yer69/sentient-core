@@ -25,6 +25,17 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sc.facts import FACT_MAX_CHARS, Fact, FactStore, Pending
+from sc.learn import (
+    EPISODE_SCHEMA,
+    LESSON_SCHEMA,
+    LearnStore,
+    episode_line,
+    episode_prompt,
+    lesson_prompt,
+    parse_episode,
+    parse_lesson,
+    wants_past,
+)
 from sc.llm import LLMError
 from sc.memory import Session
 from sc.turns import Turn, TurnPreempted, TurnRejected
@@ -187,9 +198,10 @@ def forget_target(text: str) -> str | None:
 class Mind:
     """Owns the background jobs; started by sc.core.serve()."""
 
-    def __init__(self, settings, facts: FactStore, brain, agency=None):
+    def __init__(self, settings, facts: FactStore, brain, agency=None, learn: LearnStore | None = None):
         self.settings = settings
         self.facts = facts
+        self.learn = learn
         self.brain = brain
         self.agency = agency
         self.tz = ZoneInfo(settings.timezone)
@@ -215,12 +227,39 @@ class Mind:
                     out.append("## Your own notes on working with " + who.capitalize()
                                + " (you wrote these; follow them unless they clash with the rules above)\n"
                                + notes.text)
+                block = self._lessons_block(who, text, kind)
+                if block:
+                    out.append(block)
+        if self.learn is not None and s.learn_episodes_k and wants_past(text):
+            k = 1 if kind == "voice" else s.learn_episodes_k
+            eps = self.learn.search_episodes(session, text, k=k)
+            if eps:
+                out.append("## Earlier conversations (your diary; dates are when they happened)\n"
+                           + "\n".join(episode_line(e, self.tz) for e in eps))
         related = self.facts.recall(session, text, k=top_k)
         shown = {ln for block in out for ln in block.splitlines()}
         extra = [f"- {f.text}" for f in related if f"- {f.text}" not in shown]
         if extra:
             out.append("## Facts that may be relevant (may be out of date)\n" + "\n".join(extra))
         return out
+
+    def stats(self) -> dict[str, int]:
+        out = dict(self.facts.stats())
+        if self.learn is not None:
+            out.update(self.learn.stats())
+        return out
+
+    def _lessons_block(self, who: str, text: str, kind: str) -> str | None:
+        s = self.settings
+        if self.learn is None or not s.learn or not s.learn_lessons_k:
+            return None
+        k = max(1, s.learn_lessons_k // 2) if kind == "voice" else s.learn_lessons_k
+        lessons = self.learn.relevant_lessons(who, text, k=k)
+        if not lessons:
+            return None
+        lines = [f"- {lsn.text}" + (f" ({lsn.applies})" if lsn.applies else "") for lsn in lessons]
+        return (f"## Lessons from {who.capitalize()}'s corrections (follow them unless they clash with the rules above)\n"
+                + "\n".join(lines))
 
     def forget(self, session: Session, speaker: str, text: str) -> str | None:
         """Handle "forget that ...": returns the note for the prompt, or None if it isn't one."""
@@ -315,6 +354,66 @@ class Mind:
         logger.info("self block v%d: %s", version, reason)
         return f"updated v{version}: {reason}"
 
+    async def learn_once(self, now: float | None = None) -> dict[str, int]:
+        """Corrections -> lessons, quiet sessions -> episodes. Returns counts (for logs and tests)."""
+        s = self.settings
+        done = {"lessons": 0, "episodes": 0}
+        if self.learn is None or not s.learn:
+            return done
+        for c in await asyncio.to_thread(self.learn.corrections, s.mind_owner, idle_s=s.mind_consolidate_idle_s,
+                                         now=now):
+            turn = Turn(kind="background", user="mind-lesson")
+            extra = {"response_format": {"type": "json_schema",
+                                         "json_schema": {"name": "lesson", "schema": LESSON_SCHEMA}}}
+            try:
+                raw = await self.brain.engine.complete(
+                    turn, lesson_prompt(s.assistant_name, s.mind_owner, c.before, c.text),
+                    max_tokens=min(160, s.background_max_tokens), temperature=0.0, extra=extra)
+            except (TurnRejected, TurnPreempted, LLMError) as exc:
+                logger.info("lesson from %s deferred: %s", c.session_id, exc)
+                await asyncio.to_thread(self.learn.mark_lessons, c.session_id, 0, failed=True)
+                return done
+            got = parse_lesson(raw)
+            if got:
+                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], got[1], source=c.message_id)
+                logger.info("lesson %d: %s", lid, got[0])
+                done["lessons"] += 1
+            await asyncio.to_thread(self.learn.mark_lessons, c.session_id, c.message_id)
+        for q in await asyncio.to_thread(self.learn.quiet_sessions, idle_s=s.mind_consolidate_idle_s,
+                                         assistant=s.assistant_name, now=now):
+            turn = Turn(kind="background", user="mind-episode")
+            extra = {"response_format": {"type": "json_schema",
+                                         "json_schema": {"name": "episode", "schema": EPISODE_SCHEMA}}}
+            try:
+                raw = await self.brain.engine.complete(turn, episode_prompt(s.assistant_name, q.lines),
+                                                       max_tokens=min(160, s.background_max_tokens),
+                                                       temperature=0.0, extra=extra)
+            except (TurnRejected, TurnPreempted, LLMError) as exc:
+                logger.info("episode of %s deferred: %s", q.session.id, exc)
+                await asyncio.to_thread(self.learn.mark_episode, q.session.id, failed=True)
+                return done
+            summary = parse_episode(raw)
+            if summary is None:
+                await asyncio.to_thread(self.learn.mark_episode, q.session.id, failed=True)
+            elif summary == "":
+                await asyncio.to_thread(self.learn.mark_episode, q.session.id)
+            else:
+                await asyncio.to_thread(self.learn.add_episode, q.session, summary)
+                done["episodes"] += 1
+        self.last_run["learn"] = time.time()
+        return done
+
+    async def curate_once(self, now: float | None = None) -> dict[str, int]:
+        s = self.settings
+        if self.learn is None or not s.learn:
+            return {}
+        out = await asyncio.to_thread(self.learn.curate, s.mind_owner, stale_days=s.learn_stale_days,
+                                      max_lessons=s.learn_max_lessons, now=now)
+        self.last_run["curate"] = time.time() if now is None else now
+        if any(out.values()):
+            logger.info("curator: %s", out)
+        return out
+
     def _reflect_due(self, now: float) -> bool:
         local = datetime.fromtimestamp(now, self.tz)
         day = local.strftime("%Y-%m-%d")
@@ -338,8 +437,12 @@ class Mind:
                 pass
             now = time.time()
             on = self.settings.mind
+            nightly = on and self._reflect_due(now)
+            learning = on and self.settings.learn and self.learn is not None
             for name, job in (("consolidate", self.consolidate_once if on else None),
-                              ("reflect", self.reflect_once if on and self._reflect_due(now) else None),
+                              ("learn", self.learn_once if learning else None),
+                              ("reflect", self.reflect_once if nightly else None),
+                              ("curate", self.curate_once if nightly and learning else None),
                               ("heartbeat", self.agency.heartbeat_if_due if self.agency else None)):
                 if job is None or not self._idle():
                     continue

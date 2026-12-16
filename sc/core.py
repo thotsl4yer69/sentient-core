@@ -113,11 +113,17 @@ def _start_mind(settings, store, brain, bus):
         agency = Agency(settings, brain, bus=bus, checklist_path=checklist)
         brain.agency = agency
     facts = FactStore(store)
-    mind = Mind(settings, facts, brain, agency=agency)
+    learn = None
+    if settings.mind and settings.learn:
+        from sc.learn import LearnStore
+
+        learn = LearnStore(store)
+    mind = Mind(settings, facts, brain, agency=agency, learn=learn)
     if settings.mind:
         brain.mind = mind
-    logging.getLogger("sc.core").info("mind on (facts=%s decide=%s heartbeat=%s): %s", settings.mind,
-                                      settings.decide, settings.heartbeat, facts.stats())
+    logging.getLogger("sc.core").info("mind on (facts=%s learn=%s decide=%s heartbeat=%s): %s %s", settings.mind,
+                                      learn is not None, settings.decide, settings.heartbeat, facts.stats(),
+                                      learn.stats() if learn else "")
     brain.mind_loop = mind
     return asyncio.get_running_loop().create_task(mind.run(), name="sc-mind")
 

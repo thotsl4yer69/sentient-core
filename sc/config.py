@@ -112,6 +112,13 @@ class Settings:
     mind_reflect_hour: int = 3                  # local hour for the nightly reflection
     mind_self_max_chars: int = 700
     mind_self_max_changed: int = 3              # lines the reflection may change per night
+    # Learning from use (sc/learn.py): lessons from the owner's corrections, one-line summaries of past
+    # talks she can look back on, and a nightly tidy of lessons nobody uses. Needs mind = true.
+    learn: bool = True
+    learn_lessons_k: int = 3                    # relevant lessons per turn (pinned ones come on top)
+    learn_episodes_k: int = 2                   # past-talk summaries when someone asks about the past
+    learn_stale_days: float = 60.0              # a lesson unused this long is retired (restorable)
+    learn_max_lessons: int = 40
     # Agency (sc/agency.py). decide: indirect house asks ("it's too dark") -> the model picks one KEEP
     # action or nothing; KEEP stays the allowlist. heartbeat: a look at the house every interval inside
     # active hours; she says something (MQTT sc/cortana/notice) only when it's worth it, at most
@@ -201,6 +208,9 @@ def _validate(s: Settings) -> None:
     for name in ("mind_interval_s", "mind_consolidate_idle_s", "decide_timeout_s", "heartbeat_interval_s"):
         if getattr(s, name) <= 0:
             raise ValueError(f"{name} must be positive")
+    for name in ("learn_lessons_k", "learn_episodes_k", "learn_stale_days", "learn_max_lessons"):
+        if getattr(s, name) < 0:
+            raise ValueError(f"{name} must be 0 or more")
     if not 0 <= s.mind_reflect_hour <= 23:
         raise ValueError("mind_reflect_hour must be 0-23")
     if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.heartbeat_active_hours.replace(" ", "")):

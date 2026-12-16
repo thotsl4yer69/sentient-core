@@ -143,14 +143,16 @@ store 31 -> 35, recall checked through sc-core.
 ## 6. Acceptance (campaign/TARGET.md)
 
 ```sh
-python3 tools/sc_acceptance.py text                       # B1: 10 turns, context, latency
-python3 tools/sc_acceptance.py memory --seed              # D1/D2 part 1
+# The talking checks (text, memory, resources) store everything they say as the speaker's real
+# memory, so they refuse to run as Jack: give a test person a token and use --user tester.
+python3 tools/sc_acceptance.py --user tester text         # B1: 10 turns, context, latency
+python3 tools/sc_acceptance.py --user tester memory --seed     # D1/D2 part 1
 sudo reboot
-python3 tools/sc_acceptance.py memory --verify            # D1 ≥18/20 after reboot, D2 0/5 leaks
+python3 tools/sc_acceptance.py --user tester memory --verify   # D1 ≥18/20 after reboot, D2 0/5 leaks
 # C1: say "Hey Jarvis" + a question, 10 times, waiting for each reply. Then:
 python3 tools/sc_acceptance.py voice --since "15 min ago"
 python3 tools/sc_acceptance.py exposure --allow 22        # G1 (add 8770 if LAN+TLS)
-python3 tools/sc_acceptance.py resources --minutes 60     # F1
+python3 tools/sc_acceptance.py --user tester resources --minutes 60   # F1
 SC_TEST_LLM_URL=http://127.0.0.1:18080 SC_TEST_STRICT=1 \
   /opt/sc/venv/bin/python -m pytest tests/sc/test_real_model.py -s   # B1 strict, from the checkout
 ```
@@ -516,6 +518,22 @@ is talking, any voice or chat turn pre-empts it, and it adds no model, service o
   published on MQTT `sc/cortana/notice` (`{"text": ..., "ts": ...}`). She acts by herself only on
   entity ids listed in `heartbeat_actions` (empty by default). No private facts go into it.
 
+Learning from use (`sc/learn.py`, `learn = true`, since 2026-12-16), the parts of Hermes Agent that
+fit a 4B model with a 4096-token context. No tool calls (small models claim saves they never make):
+the background lane returns grammar-constrained JSON and the code saves it.
+
+* **Lessons from corrections** (Hermes skills): when Jack corrects her one-on-one ("too long, just
+  the high and if it'll rain"), she distils one short rule and when it applies. A near-duplicate
+  replaces the older rule (kept, retired). When Jack is alone with her, pinned lessons plus the 3
+  closest to what he just said go in the prompt; each use is counted.
+* **Diary of past talks** (Hermes session search): a quiet session with 3+ user lines gets a
+  one- or two-sentence summary (full-text search + embedding). When someone asks about the past
+  ("what did we say about the TV last week?"), the 2 closest summaries they're allowed to see go in
+  the prompt with their dates (1 for voice). Same privacy rule as memories.
+* **Nightly tidy** (Hermes curator), no model: after the 3 AM reflection, lessons unused for 60
+  days are retired and the list is capped at 40. Pinned lessons are never touched; retired ones can
+  be restored. Facts and diary entries are never deleted.
+
 Show the notices in Home Assistant (bridged MQTT), for example:
 
 ```yaml
@@ -532,11 +550,14 @@ mode: queued
 ```
 
 API (a `chat` token; you see only your own facts, and only the owner sees her notes):
-`GET /v1/mind`, `POST /v1/mind/facts/{id}/forget`, `POST /v1/mind/facts/{id}/restore`,
-`POST /v1/mind/self/rollback/{version}`.
+`GET /v1/mind` (facts, diary; for the owner also her notes and lessons),
+`POST /v1/mind/facts/{id}/forget`, `POST /v1/mind/facts/{id}/restore`,
+`POST /v1/mind/self/rollback/{version}`, `POST /v1/mind/lessons/{id}/forget|restore|pin|unpin` (owner).
 
 Install on a running Orin with `sudo bash deploy/v3/cortana-upgrade.sh` (backup, install, stop the
 old stack and Gods Eye / T3MP3ST if still running, Qwen3 4B Instruct as the default model, restart
 sc-core only, health check, automatic rollback on failure). `--dry-run` shows the plan; `status`
 shows the state; `rollback` undoes it. The database only gains tables (schema version unchanged),
-so the previous build still opens it.
+so the previous build still opens it. It also stops sc-core for a moment to take the acceptance-test
+lines out of her memory with `tools/sc_mind_clean.py` (its own backup first; `--keep-test-data`
+skips it; `rollback --with-db` puts them back). `sc_mind_clean.py --show` prints what she remembers.
