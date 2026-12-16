@@ -337,3 +337,13 @@ def test_she_stays_upright_with_her_head_up_when_low(name, most_lean):
         down = math.degrees(math.atan2(-face[1], math.hypot(face[0], face[2])))
         assert lean < most_lean, f"{name} at {m['times'][i]:.2f} s: she hunches {lean:.0f}° forward"
         assert down < 30, f"{name} at {m['times'][i]:.2f} s: her head hangs {down:.0f}° down"
+
+
+def test_hanging_hair_gets_weight_when_a_vrm_loads():
+    """Lillith's hair springs ship with no gravity, so long hair floated up past her head whenever she
+    crouched, knelt or sat. The page weighs hair that hangs down as soon as a VRM loads."""
+    src = (ROOT / "sc" / "avatar" / "web" / "avatar.mjs").read_text(encoding="utf-8")
+    load = src[src.index("async loadVrm("):]
+    load = load[: load.index("\n  }\n")]
+    assert "weighHair(vrm)" in load
+    assert re.search(r"export const HAIR_GRAVITY = 0\.[3-9]", src)

@@ -12,6 +12,32 @@ import { VRMLoaderPlugin, VRMUtils } from './vendor/three-vrm.module.min.js';
 import { VRMAnimationLoaderPlugin, VRMLookAtQuaternionProxy, createVRMAnimationClip } from './vendor/three-vrm-animation.module.min.js';
 import { analyse, sample, VISEMES } from './lipsync.mjs';
 
+// Many VRoid models ship hair with no gravity: it keeps its shape by stiffness alone, so when she
+// drops into a crouch, kneels or sits, long hair floats up past her head and takes a second or two
+// to drift back. Hair that hangs down gets a little weight; strands that point up or out (an ahoge,
+// a swept fringe) are left alone. Standing, long hair hangs a few cm lower than authored.
+export const HAIR_GRAVITY = 0.5;
+export function weighHair(vrm, gravity = HAIR_GRAVITY) {
+  const sb = vrm.springBoneManager, head = vrm.humanoid?.getRawBoneNode('head');
+  if (!sb || !head) return 0;
+  const under = b => { for (let o = b; o; o = o.parent) if (o === head) return true; return false; };
+  vrm.scene.updateMatrixWorld(true);
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  let n = 0;
+  for (const j of sb.joints) {
+    if (!under(j.bone) || j.settings.gravityPower >= gravity) continue;
+    // the way this segment points: to its child, or (for the last joint) on from its parent
+    if (j.child) { j.bone.getWorldPosition(a); j.child.getWorldPosition(b); }
+    else if (j.bone.parent) { j.bone.parent.getWorldPosition(a); j.bone.getWorldPosition(b); }
+    else continue;
+    if (b.y >= a.y) continue;
+    j.settings.gravityPower = gravity;
+    j.settings.gravityDir.set(0, -1, 0);
+    n++;
+  }
+  return n;
+}
+
 const noise = (t, s) => Math.sin(t * 1.3 + s) * 0.5 + Math.sin(t * 0.71 + s * 2.1) * 0.3 + Math.sin(t * 2.3 + s * 0.7) * 0.2;
 const ease = (dt, rate) => 1 - Math.exp(-dt * rate);
 
@@ -181,6 +207,7 @@ export class Avatar {
     VRMUtils.rotateVRM0(vrm); // VRM 0.x faces -Z: turn it to face the camera
     vrm.scene.traverse(o => { o.frustumCulled = false; });
     this.scene.add(vrm.scene);
+    weighHair(vrm);
     this.lookTarget = new THREE.Object3D();
     this.scene.add(this.lookTarget);
     if (vrm.lookAt) {
