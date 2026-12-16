@@ -362,7 +362,7 @@ async def t_clock(args: dict, ctx: ToolContext) -> ToolResult:
             return ToolResult(True, f"{say_date(target)} was {-n} days ago.")
         weeks, rest = divmod(n, 7)
         extra = f" (that's {weeks} week{'s' if weeks != 1 else ''}{f' and {rest} days' if rest else ''})" if n >= 14 else ""
-        return ToolResult(True, f"{say_date(target)} is {n} day{'s' if n != 1 else ''} away{extra}.")
+        return ToolResult(True, f"{say_date(target)} is {n} day{'s' if n != 1 else ''} away{extra}.", data={"days": n})
     return ToolResult(False, f"unknown clock op {op}")
 
 

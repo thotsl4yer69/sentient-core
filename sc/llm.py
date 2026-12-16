@@ -43,6 +43,9 @@ class StreamStats:
     finished: float | None = None
     tokens: int = 0
     finish_reason: str | None = None
+    prompt_tokens: int | None = None      # from llama-server's timings, when it sends them
+    cached_tokens: int | None = None      # prompt tokens reused from the cache (no prefill)
+    prompt_ms: float | None = None
 
     @property
     def first_token_s(self) -> float | None:
@@ -53,10 +56,28 @@ class StreamStats:
         return None if self.finished is None else self.finished - self.started
 
 
+def _read_timings(timings: Any, stats: StreamStats) -> None:
+    """llama-server's last event says how much of the prompt came from cache. A cache that
+    keeps missing is the main reason a reply starts slowly, so it goes in the turn log."""
+    if not isinstance(timings, dict):
+        return
+    try:
+        if "prompt_n" in timings:
+            stats.prompt_tokens = int(timings["prompt_n"])
+        if "cache_n" in timings:
+            stats.cached_tokens = int(timings["cache_n"])
+        if "prompt_ms" in timings:
+            stats.prompt_ms = float(timings["prompt_ms"])
+    except (TypeError, ValueError):
+        pass
+
+
 class LLMClient:
-    def __init__(self, base_url: str, model: str, *, connect_timeout_s: float = 3.0, thinking: bool = False):
+    def __init__(self, base_url: str, model: str, *, connect_timeout_s: float = 3.0, thinking: bool = False,
+                 sampling: dict[str, float] | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.sampling = dict(sampling or {})    # top_p / top_k / min_p sent with every request
         self.connect_timeout_s = connect_timeout_s
         # Reasoning models (Gemma 4, Qwen 3) "think" into reasoning_content
         # first when the template allows it, and llama-server enables it by
@@ -124,6 +145,7 @@ class LLMClient:
             "temperature": temperature,
             "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": self.thinking},
+            **self.sampling,
         }
         if extra:
             payload.update({k: v for k, v in extra.items() if k not in payload})
@@ -196,6 +218,7 @@ class LLMClient:
                         continue
                     if "error" in event:
                         raise LLMError(f"model server error: {event['error']}")
+                    _read_timings(event.get("timings"), stats)
                     for choice in event.get("choices") or []:
                         delta = (choice.get("delta") or {}).get("content")
                         if choice.get("finish_reason"):

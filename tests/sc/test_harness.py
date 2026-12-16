@@ -334,7 +334,8 @@ async def test_failed_checks_tell_her_to_say_she_does_not_know(tmp_path, store, 
     run = await Harness(brain, work=work).run("what's my blood type?", "jack", session_for(store), "chat", [])
     assert run.steps[0].tool == "recall" and not run.steps[0].result.ok
     block = found_block(run)
-    assert "don't remember" in block and "don't invent" in block
+    assert "don't know" in block and "don't invent" in block
+    assert run.ended == "direct" and run.model_calls == 0      # recall already looked; no 20 s second search
 
 
 def test_reply_check_catches_a_wrong_figure():
@@ -521,3 +522,28 @@ async def test_chat_turn_uses_the_harness_end_to_end(tmp_path, tokens, fake_llm)
         assert health["harness"]["work"]["timers"] == 1
     assert store.stats()["memories"] == 0       # a sum and a timer aren't facts about Jack
     store.close()
+
+
+def test_found_block_clock_and_later_notes():
+    from types import SimpleNamespace
+
+    from sc.harness import AgentRun, found_block
+    from sc.tools import ToolResult
+    run = AgentRun(kinds=["time"])
+    run.steps.append(SimpleNamespace(tool="clock", args={}, result=ToolResult(True, "Friday 25 December 2026 is 9 days away.",
+                                                                          data={"days": 9})))
+    text = found_block(run)
+    assert "9 days away" in text and "don't count days yourself" in text and "Say 9, and no other" in text
+    run = AgentRun(kinds=["task"])
+    run.steps.append(SimpleNamespace(tool="later", args={}, result=ToolResult(True, "Started on it in the background.")))
+    assert "get back to them" in found_block(run)
+
+
+def test_found_block_timer_confirmation_names_what_and_when():
+    from types import SimpleNamespace
+
+    from sc.harness import AgentRun, found_block
+    from sc.tools import ToolResult
+    run = AgentRun(kinds=["task"])
+    run.steps.append(SimpleNamespace(tool="timer", args={}, result=ToolResult(True, "Set 'bins' for 7 PM (in 4 hours).")))
+    assert "what it's for and when" in found_block(run)

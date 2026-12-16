@@ -7,9 +7,11 @@ Regressions from the first nano-desktop install (2026-12-12):
   single-person install does not have.
 """
 import importlib.util
+import json
 import os
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -114,12 +116,38 @@ def test_memory_verify_two_people_still_runs_d2(acc, tmp_path, monkeypatch, caps
     assert "PASS D2 privacy" in capsys.readouterr().out
 
 
-def test_talking_checks_refuse_to_run_as_the_owner(acc, monkeypatch):
-    """15 Dec: `text` and `memory --seed` ran as jack and Cortana took the fake dog Biscuit as real."""
-    monkeypatch.setattr(acc, "cmd_text", lambda args: pytest.fail("must not talk as the owner"))
-    with pytest.raises(SystemExit, match="refusing to run 'text' as jack"):
-        acc.main(["--user", "jack", "text"])
+def test_memory_check_refuses_to_run_as_the_owner(acc, monkeypatch):
+    """15 Dec: `memory --seed` ran as jack and Cortana took the fake dog Biscuit as real."""
+    monkeypatch.setattr(acc, "cmd_memory", lambda args: pytest.fail("must not seed as the owner"))
+    with pytest.raises(SystemExit, match="refusing to run 'memory' as jack"):
+        acc.main(["--user", "jack", "memory", "--seed"])
     seen = []
-    monkeypatch.setattr(acc, "cmd_text", lambda args: seen.append(args.user) or True)
-    assert acc.main(["text"]) == 0 and seen == ["tester"]       # default is a test person
-    assert acc.main(["--user", "jack", "--allow-owner", "text"]) == 0 and seen[-1] == "jack"
+    monkeypatch.setattr(acc, "cmd_memory", lambda args: seen.append((args.user, args.test_turns)) or True)
+    assert acc.main(["--user", "jack", "--allow-owner", "memory", "--seed"]) == 0
+    assert seen[-1] == ("jack", False)                            # the memory check really stores
+
+
+def test_other_talking_checks_are_marked_as_tests(acc, monkeypatch):
+    """The text check may run as the owner: every turn carries sc_origin=test, so sc-core keeps nothing."""
+    seen = []
+    monkeypatch.setattr(acc, "cmd_text", lambda args: seen.append((args.user, args.test_turns)) or True)
+    assert acc.main(["--user", "jack", "text"]) == 0 and seen == [("jack", True)]
+    sent = []
+
+    class Resp:
+        headers = types.MappingProxyType({"X-SC-Turn-Id": "t-1"})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            return iter([b'data: {"choices":[{"delta":{"content":"hi"}}]}\n', b"data: [DONE]\n"])
+
+    monkeypatch.setattr(acc, "token", lambda user: "tok")
+    monkeypatch.setattr(acc.urllib.request, "urlopen", lambda req, **kw: sent.append(req.data) or Resp())
+    args = SimpleNamespace(url="http://127.0.0.1:8770", cafile=None, test_turns=True)
+    out, _, _ = acc.chat(args, "jack", "hello")
+    assert out["text"] == "hi" and json.loads(sent[0])["metadata"] == {"sc_origin": "test"}

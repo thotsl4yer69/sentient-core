@@ -18,7 +18,7 @@ from sc.api import create_app
 from sc.auth import load_tokens
 from sc.brain import Brain
 from sc.bus import Bus
-from sc.config import load_settings
+from sc.config import load_settings, sampling
 from sc.embed import MiniLMEncoder
 from sc.home import HomeControl
 from sc.llm import LLMClient
@@ -47,7 +47,7 @@ async def serve(argv: list[str] | None = None) -> int:
     encoder = MiniLMEncoder(models_dir=str(settings.models_dir) if settings.models_dir else None)
     store = MemoryStore(settings.db_path, encoder)
     llm = LLMClient(settings.llm_url, settings.llm_model, connect_timeout_s=settings.llm_connect_timeout_s,
-                    thinking=settings.llm_thinking)
+                    thinking=settings.llm_thinking, sampling=sampling(settings))
     bus = home = senses = None
     if settings.home_control or settings.senses:
         bus = Bus(settings.mqtt_host, settings.mqtt_port, settings.mqtt_user, settings.mqtt_password)

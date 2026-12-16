@@ -147,7 +147,9 @@ def make_app(cfg: Config) -> web.Application:
             return web.json_response({"error": "no user message"}, status=400)
         started = time.monotonic()
         http = await session()
-        payload = {"model": cfg.model, "stream": True, "messages": [{"role": "user", "content": text}]}
+        # Marked as Home Assistant voice, so these lines can be told apart in memory (sc/memory_gate.py).
+        payload = {"model": cfg.model, "stream": True, "messages": [{"role": "user", "content": text}],
+                   "metadata": {"sc_origin": "ha_assist"}}
         headers = {"Authorization": "Bearer " + cfg.token}
         try:
             upstream = await http.post(f"http://{cfg.core}/v1/chat/completions", json=payload, headers=headers)

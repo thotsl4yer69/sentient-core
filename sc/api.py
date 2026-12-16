@@ -30,6 +30,7 @@ from sc.auth import AuthError, Principal, TokenStore, authenticate
 from sc.brain import Brain, TurnRequest
 from sc.config import Settings
 from sc.llm import LLMCancelled, LLMError, LLMTimeout, LLMUnavailable
+from sc.memory_gate import clean_origin
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.api")
@@ -65,6 +66,7 @@ class ChatRequest(BaseModel):
     sc_speaker: str | None = None
     sc_participants: list[str] | None = None
     sc_history: str | None = None   # "client": the messages sent are the whole conversation (ATHENA's New chat)
+    sc_origin: str | None = None    # "test" for checks: nothing is logged or remembered (sc/memory_gate.py)
 
 
 class BackgroundRequest(BaseModel):
@@ -132,6 +134,7 @@ def to_turn_request(body: ChatRequest, who: Principal, known_users: frozenset[st
         participants=tuple(sorted(everyone)),
         text=convo[-1]["content"],
         client_history=prior if (prior or (body.sc_history or meta.get("sc_history")) == "client") else None,
+        origin=clean_origin(body.sc_origin or meta.get("sc_origin")),
     )
 
 
@@ -259,6 +262,7 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
             "facts": [{"id": f.id, "subject": f.subject, "text": f.text, "ts": f.ts,
                        "heard_by": list(f.participants)} for f in facts],
             "last_run": loop.last_run,
+            "dropped_ungrounded_facts": loop.ungrounded,
         }
         if who.user == settings.mind_owner:
             versions = await asyncio.to_thread(loop.facts.block_versions, "self", 10)

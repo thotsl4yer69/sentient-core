@@ -33,6 +33,7 @@ import time
 from dataclasses import dataclass, field
 
 from sc.llm import LLMError
+from sc.memory_gate import personal_question
 from sc.tools import (
     Tool,
     ToolContext,
@@ -90,6 +91,9 @@ def route(text: str) -> list[str]:
     if not t or _SMALL.match(t):
         return []
     kinds = [name for name, pat in _ROUTES if pat.search(t)]
+    # "who's my GP?", "do you know my mum's birthday?": only memory can answer the speaker's own details.
+    if "memory" not in kinds and personal_question(t):
+        kinds.insert(0, "memory")
     # "when is Amy's birthday": a person's own details are something she was told, not a library fact.
     if "lookup" in kinds and "memory" not in kinds and re.search(r"\b(?:[A-Z][a-z]+'s|my|our)\b", t):
         kinds.insert(kinds.index("lookup"), "memory")
@@ -372,6 +376,12 @@ class Harness:
             if run.steps and kind == "voice" and {st.tool for st in run.steps} <= {"recall", "lookup"}:
                 run.ended, run.why = "direct", "nothing found"   # voice: no slower second try
                 return run
+            if (run.steps and set(_uncovered(kinds, run)) <= {"memory"} and personal_question(text)
+                    and any(st.tool == "recall" for st in run.steps)):
+                # Recall already searched facts, past talks, notes and memories for this. Asking the planner
+                # to search again only spends ~20 s on the Orin and invites a guess (16 Dec: the dentist).
+                run.ended, run.why = "direct", "nothing saved"
+                return run
             hint = None
             if self.work is not None:
                 skill = await asyncio.to_thread(self.work.match_skill, text)
@@ -449,7 +459,9 @@ _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
     "house": "You couldn't read or change the house for this. Say so plainly; never claim a change happened.",
-    "memory": "You found nothing saved about this. Say you don't remember or weren't told; don't invent it.",
+    "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
+               "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
+               "weren't told; don't guess, and don't invent a name, number, date or detail."),
     "lookup": ("You couldn't look this up offline. Answer only if you're sure from your own knowledge, and say "
                "it's from memory and might be out of date; otherwise say you don't know."),
     "task": "That couldn't be done. Say plainly what didn't happen.",
@@ -484,10 +496,24 @@ def found_block(run: AgentRun) -> str | None:
         missing.remove("lookup")
     for k in missing:
         lines.append(_COULDNT[k])
+    if "memory" in run.kinds and any(st.tool in ("recall", "note") and st.result.ok for st in run.steps):
+        lines.append("Those lines are what you were told; \"my\" in them means the person you're talking to. "
+                     "Answer from them.")
     if any(st.tool == "lookup" and st.result.ok for st in run.steps):
         lines.append("Use only what the library passages say for the facts, and name the source in a few words.")
     if any(st.tool in ("calc", "convert") and st.result.ok for st in run.steps):
         lines.append("Give the exact figure from the calculation, rounded sensibly; don't redo the maths.")
+    if any(st.tool == "clock" and st.result.ok for st in run.steps):
+        lines.append("Use the date, weekday and day count from the clock exactly as given; don't count days yourself.")
+        for st in run.ok_steps:
+            days = st.result.data.get("days") if st.tool == "clock" and st.result.data else None
+            if days is not None:
+                lines.append(f"The count is {days} days. Say {days}, and no other count.")
+    if any(st.tool == "timer" and st.result.ok and st.result.text.startswith("Set ") for st in run.steps):
+        lines.append("Confirm it in a few words: say what it's for and when, as the timer line gives them.")
+    if any(st.tool == "later" and st.result.ok for st in run.steps):
+        lines.append("You've started on it in the background: say you're on it and will get back to them, and "
+                     "don't answer it now.")
     lines.append("Reply in your own voice. Don't mention tools, steps or this note.")
     return "\n".join(lines)
 

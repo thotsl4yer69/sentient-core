@@ -52,6 +52,7 @@ class Turn:
     status: str = "queued"  # queued, running, completed, cancelled, failed, rejected
     stats: StreamStats = field(default_factory=StreamStats)
     agent: object | None = None  # sc.harness.AgentRun when the tools ran for this turn
+    unknown: bool = False        # a question about the speaker that nothing stored answers (sc/memory_gate.py)
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
