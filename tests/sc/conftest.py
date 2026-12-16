@@ -154,7 +154,7 @@ def real_llm_url():
     port = _free_port()
     proc = subprocess.Popen(
         [binary, "-m", gguf, "--host", "127.0.0.1", "--port", str(port), "--parallel", "1",
-         "-c", "8192", "--jinja", "-t", str(max(1, (os.cpu_count() or 2)))],
+         "-c", "8192", "--jinja", "-t", "2", "--seed", "1"],   # fixed threads: same sums, same greedy answer
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     url = f"http://127.0.0.1:{port}"

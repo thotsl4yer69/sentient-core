@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
+from sc.memory_gate import as_told
 
 logger = logging.getLogger("sc.tools")
 
@@ -527,7 +528,7 @@ async def t_recall(args: dict, ctx: ToolContext) -> ToolResult:
         out += [f"note ({datetime.fromtimestamp(n.ts, tz).strftime('%-d %b')}): {n.text}" for n in notes]
     try:
         mems = await asyncio.to_thread(brain.store.recall, ctx.session, q, k=4, min_score=0.35)
-        out += [f"{m.speaker.capitalize()} said ({datetime.fromtimestamp(m.ts, tz).strftime('%-d %b')}): {m.text}"
+        out += [f"{m.speaker.capitalize()} said ({datetime.fromtimestamp(m.ts, tz).strftime('%-d %b')}): {as_told(m.text)}"
                 for m in mems]
     except Exception:
         logger.exception("recall memories failed")

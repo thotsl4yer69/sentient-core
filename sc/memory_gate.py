@@ -165,3 +165,16 @@ def mentions(found: str, words: set[str]) -> bool:
         return True
     have = set(re.findall(r"[a-z0-9-]+", (found or "").lower().replace("'s", "")))
     return any(w in have or w.rstrip("s") in have or (w + "s") in have for w in words)
+
+
+_TOLD = re.compile(r"^\s*(?:hey \w+,?\s*)?(?:please\s+|can you\s+|could you\s+)?(?:remember|note|don'?t forget|keep in mind)"
+                   r"(?:\s+that)?[,:]?\s+", re.IGNORECASE)
+
+
+def as_told(text: str) -> str:
+    """A remembered saying as the fact itself: "Remember that my dog is called Biscuit" ->
+    "My dog is called Biscuit". The instruction around a fact only gets in the way of reading it."""
+    t = _TOLD.sub("", text, count=1).strip()
+    if not t or t == text.strip():
+        return text
+    return t[0].upper() + t[1:]
