@@ -286,7 +286,10 @@ def test_plain_and_curly_abstention():
 async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_llm, monkeypatch):
     # When the turn's own memories answer a personal question, the notes search adds nothing but noise,
     # and a miss ("found nothing") talked the small CI model out of the answer.
+    from types import SimpleNamespace
+
     from sc import harness
+    from sc.tools import ToolResult
 
     brain, store = _brain(tmp_path, fake_llm.url)
 
@@ -295,7 +298,9 @@ async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_
             return ["memory"]
 
         async def run(self, *a):
-            return harness.AgentRun(kinds=["memory"])
+            run = harness.AgentRun(kinds=["memory"])
+            run.steps.append(SimpleNamespace(tool="recall", args={}, result=ToolResult(False, "nothing found")))
+            return run
 
         def tool_names(self, *a):
             return []
