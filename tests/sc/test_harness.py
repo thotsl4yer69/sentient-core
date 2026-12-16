@@ -457,6 +457,24 @@ def test_vault_indexes_searches_and_notices_deletions(tmp_path):
     v.close()
 
 
+def test_folder_taken_out_of_the_library_is_dropped_on_start(tmp_path):
+    lib, vault = tmp_path / "library", tmp_path / "blackbox" / "vault"
+    lib.mkdir()
+    vault.mkdir(parents=True)
+    (lib / "kettle.md").write_text("Fill the kettle with equal parts white vinegar and water.")
+    (vault / "secret.md").write_text("The blackbox vault holds the lighthouse frequency list.")
+    v = Vault(tmp_path / "k.db", (lib, vault))
+    v.index_some()
+    assert v.search("lighthouse frequency list")
+    v.close()
+    # restarted with only the library: the vault's passages are gone before any indexing runs
+    v = Vault(tmp_path / "k.db", (lib,))
+    assert not v.search("lighthouse frequency list")
+    assert v.search("kettle vinegar water")
+    assert v.count() == 1
+    v.close()
+
+
 def test_library_degrades_cleanly_when_nothing_is_there(tmp_path):
     st = replace(Settings(), db_path=tmp_path / "sc.db", knowledge_dirs=(), kiwix_url="")
     kn = Knowledge.from_settings(st)

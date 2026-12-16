@@ -141,9 +141,42 @@ class Vault:
             self._db.executescript(_SCHEMA)
             self._db.execute(_FTS)
             self.ok = True
+            self.prune_outside()
         except (OSError, sqlite3.Error) as exc:
             logger.warning("vault index off: %s", exc)
             self._db = None
+
+    def _inside(self, path: str) -> bool:
+        for d in self.dirs:
+            for root in {str(d), os.path.realpath(d)}:
+                root = root.rstrip(os.sep)
+                if path == root or path.startswith(root + os.sep):
+                    return True
+        return False
+
+    def prune_outside(self) -> int:
+        """Drop passages from folders that are no longer in the library (say BLACKBOX's vault taken out),
+        straight away on start, so they can't be found while the idle-lane index catches up."""
+        if self._db is None:
+            return 0
+        with self._lock:
+            stale = [r[0] for r in self._db.execute("SELECT path FROM files UNION SELECT DISTINCT path FROM passages")
+                     if not self._inside(r[0])]
+            if not stale:
+                return 0
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                for key in stale:
+                    for (pid,) in self._db.execute("SELECT id FROM passages WHERE path=?", (key,)).fetchall():
+                        self._db.execute("DELETE FROM passages_fts WHERE rowid=?", (pid,))
+                    self._db.execute("DELETE FROM passages WHERE path=?", (key,))
+                    self._db.execute("DELETE FROM files WHERE path=?", (key,))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        logger.info("library: dropped %d file(s) no longer in the library folders", len(stale))
+        return len(stale)
 
     def count(self) -> int:
         if not self.ok:

@@ -15,7 +15,8 @@
 #   2. ATHENA page (deploy/v3/athena-update.sh): swappable avatars, one loaded at a time. Skipped
 #      with a warning if sc-avatar isn't installed.
 #   3. Offline library: a systemd drop-in pointing sc-core at text folders, ZIM files and a running
-#      kiwix-serve, whichever exist on the NVMe. Nothing is downloaded, copied or installed.
+#      kiwix-serve, whichever exist on the NVMe. Nothing is downloaded, copied or installed. BLACKBOX's
+#      vault is never added: the two stay separate.
 #      /mnt/orin-ai/library is made as the place to drop your own notes and manuals.
 #   4. Eval gate: sc-core stopped, then python -m sc.evals runs every real task the old way and with
 #      the new harness against the loaded model; the memory-honesty tasks (say "I don't know" when
@@ -112,17 +113,20 @@ wait_core() {
 
 # ── library discovery (read-only) ───────────────────────────────────────
 LIB_DIRS=(); LIB_ZIMS=(); LIB_KIWIX=""
+is_blackbox() { [[ ${1,,} == *blackbox* ]]; }
 discover_library() {
   local d z u
-  local -a candidates=("$LIBRARY" "$NVME/vault" "$NVME/Vault" "$NVME/knowledge" "$NVME/docs" "$NVME/notes"
-                       "$NVME/blackbox/vault" "$NVME/blackbox/Vault" "$NVME/BLACKBOX/Vault" "$NVME/BLACKBOX/vault")
+  # BLACKBOX's vault is kept out of Cortana's library (Jack, 16 Dec: "Keep them separate"), so nothing
+  # under a blackbox folder is ever added, even through SC_LIBRARY_DIRS or a symlink.
+  local -a candidates=("$LIBRARY" "$NVME/knowledge" "$NVME/docs" "$NVME/notes")
   if [[ -n ${SC_LIBRARY_DIRS:-} ]]; then IFS=: read -r -a extra <<<"$SC_LIBRARY_DIRS"; candidates+=("${extra[@]}"); fi
   for d in "${candidates[@]}"; do
     [[ -d $d ]] || continue
     d=$(readlink -f "$d")
+    if is_blackbox "$d"; then warn "leaving $d out of Cortana's library (BLACKBOX stays separate)"; continue; fi
     [[ " ${LIB_DIRS[*]} " == *" $d "* ]] || LIB_DIRS+=("$d")
   done
-  while IFS= read -r -d '' z; do LIB_ZIMS+=("$z"); done \
+  while IFS= read -r -d '' z; do is_blackbox "$(readlink -f "$z")" || LIB_ZIMS+=("$z"); done \
     < <(find "$NVME" -maxdepth 4 -name '*.zim' -size +1M -print0 2>/dev/null | sort -z)
   if [[ -n ${SC_KIWIX_URL:-} ]]; then LIB_KIWIX=$SC_KIWIX_URL
   else
