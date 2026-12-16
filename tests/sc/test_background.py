@@ -50,13 +50,15 @@ async def test_background_completes_and_passes_extra(fake_llm):
     await eng.llm.close()
 
 
-async def test_run_refuses_background_and_complete_refuses_chat(fake_llm):
+async def test_run_refuses_background_but_complete_serves_any_kind(fake_llm):
     eng = engine_for(fake_llm.url)
     with pytest.raises(ValueError):
         async for _ in eng.run(Turn(kind="background", user="feed"), MSGS):
             pass
-    with pytest.raises(ValueError):
-        await eng.complete(Turn(kind="chat", user="jack"), MSGS)
+    # The tool loop plans a voice or chat turn with complete(); it runs at that turn's priority.
+    turn = Turn(kind="chat", user="agent:jack")
+    assert await eng.complete(turn, MSGS) == "Hello there."
+    assert turn.status == "completed"
     await eng.llm.close()
 
 

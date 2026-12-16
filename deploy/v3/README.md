@@ -143,14 +143,16 @@ store 31 -> 35, recall checked through sc-core.
 ## 6. Acceptance (campaign/TARGET.md)
 
 ```sh
-python3 tools/sc_acceptance.py text                       # B1: 10 turns, context, latency
-python3 tools/sc_acceptance.py memory --seed              # D1/D2 part 1
+# The talking checks (text, memory, resources) store everything they say as the speaker's real
+# memory, so they refuse to run as Jack: give a test person a token and use --user tester.
+python3 tools/sc_acceptance.py --user tester text         # B1: 10 turns, context, latency
+python3 tools/sc_acceptance.py --user tester memory --seed     # D1/D2 part 1
 sudo reboot
-python3 tools/sc_acceptance.py memory --verify            # D1 ≥18/20 after reboot, D2 0/5 leaks
+python3 tools/sc_acceptance.py --user tester memory --verify   # D1 ≥18/20 after reboot, D2 0/5 leaks
 # C1: say "Hey Jarvis" + a question, 10 times, waiting for each reply. Then:
 python3 tools/sc_acceptance.py voice --since "15 min ago"
 python3 tools/sc_acceptance.py exposure --allow 22        # G1 (add 8770 if LAN+TLS)
-python3 tools/sc_acceptance.py resources --minutes 60     # F1
+python3 tools/sc_acceptance.py --user tester resources --minutes 60   # F1
 SC_TEST_LLM_URL=http://127.0.0.1:18080 SC_TEST_STRICT=1 \
   /opt/sc/venv/bin/python -m pytest tests/sc/test_real_model.py -s   # B1 strict, from the checkout
 ```
@@ -329,8 +331,19 @@ three.js 0.170 (MIT) and the model are vendored there.
   licence: everyone, modification and redistribution allowed, no credit required), textures halved by
   `tools/vrma/vrm_light.py` (26 MB -> 15 MB, 7.7 MB gzipped). Rendered with three-vrm 3.6.1 (MIT):
   MToon shading, spring-bone hair, eyes on the camera, an idle loop and a talking loop while she
-  speaks. The old ATHENA screen's Athena GLB (CC0) is still in `models/` and can be chosen in the
-  Model drawer (Avatar). Any `.vrm` or `.glb` put in `models/` shows up there.
+  speaks. Also shipped: "Vita" (VRoid Project sample, CC0, 7 MB) and the old ATHENA screen's
+  Athena GLB (CC0). Any `.vrm` or `.glb` put in `models/` is offered too.
+* **Changing avatar:** the 👤 Avatar button on the stage shows every avatar (picture from its VRM
+  metadata, size, licence on hover). Tapping one swaps it in place: the browser frees the old model
+  (meshes, textures, moves) before loading the new one, so only one is ever held, and the 3D model
+  lives in the viewing browser, not in the Orin's RAM. sc-avatar streams big files from disk instead
+  of caching them, so more avatars cost NVMe space, not memory. The choice is kept on the Orin
+  (`/mnt/orin-ai/sc-avatar/choice.json`), so every screen opens with it. **Add avatar (.vrm)** takes
+  a VRM downloaded from VRoid Hub or elsewhere: it is refused unless its licence lets anyone use it as
+  an avatar; when the licence allows edits and the file is over 12 MB, the browser scales textures
+  over 1024 px down first (the Orin's WiFi is slow); it is stored in `/mnt/orin-ai/sc-avatar/avatars`
+  (up to 12, 120 MB each) and can be removed from the same panel. Switching between a VRM and the
+  GLB reloads the page (different lighting).
 * **Moves** (`moves/*.vrma`, VRM Animation): jump, raise arms, kneel, sit, wave, dance, turn around,
   blow a kiss, nod, crouch, fold arms, cast a spell, plus the idle and talking loops. Say or type the
   move ("jump!", "can you kneel?", "turn around"): the page plays it at once and tells Cortana with
@@ -516,6 +529,22 @@ is talking, any voice or chat turn pre-empts it, and it adds no model, service o
   published on MQTT `sc/cortana/notice` (`{"text": ..., "ts": ...}`). She acts by herself only on
   entity ids listed in `heartbeat_actions` (empty by default). No private facts go into it.
 
+Learning from use (`sc/learn.py`, `learn = true`, since 2026-12-16), the parts of Hermes Agent that
+fit a 4B model with a 4096-token context. No tool calls (small models claim saves they never make):
+the background lane returns grammar-constrained JSON and the code saves it.
+
+* **Lessons from corrections** (Hermes skills): when Jack corrects her one-on-one ("too long, just
+  the high and if it'll rain"), she distils one short rule and when it applies. A near-duplicate
+  replaces the older rule (kept, retired). When Jack is alone with her, pinned lessons plus the 3
+  closest to what he just said go in the prompt; each use is counted.
+* **Diary of past talks** (Hermes session search): a quiet session with 3+ user lines gets a
+  one- or two-sentence summary (full-text search + embedding). When someone asks about the past
+  ("what did we say about the TV last week?"), the 2 closest summaries they're allowed to see go in
+  the prompt with their dates (1 for voice). Same privacy rule as memories.
+* **Nightly tidy** (Hermes curator), no model: after the 3 AM reflection, lessons unused for 60
+  days are retired and the list is capped at 40. Pinned lessons are never touched; retired ones can
+  be restored. Facts and diary entries are never deleted.
+
 Show the notices in Home Assistant (bridged MQTT), for example:
 
 ```yaml
@@ -532,11 +561,71 @@ mode: queued
 ```
 
 API (a `chat` token; you see only your own facts, and only the owner sees her notes):
-`GET /v1/mind`, `POST /v1/mind/facts/{id}/forget`, `POST /v1/mind/facts/{id}/restore`,
-`POST /v1/mind/self/rollback/{version}`.
+`GET /v1/mind` (facts, diary; for the owner also her notes and lessons),
+`POST /v1/mind/facts/{id}/forget`, `POST /v1/mind/facts/{id}/restore`,
+`POST /v1/mind/self/rollback/{version}`, `POST /v1/mind/lessons/{id}/forget|restore|pin|unpin` (owner).
 
 Install on a running Orin with `sudo bash deploy/v3/cortana-upgrade.sh` (backup, install, stop the
 old stack and Gods Eye / T3MP3ST if still running, Qwen3 4B Instruct as the default model, restart
 sc-core only, health check, automatic rollback on failure). `--dry-run` shows the plan; `status`
 shows the state; `rollback` undoes it. The database only gains tables (schema version unchanged),
-so the previous build still opens it.
+so the previous build still opens it. It also stops sc-core for a moment to take the acceptance-test
+lines out of her memory with `tools/sc_mind_clean.py` (its own backup first; `--keep-test-data`
+skips it; `rollback --with-db` puts them back). `sc_mind_clean.py --show` prints what she remembers.
+
+**Purging test facts everywhere (16 Dec).** Word-for-word matching missed paraphrases and her own replies
+that repeated them, so `deploy/v3/cortana-purge.sh` (with `--dry-run`, `check`, `rollback`) removes them by
+their words from every store: chat log, memories, facts, her notes, lessons, diary, and the speech hint.
+It also stops facts going into greetings (the full list only when Jack asks about himself; other facts
+by relevance), and makes ATHENA's New chat start fresh instead of replaying sc-core's last half hour.
+`sudo bash deploy/v3/cortana-purge.sh check` exits 0 only when nothing is left.
+
+## 22. Cortana's harness: tools, checks, skills, timers, notes, offline library (`agent`, `work`)
+
+The model is the same; what's around it is new (`sc/harness.py`, `sc/tools.py`, `sc/workspace.py`,
+`sc/knowledge.py`, `sc/jobs.py`, `sc/context.py`):
+
+* **Rules first, model second.** Clock, dates, sums, conversions, timers, notes, house state and memory
+  lookups are answered by plain code when the question is clear (no model call). Otherwise a short
+  plan/act loop runs: each step is JSON forced by a grammar (`response_format` json_schema), one tool
+  per step, with step and time limits per kind (voice 2 steps/10 s, chat 4/45 s, background 6/140 s).
+* **Tools:** `clock`, `calc` (safe, no eval), `convert`, `house_state`, `house_do`, `timer`, `note`,
+  `recall`, `lookup`, `later` (hands a question to the idle lane and tells you when it's answered).
+* **Says she doesn't know.** Her reply gets a "What you found just now" block; anything that failed
+  or found nothing tells her to say so rather than guess, and figures in her reply are checked
+  against what the tools returned (logged when they differ).
+* **Skills:** when a multi-step answer works, the idle lane writes it down as a skill and reuses it for
+  similar questions; skills that keep failing retire themselves. `GET /v1/work` lists them,
+  `POST /v1/work/skills/{id}/forget` drops one.
+* **Timers and notes** are per person, ring through MQTT `sc/cortana/notice` (the "Cortana notice"
+  automation speaks them), and survive restarts.
+* **Context:** the prompt is fitted to `llm_ctx` (4096), dropping the least useful parts first; long
+  talks get a running summary.
+* **Offline library:** text files (.md .txt .html .pdf ...) in `knowledge_dirs`, ZIM files in
+  `knowledge_zims` (needs `pip install libzim`), or a running kiwix-serve at `kiwix_url`. Whatever
+  exists is used; nothing is downloaded. Drop your own notes and manuals into `/mnt/orin-ai/library`.
+
+New tables only (notes, timers, skills, jobs, summaries), so rolling back to the old code still opens
+the database. `python -m sc.evals --gate` runs 40 tasks the old way and with the harness against the
+loaded model and fails if the harness scores under 75 %, is slower than 12 s for half the voice
+questions, or does worse than the old way.
+
+**One run for everything (16 Dec):** `deploy/v3/cortana-everything.sh` does the memory purge and new
+code (cortana-purge.sh), the ATHENA avatars (athena-update.sh), the library drop-in, the eval gate,
+then a final check that ends `RESULT: PASS` or `RESULT: FAIL`:
+
+    cd /mnt/orin-ai/sentient-core && git fetch && git checkout cortana-learns && git pull
+    sudo bash deploy/v3/cortana-everything.sh --dry-run
+    sudo bash deploy/v3/cortana-everything.sh
+    sudo bash deploy/v3/cortana-everything.sh rollback     # undo all of it
+
+Any failure rolls everything back, except a failed eval gate: then the purge and avatars stay and the
+harness is switched off with a drop-in (`sc-core.service.d/61-cortana-harness-off.conf`).
+
+The run and `rollback` re-start themselves in their own session, so a dropped SSH connection (a phone
+going to sleep) doesn't stop them: the terminal only watches the log, and Ctrl+C stops the watching.
+Reconnect and `tail -f /mnt/orin-ai/backups/cortana-everything/latest.log` to see where it's up to.
+Stopping the run itself (`kill` on its pid) rolls everything back once the current step ends. A run
+killed hard (power cut, `kill -9`, or the first version of this script losing its session) leaves its
+run folder unfinished: the next run refuses to start until `rollback` has undone it, and `rollback`
+always leaves sc-core running.

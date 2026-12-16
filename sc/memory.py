@@ -75,6 +75,31 @@ _FILLER = re.compile(
     r"good (morning|night|evening)|bye|see ya|lol|haha)[\s.!?,]*$",
     re.IGNORECASE,
 )
+# Greetings and small talk: no memories or facts go into the prompt for these, so she answers the
+# greeting instead of reciting what she knows (16 Dec: "hello" got "Teal's still your favourite").
+_SMALL_TALK = re.compile(
+    r"^\s*((hi|hey|hello|hiya|yo|g'?day|morning|evening|good (morning|afternoon|evening|night)|"
+    r"how (are|r) (you|u)( (going|doing|today))?|how'?s it going|what'?s up|sup|ok(ay)?|thanks?( you)?|cheers|"
+    r"yes|yeah|yep|no|nope|bye|see ya|night|lol|haha|nice|cool|great)( (cortana|there|babe|love|mate))?"
+    r"[\s.!?,]*)+$",
+    re.IGNORECASE,
+)
+# He asks about himself: the only time the whole "what you know about Jack" list goes in.
+_ABOUT_SELF = re.compile(
+    r"\b(about me|know about me|who am i|tell me about myself|what do you remember|remember about me|"
+    r"what have i told you)\b",
+    re.IGNORECASE,
+)
+
+
+def is_small_talk(text: str) -> bool:
+    return bool(_SMALL_TALK.match(text or ""))
+
+
+def asks_about_self(text: str) -> bool:
+    return bool(_ABOUT_SELF.search(text or ""))
+
+
 _EXPLICIT = re.compile(r"\b(remember|don'?t forget|note that|keep in mind)\b", re.IGNORECASE)
 # Questions aren't facts: storing "what's my dog's name?" would outrank the
 # answer the next time it's asked.

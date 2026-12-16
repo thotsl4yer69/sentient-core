@@ -12,6 +12,32 @@ import { VRMLoaderPlugin, VRMUtils } from './vendor/three-vrm.module.min.js';
 import { VRMAnimationLoaderPlugin, VRMLookAtQuaternionProxy, createVRMAnimationClip } from './vendor/three-vrm-animation.module.min.js';
 import { analyse, sample, VISEMES } from './lipsync.mjs';
 
+// Many VRoid models ship hair with no gravity: it keeps its shape by stiffness alone, so when she
+// drops into a crouch, kneels or sits, long hair floats up past her head and takes a second or two
+// to drift back. Hair that hangs down gets a little weight; strands that point up or out (an ahoge,
+// a swept fringe) are left alone. Standing, long hair hangs a few cm lower than authored.
+export const HAIR_GRAVITY = 0.5;
+export function weighHair(vrm, gravity = HAIR_GRAVITY) {
+  const sb = vrm.springBoneManager, head = vrm.humanoid?.getRawBoneNode('head');
+  if (!sb || !head) return 0;
+  const under = b => { for (let o = b; o; o = o.parent) if (o === head) return true; return false; };
+  vrm.scene.updateMatrixWorld(true);
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  let n = 0;
+  for (const j of sb.joints) {
+    if (!under(j.bone) || j.settings.gravityPower >= gravity) continue;
+    // the way this segment points: to its child, or (for the last joint) on from its parent
+    if (j.child) { j.bone.getWorldPosition(a); j.child.getWorldPosition(b); }
+    else if (j.bone.parent) { j.bone.parent.getWorldPosition(a); j.bone.getWorldPosition(b); }
+    else continue;
+    if (b.y >= a.y) continue;
+    j.settings.gravityPower = gravity;
+    j.settings.gravityDir.set(0, -1, 0);
+    n++;
+  }
+  return n;
+}
+
 const noise = (t, s) => Math.sin(t * 1.3 + s) * 0.5 + Math.sin(t * 0.71 + s * 2.1) * 0.3 + Math.sin(t * 2.3 + s * 0.7) * 0.2;
 const ease = (dt, rate) => 1 - Math.exp(-dt * rate);
 
@@ -131,6 +157,42 @@ export class Avatar {
       new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(g), transparent: true, depthWrite: false }));
     s.rotation.x = -Math.PI / 2; s.position.y = this.floor + 0.002;
     this.scene.add(s);
+    this.shadowMesh = s;
+  }
+
+  /** Change to another VRM without reloading the page. The one showing now is taken out and its
+   *  meshes, textures and moves are freed first, so only one avatar is ever held (GPU and RAM). */
+  swap(url) {
+    if (this.kind !== 'vrm' || !/\.vrm(\?|$)/i.test(url)) return Promise.reject(new Error('only VRM to VRM swaps in place'));
+    this.ready = this.ready.catch(() => null).then(() => {
+      this.unloadVrm();
+      return this.loadVrm(url);
+    }).catch(e => {
+      this.onstatus(`That avatar didn't load (${e.message || e}). Chat still works.`);
+      throw e;
+    });
+    return this.ready;
+  }
+
+  unloadVrm() {
+    this.loaded = false;
+    const vrm = this.vrm;
+    if (this.mixer) {
+      this.mixer.stopAllAction();
+      for (const clip of Object.values(this.moves)) this.mixer.uncacheClip(clip);
+      if (vrm) this.mixer.uncacheRoot(vrm.scene);
+    }
+    this.mixer = null; this.moves = {}; this.move = null; this.idle = this.talk = null; this.talking = false;
+    if (vrm) { this.scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); }
+    this.vrm = null; this.headBone = null; this.meta = null;
+    if (this.lookTarget) { this.scene.remove(this.lookTarget); this.lookTarget = null; }
+    if (this.shadowMesh) {
+      const s = this.shadowMesh;
+      this.scene.remove(s); s.geometry.dispose(); s.material.map?.dispose(); s.material.dispose();
+      this.shadowMesh = null;
+    }
+    this.base = {}; this.height = 0; this.camY = null; this.level = 0;
+    this.renderer.renderLists.dispose();
   }
 
   // ── VRM ───────────────────────────────────────────────────────────────
@@ -145,6 +207,7 @@ export class Avatar {
     VRMUtils.rotateVRM0(vrm); // VRM 0.x faces -Z: turn it to face the camera
     vrm.scene.traverse(o => { o.frustumCulled = false; });
     this.scene.add(vrm.scene);
+    weighHair(vrm);
     this.lookTarget = new THREE.Object3D();
     this.scene.add(this.lookTarget);
     if (vrm.lookAt) {
@@ -186,22 +249,33 @@ export class Avatar {
 
   async loadMove(name) {
     if (this.moves[name]) return this.moves[name];
+    const vrm = this.vrm;
     const loader = new GLTFLoader();
     loader.register(p => new VRMAnimationLoaderPlugin(p));
     const gltf = await new Promise((resolve, reject) => loader.load(`moves/${encodeURIComponent(name)}.vrma`, resolve, undefined, reject));
     const anim = gltf.userData.vrmAnimations?.[0];
     if (!anim) throw new Error(`${name}.vrma has no VRM animation`);
-    const clip = createVRMAnimationClip(anim, this.vrm);
+    // the avatar was swapped while the file came in: this clip would drive the wrong skeleton
+    if (!vrm || this.vrm !== vrm) throw new Error('avatar changed');
+    const clip = createVRMAnimationClip(anim, vrm);
     clip.name = name;
     this.moves[name] = clip;
     return clip;
   }
 
-  /** Play a one-shot move (a .vrma in moves/), then go back to idle. Resolves when it starts. */
+  /** Play a one-shot move (a .vrma in moves/), then go back to idle. Resolves when it starts.
+   *  If the avatar is swapped while the move's file loads, it plays on the new one instead. */
   async play(name) {
     if (this.kind !== 'vrm') return false;
-    await this.ready;
-    const clip = await this.loadMove(name);
+    let clip;
+    for (let tries = 0; ; tries++) {
+      await this.ready;
+      const vrm = this.vrm;
+      try { clip = await this.loadMove(name); } catch (e) { if (this.vrm === vrm || tries > 2) throw e; }
+      if (clip && this.loaded && this.vrm === vrm) break;
+      clip = null;
+      if (tries > 2) return false;
+    }
     const action = this.mixer.clipAction(clip);
     action.reset();
     action.setLoop(THREE.LoopOnce, 1);

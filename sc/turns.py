@@ -51,6 +51,7 @@ class Turn:
     reason: str | None = None
     status: str = "queued"  # queued, running, completed, cancelled, failed, rejected
     stats: StreamStats = field(default_factory=StreamStats)
+    agent: object | None = None  # sc.harness.AgentRun when the tools ran for this turn
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -222,7 +223,10 @@ class TurnEngine:
         temperature: float | None = None,
         extra: dict | None = None,
     ) -> str:
-        """Run a ``background`` turn to the end and return the whole reply.
+        """Run a turn to the end and return the whole reply (no streaming to anyone).
+
+        Mostly for ``background`` turns. The agent loop also uses it for its short planning steps inside a
+        person's turn, with that turn's kind, so a step keeps the person's priority.
 
         A voice or chat turn pre-empts it at any point; the partial text is
         thrown away and the turn queues again, up to ``background_retries``
@@ -230,9 +234,8 @@ class TurnEngine:
         within its queue deadline, and LLMTimeout / LLMUnavailable / LLMError
         like :meth:`run`.
         """
-        if turn.kind != "background":
-            raise ValueError("complete() is for background turns")
         lim = self._register(turn)
+        retries = self.background_retries if turn.kind == "background" else (1 if turn.kind == "chat" else 0)
         tokens = lim.max_tokens if max_tokens is None else max(1, min(max_tokens, lim.max_tokens))
         temp = self.temperature if temperature is None else temperature
         attempts = 0
@@ -259,7 +262,7 @@ class TurnEngine:
                     turn.status = "completed"
                     return "".join(parts)
                 except LLMCancelled:
-                    if turn.reason == "preempted" and attempts < self.background_retries:
+                    if turn.reason == "preempted" and attempts < retries:
                         attempts += 1
                         turn.reason = None
                         turn.cancel = asyncio.Event()

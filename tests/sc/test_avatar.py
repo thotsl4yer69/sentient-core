@@ -16,6 +16,7 @@ from sc.avatar.server import (
     WEB,
     AppStatus,
     Config,
+    chosen_avatar,
     clean_chat,
     list_avatars,
     list_moves,
@@ -23,6 +24,9 @@ from sc.avatar.server import (
     make_server,
     meminfo,
     temperature,
+    vrm_licence,
+    vrm_meta,
+    vrm_thumbnail,
     vrm_title,
 )
 
@@ -118,7 +122,7 @@ def web(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def avatar(web: Path):
+def avatar(web: Path, tmp_path: Path):
     FakeCore.seen = []
     FakePicker.used = []
     core = ThreadingHTTPServer(("127.0.0.1", 0), FakeCore)
@@ -130,7 +134,8 @@ def avatar(web: Path):
         "brain": {"up": True, "name": "Cortana brain", "detail": "active", "url": "", "note": ""},
         "_summary": {"up": 2, "total": 2, "down": [], "text": "2 of 2 up"}})
     cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, core_host="127.0.0.1",
-                 core_port=core.server_address[1], picker_port=picker.server_address[1], user="jack")
+                 core_port=core.server_address[1], picker_port=picker.server_address[1], user="jack",
+                 state=tmp_path / "state")
     server = make_server(cfg, apps=apps)
     _serve(server)
 
@@ -277,6 +282,7 @@ def test_clean_chat_keeps_only_the_words():
     ]}).encode()
     body = json.loads(clean_chat(raw))
     assert body["stream"] is True and body["model"] == "cortana"
+    assert body["sc_history"] == "client"   # New chat on the page really starts fresh
     assert body["messages"] == [
         {"role": "user", "content": "What time is it?"},
         {"role": "assistant", "content": "It is ten to seven."},
@@ -301,7 +307,8 @@ def test_the_shipped_page_is_complete():
     """The real sc/avatar/web: every file the page imports is there (no CDN: the page works offline)."""
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert "__REV__" in html and "athena.mjs" in html
-    for rel in ("athena.mjs", "athena.css", "avatar.mjs", "lipsync.mjs", "models/athena.glb", "models/lillith.vrm",
+    for rel in ("athena.mjs", "athena.css", "avatar.mjs", "avatars.mjs", "lipsync.mjs", "models/athena.glb",
+                "models/lillith.vrm", "models/vita.vrm",
                 "vendor/three-vrm.module.min.js", "vendor/three-vrm-animation.module.min.js",
                 "moves/idle.vrma", "moves/talk.vrma", "moves/moves.json",
                 "vendor/three/three.module.min.js", "vendor/three/addons/loaders/GLTFLoader.js",
@@ -432,10 +439,10 @@ def test_https_listener_serves_the_page_and_the_ca(web, tmp_path):
 
 
 def test_the_shipped_avatars_and_moves():
-    """Lillith (VRM, the default) and Athena (GLB, the fallback); the moves Jack asked for, each a VRMA."""
+    """Lillith (VRM, the default), Vita (VRM) and Athena (GLB, the fallback); the moves Jack asked for."""
     avatars = {a["url"]: a for a in list_avatars(WEB)}
     assert avatars["models/lillith.vrm"]["name"] == "Lillith - Alt Bane" and avatars["models/lillith.vrm"]["kind"] == "vrm"
-    assert avatars["models/athena.glb"]["kind"] == "glb"
+    assert avatars["models/athena.glb"]["kind"] == "glb" and avatars["models/vita.vrm"]["mb"] < 10
     assert avatars["models/lillith.vrm"]["mb"] < 20
     moves = {m["name"]: m for m in list_moves(WEB)}
     for name in ("idle", "jump", "raise-arms", "kneel", "sit", "wave", "dance", "turn-around"):
@@ -456,3 +463,152 @@ def test_avatars_and_moves_are_read_from_their_folders(web):
     names = [a["url"] for a in list_avatars(web)]
     assert names == ["models/athena.glb", "models/other.vrm"]
     assert vrm_title(web / "models" / "other.vrm") == ("", "")
+
+
+# ── swappable avatars ─────────────────────────────────────────────────────
+PNG = b"\x89PNG\r\n\x1a\n" + b"thumb" * 20
+BONES = ["hips", "spine", "head", "leftUpperArm", "rightUpperArm"]
+
+
+def make_vrm(*, version: str = "0", everyone: bool = True, bones: list[str] = BONES, title: str = "Test Avatar",
+             pad: int = 0) -> bytes:
+    """A small VRM: metadata, a humanoid, and a thumbnail image in the binary chunk."""
+    blob = PNG + b"\0" * ((4 - len(PNG) % 4) % 4) + b"\0" * pad
+    gltf = {"asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(PNG)}],
+            "images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}]}
+    if version == "0":
+        gltf["extensions"] = {"VRM": {"meta": {
+            "title": title, "author": "Someone", "texture": 0,
+            "allowedUserName": "Everyone" if everyone else "OnlyAuthor", "licenseName": "Other",
+            "otherPermissionUrl": "https://hub.vroid.com/license?allowed_to_use_user=everyone&modification=allow"},
+            "humanoid": {"humanBones": [{"bone": b, "node": i} for i, b in enumerate(bones)]}}}
+    else:
+        gltf["extensions"] = {"VRMC_vrm": {"specVersion": "1.0", "meta": {
+            "name": title, "authors": ["A", "B"], "thumbnailImage": 0,
+            "avatarPermission": "everyone" if everyone else "onlyAuthor", "modification": "prohibited",
+            "creditNotation": "required"},
+            "humanoid": {"humanBones": {b: {"node": i} for i, b in enumerate(bones)}}}}
+    js = json.dumps(gltf).encode()
+    js += b" " * ((4 - len(js) % 4) % 4)
+    total = 12 + 8 + len(js) + 8 + len(blob)
+    return (b"glTF" + (2).to_bytes(4, "little") + total.to_bytes(4, "little")
+            + len(js).to_bytes(4, "little") + b"JSON" + js
+            + len(blob).to_bytes(4, "little") + b"BIN\0" + blob)
+
+
+def test_vrm_metadata_licence_and_thumbnail(tmp_path):
+    v0, v1 = tmp_path / "a.vrm", tmp_path / "b.vrm"
+    v0.write_bytes(make_vrm())
+    v1.write_bytes(make_vrm(version="1", title="Second"))
+    assert vrm_title(v0) == ("Test Avatar", "Someone") and vrm_title(v1) == ("Second", "A, B")
+    assert vrm_thumbnail(v0) == (PNG, "image/png") and vrm_thumbnail(v1) == (PNG, "image/png")
+    from sc.avatar.server import gltf_json
+
+    lic0 = vrm_licence(*vrm_meta(gltf_json(v0)[0]))
+    assert lic0["use"] and lic0["modify"] and lic0["text"].startswith("VRoid Hub licence")
+    lic1 = vrm_licence(*vrm_meta(gltf_json(v1)[0]))
+    assert lic1["use"] and not lic1["modify"] and lic1["credit"]
+    shipped = {a["url"]: a for a in list_avatars(WEB)}
+    assert shipped["models/vita.vrm"]["name"] == "Vita" and "anyone may use it" in shipped["models/vita.vrm"]["licence"]
+
+
+def test_big_files_are_streamed_from_disk_not_cached(avatar, web):
+    big = web / "models" / "big.vrm"
+    big.write_bytes(make_vrm(pad=3 << 20))
+    resp, data = avatar("GET", "/models/big.vrm", headers={"Accept-Encoding": "gzip"})
+    assert resp.status == 200 and data == big.read_bytes()
+    assert resp.getheader("Content-Encoding") is None and resp.getheader("Cache-Control") == "public, max-age=86400"
+    etag = resp.getheader("ETag")
+    resp, data = avatar("GET", "/models/big.vrm", headers={"If-None-Match": etag})
+    assert resp.status == 304 and data == b""
+    resp, data = avatar("HEAD", "/models/big.vrm")
+    assert resp.status == 200 and data == b"" and resp.getheader("Content-Length") == str(big.stat().st_size)
+    resp, _ = avatar("GET", "/models/athena.glb")  # small files are still cached (and gzipped)
+    assert resp.status == 200
+
+
+def test_the_chosen_avatar_is_remembered_for_every_screen(avatar, web, tmp_path):
+    (web / "models" / "lillith.vrm").write_bytes(make_vrm(title="Lillith"))
+    (web / "models" / "vita.vrm").write_bytes(make_vrm(title="Vita"))
+    resp, data = avatar("GET", "/api/avatars")
+    j = json.loads(data)
+    assert j["default"] == "models/lillith.vrm" and j["can_add"] is True
+    vita = next(a for a in j["avatars"] if a["url"] == "models/vita.vrm")
+    assert vita["thumb"] and not vita["added"] and vita["name"] == "Vita"
+    resp, data = avatar("POST", "/api/avatar", json.dumps({"url": "models/vita.vrm"}).encode())
+    assert resp.status == 200 and json.loads(data)["saved"] is True
+    assert json.loads(avatar("GET", "/api/avatars")[1])["default"] == "models/vita.vrm"
+    for bad in ("models/nope.vrm", "../secret.txt", "models/../../secret.txt", "index.html"):
+        resp, _ = avatar("POST", "/api/avatar", json.dumps({"url": bad}).encode())
+        assert resp.status == 400, bad
+    (web / "models" / "vita.vrm").unlink()  # a chosen avatar that went away: back to the default
+    assert chosen_avatar(web, tmp_path / "state") == "models/lillith.vrm"
+    resp, data = avatar("GET", "/api/avatar-thumb?url=models/lillith.vrm")
+    assert resp.status == 200 and data == PNG and resp.getheader("Content-Type") == "image/png"
+    assert avatar("GET", "/api/avatar-thumb?url=models/athena.glb")[0].status == 404
+
+
+def test_an_avatar_added_from_the_screen(avatar, web, tmp_path):
+    resp, data = avatar("POST", "/api/avatars/upload?name=My%20Fancy%20Girl%21.vrm", make_vrm(version="1", title="Fancy"),
+                        {"Content-Type": "application/octet-stream"})
+    assert resp.status == 200, data
+    added = json.loads(data)["avatar"]
+    assert added["url"] == "user-avatars/my-fancy-girl.vrm" and added["added"] and added["name"] == "Fancy"
+    stored = tmp_path / "state" / "avatars" / "my-fancy-girl.vrm"
+    assert stored.is_file() and not list(stored.parent.glob(".upload-*"))
+    resp, data = avatar("GET", "/user-avatars/my-fancy-girl.vrm")
+    assert resp.status == 200 and data == stored.read_bytes()
+    urls = [a["url"] for a in json.loads(avatar("GET", "/api/avatars")[1])["avatars"]]
+    assert "user-avatars/my-fancy-girl.vrm" in urls
+    # the same name again gets its own file
+    resp, data = avatar("POST", "/api/avatars/upload?name=my-fancy-girl.vrm", make_vrm())
+    assert json.loads(data)["avatar"]["url"] == "user-avatars/my-fancy-girl-2.vrm"
+    # chosen, then removed: the choice goes back to the default
+    avatar("POST", "/api/avatar", json.dumps({"url": "user-avatars/my-fancy-girl.vrm"}).encode())
+    resp, data = avatar("POST", "/api/avatars/remove", json.dumps({"url": "user-avatars/my-fancy-girl.vrm"}).encode())
+    assert resp.status == 200 and json.loads(data)["default"] == "models/lillith.vrm" and not stored.exists()
+    # shipped avatars can't be removed, and nothing outside the folder is served
+    resp, _ = avatar("POST", "/api/avatars/remove", json.dumps({"url": "models/athena.glb"}).encode())
+    assert resp.status == 403 and (web / "models" / "athena.glb").exists()
+    for path in ("/user-avatars/../avatars/my-fancy-girl-2.vrm", "/user-avatars/.upload-x.part", "/user-avatars/"):
+        assert avatar("GET", path)[0].status == 404, path
+
+
+def test_added_avatars_are_checked(avatar, tmp_path):
+    cases = [
+        (b"not a vrm at all" * 10, "isn't a VRM"),
+        (make_vrm(everyone=False), "licence"),
+        (make_vrm(version="1", everyone=False), "licence"),
+        (make_vrm(bones=["hips"]), "humanoid"),
+    ]
+    for body, why in cases:
+        resp, data = avatar("POST", "/api/avatars/upload?name=x.vrm", body)
+        assert resp.status == 400 and why in json.loads(data)["error"]["message"], why
+    gltf = make_vrm().replace(b'"VRM"', b'"XYZ"')
+    resp, data = avatar("POST", "/api/avatars/upload?name=x.vrm", gltf)
+    assert resp.status == 400 and "not a VRM" in json.loads(data)["error"]["message"]
+    assert not list((tmp_path / "state" / "avatars").glob("*"))
+    resp, _ = avatar("POST", "/api/avatars/upload?name=x.vrm", b"", {"Content-Length": "0"})
+    assert resp.status == 413
+    resp, _ = avatar("POST", "/api/avatars/upload?name=x.vrm", b"x", {"Content-Length": str(200 << 20)})
+    assert resp.status == 413
+
+
+def test_without_a_state_folder_avatars_still_switch(web):
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, user="jack")
+    server = make_server(cfg)
+    _serve(server)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        conn.request("GET", "/api/avatars")
+        j = json.loads(conn.getresponse().read())
+        assert j["can_add"] is False and j["default"] == "models/lillith.vrm"
+        conn.request("POST", "/api/avatar", body=json.dumps({"url": "models/athena.glb"}))
+        assert json.loads(conn.getresponse().read()) == {"avatar": "models/athena.glb", "saved": False}
+        conn.request("POST", "/api/avatars/upload?name=a.vrm", body=make_vrm())
+        assert conn.getresponse().status == 503
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,5 +1,6 @@
 // ATHENA screen: Cortana chat (sc-core), spoken replies with lip sync, model picker, Orin apps.
 import { Avatar, Speaker } from './avatar.mjs';
+import { licence, lighten, postJson, readGlb, upload } from './avatars.mjs';
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -9,14 +10,15 @@ const MAX_TURNS = 16;
 // ── avatar + voice ────────────────────────────────────────────────────────
 const views = ['portrait', 'bust', 'full'];
 let view = params.get('view') || localStorage.getItem('athena.view') || 'bust';
-// Which avatar: ?model=…, else the one chosen on this screen before, else the server's default.
+// Which avatar: ?model=…, else the one chosen on any screen (kept by the Orin), else the one chosen
+// on this screen (when the Orin can't keep it), else the default.
 const getJson = (u, d) => fetch(u, { cache: 'no-store' }).then(r => r.json()).catch(() => d);
 const [avatarList, moveList] = await Promise.all([
   getJson('api/avatars', { avatars: [], default: 'models/lillith.vrm' }),
   getJson('api/moves', { moves: [] }),
 ]);
 const known = avatarList.avatars.map(a => a.url);
-let modelUrl = params.get('model') || localStorage.getItem('athena.avatar');
+let modelUrl = params.get('model') || (avatarList.can_add ? avatarList.default : localStorage.getItem('athena.avatar'));
 if (!modelUrl || (known.length && !known.includes(modelUrl))) modelUrl = avatarList.default;
 const avatar = new Avatar($('avatar'), {
   model: modelUrl, view,
@@ -140,7 +142,7 @@ if (MOVES.length && avatar.kind === 'vrm') {
     return b;
   }));
   $('moves-btn').hidden = false;
-  $('moves-btn').onclick = () => { menu.hidden = !menu.hidden; };
+  $('moves-btn').onclick = () => { menu.hidden = !menu.hidden; $('avatar-panel').hidden = true; };
 }
 
 let abort = null;
@@ -271,12 +273,101 @@ async function micStart() {
 function micStop() { if (rec && rec.state === 'recording') rec.stop(); }
 $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStart());
 
-// ── avatar picker ─────────────────────────────────────────────────────────
+// ── avatar picker: one avatar loaded at a time ───────────────────────────
 {
-  const sel = $('avatars');
-  sel.replaceChildren(...avatarList.avatars.map(a => new Option(`${a.name}${a.author ? ' · ' + a.author : ''} (${a.mb} MB)`, a.url)));
-  sel.value = modelUrl;
-  sel.onchange = () => { localStorage.setItem('athena.avatar', sel.value); location.reload(); };
+  const panel = $('avatar-panel'), grid = $('avatar-grid'), note = $('avatar-status');
+  let list = avatarList.avatars, canAdd = !!avatarList.can_add, switching = false;
+  const say = t => { note.textContent = t; };
+  function card(a) {
+    const el = document.createElement('div');
+    el.className = 'av' + (a.url === modelUrl ? ' on' : '');
+    const pick = document.createElement('button');
+    pick.type = 'button'; pick.className = 'av-pick';
+    pick.title = [a.name, a.author && `by ${a.author}`, a.licence].filter(Boolean).join(' · ');
+    const pic = document.createElement(a.thumb ? 'img' : 'span');
+    pic.className = 'av-pic';
+    if (a.thumb) { pic.src = `api/avatar-thumb?url=${encodeURIComponent(a.url)}`; pic.alt = ''; pic.loading = 'lazy'; } else pic.textContent = a.name.slice(0, 1);
+    const name = document.createElement('b'); name.textContent = a.name;
+    const small = document.createElement('small');
+    small.textContent = `${a.mb} MB${a.added ? ' · added' : ''}${a.url === modelUrl ? ' · on screen' : ''}`;
+    pick.append(pic, name, small);
+    pick.onclick = () => useAvatar(a.url);
+    el.append(pick);
+    if (a.added) {
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'av-rm'; rm.title = `Remove ${a.name} from ATHENA`; rm.textContent = '✕';
+      rm.onclick = () => removeAvatar(a);
+      el.append(rm);
+    }
+    return el;
+  }
+  function paint() {
+    grid.replaceChildren(...list.map(card));
+    $('avatar-add').hidden = !canAdd;
+  }
+  async function refresh() {
+    const j = await getJson('api/avatars', null);
+    if (j) { list = j.avatars; canAdd = !!j.can_add; }
+    paint();
+  }
+  async function useAvatar(url) {
+    if (switching || url === modelUrl) return;
+    const a = list.find(x => x.url === url), before = modelUrl;
+    const remember = u => { localStorage.setItem('athena.avatar', u); return postJson('api/avatar', { url: u }).catch(() => null); };
+    await remember(url); // remembered for every screen
+    const inPlace = avatar.kind === 'vrm' && /\.vrm$/i.test(url);
+    if (!inPlace || params.get('model')) { // the lighting differs (or ?model= pins one): reload, keeping the other settings
+      const keep = new URLSearchParams(location.search); keep.delete('model');
+      location.href = location.pathname + (keep.size ? `?${keep}` : '');
+      return;
+    }
+    switching = true;
+    speaker.stop();
+    modelUrl = url; paint();
+    say(`Loading ${a?.name || 'avatar'}… ${a && a.mb > 15 ? 'big ones take a few minutes the first time over the Orin\'s WiFi.' : ''}`);
+    try {
+      await avatar.swap(url); avatar.setView(view); say('');
+    } catch (e) {
+      // put the one that worked back, so the screen isn't left empty and the next load isn't broken
+      const back = before && before !== url && /\.vrm$/i.test(before) ? before : '';
+      modelUrl = back; paint();
+      say(`${a?.name || 'That avatar'} didn't load (${e.message || e}).${back ? ' Putting the last one back.' : ''}`);
+      if (back) { await remember(back); await avatar.swap(back).then(() => avatar.setView(view)).catch(() => null); }
+    }
+    switching = false;
+  }
+  async function removeAvatar(a) {
+    if (!confirm(`Remove ${a.name} from ATHENA? You can add the file again later.`)) return;
+    try {
+      const j = await postJson('api/avatars/remove', { url: a.url });
+      list = list.filter(x => x.url !== a.url);
+      if (a.url === modelUrl) { modelUrl = ''; await useAvatar(j.default); } else paint();
+      say(`${a.name} removed.`);
+    } catch (e) { say(`Couldn't remove it: ${e.message}`); }
+  }
+  $('avatar-file').onchange = async e => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    $('avatar-add').disabled = true;
+    try {
+      let buf = await file.arrayBuffer();
+      const glb = readGlb(buf), lic = glb ? licence(glb.json) : { vrm: false };
+      if (!lic.vrm) throw new Error('that isn\'t a VRM avatar (download the .vrm file from VRoid Hub or similar)');
+      if (!lic.use) throw new Error('its licence doesn\'t let just anyone use it as an avatar');
+      const before = buf.byteLength;
+      if (lic.modify && before > 12 << 20) buf = await lighten(buf, { onstep: say });
+      const mb = n => (n / 1048576).toFixed(1);
+      const lighter = buf.byteLength < before ? ` (made lighter: ${mb(before)} → ${mb(buf.byteLength)} MB)` : '';
+      const j = await upload(buf, file.name, f => say(`Sending to the Orin… ${Math.round(f * 100)}%${lighter}`));
+      say(`${j.avatar.name} added${lighter}. Tap it to load it.`);
+      await refresh();
+    } catch (err) { say(`Not added: ${err.message || err}.`); }
+    $('avatar-add').disabled = false;
+  };
+  $('avatar-add').onclick = () => $('avatar-file').click();
+  $('avatar-btn').onclick = () => { panel.hidden = !panel.hidden; $('moves-menu').hidden = true; if (!panel.hidden) refresh(); };
+  paint();
 }
 
 // ── model picker ──────────────────────────────────────────────────────────

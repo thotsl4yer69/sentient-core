@@ -401,6 +401,12 @@ if (( AVATAR )); then
     || warn "sc-avatar talks as 'jack' (SC_AVATAR_USER in sc-avatar.service): no 'jack chat' token in $ETC/tokens"
   grep -q '^tts_voice' "$ETC/sc.toml" 2>/dev/null \
     || warn "tts_voice is not set in $ETC/sc.toml: the avatar will chat but not speak (README section 12)"
+  # avatars added from the ATHENA screen (SC_AVATAR_STATE in sc-avatar.service), on the NVMe
+  if [[ -d /mnt/orin-ai ]]; then
+    run install -d -m 0750 -o sc -g sc /mnt/orin-ai/sc-avatar
+  else
+    warn "/mnt/orin-ai is missing: ATHENA can switch avatars but not add new ones"
+  fi
 fi
 
 # ── model picker (optional) ─────────────────────────────────────────────
