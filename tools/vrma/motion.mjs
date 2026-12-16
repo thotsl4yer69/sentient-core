@@ -201,6 +201,17 @@ export function upright(move, skel, { lean = 8, look = 14 } = {}) {
   return move;
 }
 
+/** A held pose clip (it starts and ends already down, like Quaternius's crouch) gets a way in from
+ *  standing and a way back up, so the page doesn't drop her into it in a 0.35 s cross-fade. */
+export function easeInOutOf(move, idle, { down = 0.95, up = 0.9 } = {}) {
+  const stand = idle.frames[0], first = move.frames[0], last = move.frames[move.frames.length - 1];
+  const n1 = Math.round(down * FPS), n2 = Math.round(up * FPS);
+  const into = Array.from({ length: n1 }, (_, i) => blendPose(stand, first, easeInOut(i / n1)));
+  const out = Array.from({ length: n2 }, (_, i) => blendPose(last, stand, easeInOut((i + 1) / n2)));
+  move.frames = [...into, ...move.frames, ...out];
+  return move;
+}
+
 // ── hand-keyed moves, layered on idle ────────────────────────────────────
 const D2R = Math.PI / 180;
 const eulerQ = e => new T.Quaternion().setFromEuler(new T.Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
