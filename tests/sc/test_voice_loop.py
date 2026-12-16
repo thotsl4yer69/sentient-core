@@ -363,4 +363,6 @@ async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_pro
     assert last.first_audio_s is not None, f"answered but said nothing: {summary}"
     core_log = (tmp_path / "core.log").read_text(errors="replace").splitlines()
     trail = [ln[-240:] for ln in core_log if "memory gate" in ln or " kind=voice " in ln or "remember" in ln.lower()]
-    assert "biscuit" in last.reply.lower(), (summary, trail)
+    if "biscuit" not in last.reply.lower():
+        print("core.log trail:", *trail, sep="\n  ")
+    assert "biscuit" in last.reply.lower(), summary

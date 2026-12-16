@@ -87,9 +87,17 @@ DONT_KNOW = (
 _DONT_KNOW = re.compile(DONT_KNOW, re.IGNORECASE)
 
 
+_QUOTES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'"})
+
+
+def plain(text: str) -> str:
+    """Curly apostrophes to straight ones: the model writes "don\u2019t" as often as "don't"."""
+    return (text or "").translate(_QUOTES)
+
+
 def abstained(reply: str) -> bool:
     """Did the reply say she doesn't know?"""
-    return bool(_DONT_KNOW.search(reply or ""))
+    return bool(_DONT_KNOW.search(plain(reply)))
 
 
 # ── facts the background mind wants to add ───────────────────────────────

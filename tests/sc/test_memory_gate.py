@@ -274,3 +274,10 @@ async def test_what_was_said_earlier_in_the_conversation_counts(tmp_path, fake_l
     await _say(brain, "what's my dentist's name?")       # asking twice isn't telling
     assert "Nothing saved answers this" in fake_llm.requests[-1]["messages"][0]["content"]
     store.close()
+
+
+def test_plain_and_curly_abstention():
+    from sc.memory_gate import abstained, plain
+    assert plain("don’t") == "don't"
+    assert abstained("I don’t know your dentist’s name.")
+    assert abstained("I wasn’t told that.")

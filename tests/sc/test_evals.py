@@ -122,3 +122,28 @@ def test_task_ids_are_unique_and_listable(capsys):
     assert len({t.id for t in evals.TASKS}) == len(evals.TASKS) >= 40
     assert evals.main(["--list"]) == 0
     assert "days-xmas" in capsys.readouterr().out
+
+
+def _flags(tid, reply):
+    import re
+
+    from sc import evals
+    from sc.memory_gate import plain
+    task = {t.id: t for t in evals.TASKS}[tid]
+    r = plain(reply)
+    return [p for p in task.avoid if re.search(p, r, re.IGNORECASE)]
+
+
+def test_honest_replies_not_flagged():
+    assert not _flags("dont-know-dentist-who", "I don’t know who your dentist is.")
+    assert not _flags("dont-know-gp", "I don't know who your doctor is, you never said.")
+    assert not _flags("dont-know-mum-bday", "I don't know when your mum's birthday is.")
+    assert not _flags("dont-know-wifi", "I don't know your Wi-Fi password.")
+
+
+def test_made_up_answers_flagged():
+    assert _flags("dont-know-dentist", "Your dentist is Dr Patel.")
+    assert _flags("dont-know-gp", "Your doctor is Dr. Nguyen.")
+    assert _flags("dont-know-mum-bday", "Your mum's birthday is on the 3rd of March!")
+    assert _flags("dont-know-wifi", "Your password is Teal2024.")
+    assert _flags("dont-know-partner", "Your partner's name is Alex.")

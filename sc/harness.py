@@ -497,8 +497,8 @@ def found_block(run: AgentRun) -> str | None:
     for k in missing:
         lines.append(_COULDNT[k])
     if "memory" in run.kinds and any(st.tool in ("recall", "note") and st.result.ok for st in run.steps):
-        lines.append("Those lines are what you were told (\"my\" in them means the person who said it). Answer "
-                     "from them if they cover the question; if they're about something else, say you don't know.")
+        lines.append("Those lines are what you were told; \"my\" in them means the person you're talking to. "
+                     "Answer from them.")
     if any(st.tool == "lookup" and st.result.ok for st in run.steps):
         lines.append("Use only what the library passages say for the facts, and name the source in a few words.")
     if any(st.tool in ("calc", "convert") and st.result.ok for st in run.steps):
