@@ -64,6 +64,7 @@ class ChatRequest(BaseModel):
     sc_kind: str | None = None
     sc_speaker: str | None = None
     sc_participants: list[str] | None = None
+    sc_history: str | None = None   # "client": the messages sent are the whole conversation (ATHENA's New chat)
 
 
 class BackgroundRequest(BaseModel):
@@ -130,7 +131,7 @@ def to_turn_request(body: ChatRequest, who: Principal, known_users: frozenset[st
         speaker=speaker,
         participants=tuple(sorted(everyone)),
         text=convo[-1]["content"],
-        client_history=prior if prior else None,
+        client_history=prior if (prior or (body.sc_history or meta.get("sc_history")) == "client") else None,
     )
 
 

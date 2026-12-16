@@ -37,7 +37,7 @@ from sc.learn import (
     wants_past,
 )
 from sc.llm import LLMError
-from sc.memory import Session
+from sc.memory import Session, asks_about_self, is_small_talk
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.mind")
@@ -216,27 +216,33 @@ class Mind:
         s = self.settings
         core_n = max(1, s.mind_core_facts // 2) if kind == "voice" else s.mind_core_facts
         top_k = max(1, s.mind_facts_top_k // 2) if kind == "voice" else s.mind_facts_top_k
+        small = is_small_talk(text)
         if len(session.participants) == 1:
             who = session.participants[0]
-            block = person_block(self.facts.visible(session, subject=who, limit=core_n), who, core_n)
-            if block:
-                out.append(block)
+            # The whole list only when he asks about himself; otherwise facts come in by relevance below,
+            # so a greeting doesn't get answered with his favourite colour.
+            if asks_about_self(text):
+                block = person_block(self.facts.visible(session, subject=who, limit=core_n), who, core_n)
+                if block:
+                    out.append(block)
             if who == s.mind_owner:
                 notes = self.facts.block(SELF_BLOCK)
                 if notes and notes.text:
                     out.append("## Your own notes on working with " + who.capitalize()
                                + " (you wrote these; follow them unless they clash with the rules above)\n"
                                + notes.text)
-                block = self._lessons_block(who, text, kind)
+                block = None if small else self._lessons_block(who, text, kind)
                 if block:
                     out.append(block)
+        if small:
+            return out
         if self.learn is not None and s.learn_episodes_k and wants_past(text):
             k = 1 if kind == "voice" else s.learn_episodes_k
             eps = self.learn.search_episodes(session, text, k=k)
             if eps:
                 out.append("## Earlier conversations (your diary; dates are when they happened)\n"
                            + "\n".join(episode_line(e, self.tz) for e in eps))
-        related = self.facts.recall(session, text, k=top_k)
+        related = self.facts.recall(session, text, k=top_k, min_score=s.mind_facts_min_score)
         shown = {ln for block in out for ln in block.splitlines()}
         extra = [f"- {f.text}" for f in related if f"- {f.text}" not in shown]
         if extra:

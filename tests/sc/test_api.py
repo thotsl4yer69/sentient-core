@@ -288,3 +288,14 @@ async def test_audio_speech_limits_and_disabled(make_client, fake_llm):
     r = await c.post("/v1/audio/speech", json={"input": "Hello"}, headers=auth(raw["jack"]))
     assert r.status_code == 404 and r.json()["error"]["code"] == "speech_disabled"
     await c.aclose()
+
+
+async def test_client_owned_history_starts_fresh(make_client, fake_llm):
+    """ATHENA's New chat: the page sends sc_history=client, so sc-core must not replay its own log."""
+    c, _, raw = make_client(fake_llm.url)
+    await c.post("/v1/chat/completions", json=user("I'm in the workshop today"), headers=auth(raw["jack"]))
+    await c.post("/v1/chat/completions", json={**user("hello"), "sc_history": "client"}, headers=auth(raw["jack"]))
+    sent = fake_llm.requests[-1]["messages"]
+    assert [m["role"] for m in sent] == ["system", "user"]
+    assert "workshop" not in sent[0]["content"]
+    await c.aclose()

@@ -277,6 +277,7 @@ def test_clean_chat_keeps_only_the_words():
     ]}).encode()
     body = json.loads(clean_chat(raw))
     assert body["stream"] is True and body["model"] == "cortana"
+    assert body["sc_history"] == "client"   # New chat on the page really starts fresh
     assert body["messages"] == [
         {"role": "user", "content": "What time is it?"},
         {"role": "assistant", "content": "It is ten to seven."},

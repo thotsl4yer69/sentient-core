@@ -33,5 +33,5 @@ follow_up_s = 6.0
 playback_guard_ms = 350
 
 stt_url = "http://127.0.0.1:18081"
-stt_prompt = "Cortana, Jack, Biscuit, nanob, Sentient Core."
+stt_prompt = "Cortana, Jack, nanob, Sentient Core."
 tts_voice = "/opt/sc/models/piper/en_GB-alba-medium.onnx"

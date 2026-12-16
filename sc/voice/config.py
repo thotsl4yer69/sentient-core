@@ -52,7 +52,7 @@ class VoiceSettings:
     stt_url: str = "http://127.0.0.1:18081"
     stt_timeout_s: float = 15.0
     # Names and words whisper should expect (household names, pets, devices).
-    stt_prompt: str = "Cortana, Jack, Biscuit, nanob, Sentient Core."
+    stt_prompt: str = "Cortana, Jack, nanob, Sentient Core."
     tts_voice: Path = Path("/opt/sc/models/piper/en_GB-alba-medium.onnx")
     tts_length_scale: float = 1.0
 

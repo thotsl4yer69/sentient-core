@@ -109,6 +109,7 @@ class Settings:
     mind_consolidate_idle_s: float = 300.0      # a session must be this quiet before it's consolidated
     mind_core_facts: int = 12                   # facts in the person block (shown when they're alone)
     mind_facts_top_k: int = 4                   # extra facts recalled by relevance each turn
+    mind_facts_min_score: float = 0.40          # how close a fact must be to the message to be brought up
     mind_reflect_hour: int = 3                  # local hour for the nightly reflection
     mind_self_max_chars: int = 700
     mind_self_max_changed: int = 3              # lines the reflection may change per night

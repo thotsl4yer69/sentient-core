@@ -123,6 +123,9 @@ def clean_chat(raw: bytes) -> bytes:
         if text:
             messages.append({"role": m["role"], "content": text})
     body["messages"] = messages
+    # The page keeps the conversation; "New chat" there must really start fresh, so sc-core uses only
+    # what the page sent and doesn't replay the last half hour from its own log.
+    body["sc_history"] = "client"
     return json.dumps(body).encode()
 
 

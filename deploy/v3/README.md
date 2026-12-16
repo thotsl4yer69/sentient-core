@@ -561,3 +561,10 @@ shows the state; `rollback` undoes it. The database only gains tables (schema ve
 so the previous build still opens it. It also stops sc-core for a moment to take the acceptance-test
 lines out of her memory with `tools/sc_mind_clean.py` (its own backup first; `--keep-test-data`
 skips it; `rollback --with-db` puts them back). `sc_mind_clean.py --show` prints what she remembers.
+
+**Purging test facts everywhere (16 Dec).** Word-for-word matching missed paraphrases and her own replies
+that repeated them, so `deploy/v3/cortana-purge.sh` (with `--dry-run`, `check`, `rollback`) removes them by
+their words from every store: chat log, memories, facts, her notes, lessons, diary, and the speech hint.
+It also stops facts going into greetings (the full list only when Jack asks about himself; other facts
+by relevance), and makes ATHENA's New chat start fresh instead of replaying sc-core's last half hour.
+`sudo bash deploy/v3/cortana-purge.sh check` exits 0 only when nothing is left.

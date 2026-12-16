@@ -14,7 +14,7 @@ from sc.config import Settings
 from sc.home import Command, HomeControl, Miss
 from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
-from sc.memory import MemoryStore, Session, people
+from sc.memory import MemoryStore, Session, is_small_talk, people
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
 from sc.turns import Limits, Turn, TurnEngine, TurnPreempted, TurnRejected
 
@@ -91,7 +91,7 @@ class Brain:
         session = await asyncio.to_thread(
             self.store.open_session, participants, idle_s=self.settings.session_idle_s
         )
-        memories = await asyncio.to_thread(
+        memories = [] if is_small_talk(text) else await asyncio.to_thread(
             self.store.recall, session, text,
             k=self.settings.memory_top_k, min_score=self.settings.memory_min_score,
         )

@@ -246,7 +246,7 @@ def test_prompt_blocks_respect_the_audience(tmp_path, stores):
     facts.add("jack", ["jack", "partner"], "Jack and his partner are renovating the kitchen.")
     facts.set_block("self", "- Keep answers short.")
     mind = Mind(settings(tmp_path), facts, SimpleNamespace(engine=None))
-    solo = "\n".join(mind.prompt_blocks(alone("jack"), "how is the kitchen going"))
+    solo = "\n".join(mind.prompt_blocks(alone("jack"), "what do you know about me and the kitchen"))
     assert "What you know about Jack" in solo and "accordion" in solo and "Keep answers short" in solo
     assert solo.count("renovating the kitchen") == 1  # not repeated as a relevant fact
     together = "\n".join(mind.prompt_blocks(Session("x", ("jack", "partner"), 0, 0), "how is the kitchen renovating going"))
@@ -261,8 +261,8 @@ def test_voice_turns_get_a_shorter_block(tmp_path, stores):
     for i in range(10):
         facts.add("jack", ["jack"], f"Jack owns tool number {i} called item{i}x.")
     mind = Mind(settings(tmp_path), facts, SimpleNamespace(engine=None))
-    chat = mind.prompt_blocks(alone(), "hello", "chat")[0]
-    voice = mind.prompt_blocks(alone(), "hello", "voice")[0]
+    chat = mind.prompt_blocks(alone(), "what do you know about me", "chat")[0]
+    voice = mind.prompt_blocks(alone(), "what do you know about me", "voice")[0]
     assert chat.count("\n- ") == 10 and voice.count("\n- ") == 6
 
 
@@ -411,7 +411,8 @@ async def test_turn_decides_remembers_facts_and_forgets(tmp_path, tokens, fake_l
         assert cmd["entity_id"] == "light.lounge_lamp"
         system = fake_llm.requests[-1]["messages"][0]["content"]
         assert "You decided to turn on Lounge lamp" in system
-        assert "Jack's sister lives in Perth." in system and "Keep answers short." in system
+        # an unrelated fact isn't volunteered; her notes on how to work with him are
+        assert "Jack's sister lives in Perth." not in system and "Keep answers short." in system
 
         r = await c.get("/v1/mind", headers=auth)
         body = r.json()
@@ -449,3 +450,20 @@ def test_new_settings_validate(tmp_path):
     cfg.write_text('heartbeat_actions = ["media_player.mami_minutes_tv"]\nmind_owner = "jack"\n')
     s = load_settings(env={"SC_CONFIG": str(cfg)})
     assert s.heartbeat_actions == ("media_player.mami_minutes_tv",) and s.mind and s.decide and s.heartbeat
+
+
+def test_greetings_get_no_facts_and_the_list_only_when_he_asks(tmp_path, stores):
+    """16 Dec: "hello" was answered with "Teal's still your favourite": the whole fact list went into
+    every prompt. Now a greeting gets no facts, and the list goes in only when he asks about himself."""
+    _, facts = stores
+    facts.add("jack", ["jack"], "Jack's favourite colour is green.")
+    facts.add("jack", ["jack"], "Jack is learning the accordion.")
+    facts.set_block("self", "- Keep answers short.")
+    mind = Mind(settings(tmp_path), facts, SimpleNamespace(engine=None))
+    for hello in ("hello", "Hey Cortana!", "good morning", "how are you going?", "thanks"):
+        got = "\n".join(mind.prompt_blocks(alone("jack"), hello))
+        assert "green" not in got and "accordion" not in got, hello
+    other = "\n".join(mind.prompt_blocks(alone("jack"), "can you help me write an email to the council"))
+    assert "What you know about Jack" not in other
+    asked = "\n".join(mind.prompt_blocks(alone("jack"), "what do you know about me?"))
+    assert "green" in asked and "accordion" in asked
