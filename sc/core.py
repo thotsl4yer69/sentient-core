@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
+import time
 
 import uvicorn
 
@@ -62,6 +64,11 @@ async def serve(argv: list[str] | None = None) -> int:
             asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
     media_tools = _media_tools(settings) if (settings.media_tools and home is not None) else None
     brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses, media_tools=media_tools)
+    start = os.environ.get("SC_TEST_CLOCK_START")
+    if start:  # tests only: a real-model test's prompt carries the time, so pin where her clock starts
+        t0 = time.time()
+        brain.clock = lambda: float(start) + (time.time() - t0)
+        logger.warning("test clock: starts at %s", start)
     brain.bus = bus
     mind_task = _start_mind(settings, store, brain, bus)
     harness_tasks = _start_harness(settings, store, brain, bus)
