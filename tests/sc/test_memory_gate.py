@@ -286,7 +286,10 @@ def test_plain_and_curly_abstention():
 async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_llm, monkeypatch):
     # When the turn's own memories answer a personal question, the notes search adds nothing but noise,
     # and a miss ("found nothing") talked the small CI model out of the answer.
+    from types import SimpleNamespace
+
     from sc import harness
+    from sc.tools import ToolResult
 
     brain, store = _brain(tmp_path, fake_llm.url)
 
@@ -295,7 +298,9 @@ async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_
             return ["memory"]
 
         async def run(self, *a):
-            return harness.AgentRun(kinds=["memory"])
+            run = harness.AgentRun(kinds=["memory"])
+            run.steps.append(SimpleNamespace(tool="recall", args={}, result=ToolResult(False, "nothing found")))
+            return run
 
         def tool_names(self, *a):
             return []
@@ -310,3 +315,12 @@ async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_
     await _say(brain, "what's my mum's name?")          # not remembered: the search result stays
     assert "NOTES-MISSED" in fake_llm.requests[-1]["messages"][0]["content"]
     store.close()
+
+
+def test_as_told_keeps_the_fact_not_the_instruction():
+    from sc.memory_gate import as_told
+    assert as_told("Remember that my dog is called biscuit.") == "My dog is called biscuit."
+    assert as_told("please remember my mum's birthday is 9 July") == "My mum's birthday is 9 July"
+    assert as_told("Don't forget: the bins go out Tuesday") == "The bins go out Tuesday"
+    assert as_told("My dog is called Pepper") == "My dog is called Pepper"
+    assert as_told("I remember the old house") == "I remember the old house"

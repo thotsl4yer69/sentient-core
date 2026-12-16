@@ -156,12 +156,15 @@ class Brain:
         unknown = None
         if personal_question(text) and forgot is None and note is None:
             unknown = await self._unknown(session, speaker, text, memories, run, history)
-            if (unknown is None and found and run is not None
-                    and {st.tool for st in run.steps} <= {"recall"} and self._said_before(text, memories, history)):
-                # What she remembers, or what was said earlier in this talk, already answers it and sits in
-                # the prompt. A second copy from the notes search, or "found nothing" when it missed, only
-                # talks a small model out of the answer (CI 16 Dec: the dog's name).
+            if (unknown is None and found and run is not None and run.steps
+                    and {st.tool for st in run.steps} <= {"recall"} and not run.ok_steps
+                    and self._said_before(text, memories, history)):
+                # The notes search missed, but what she remembers or what was said earlier in this talk
+                # answers it and sits in the prompt: "found nothing" would only talk her out of it.
                 found = None
+        if run is not None:
+            logger.info("harness: kinds=%s ended=%s why=%s steps=%s prompt_note=%s", run.kinds, run.ended, run.why,
+                        [(st.tool, st.result.ok) for st in run.steps], "kept" if found else "none")
         tools = ()
         if self.harness is not None and self.settings.agent:
             tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))

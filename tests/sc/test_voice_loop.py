@@ -158,7 +158,7 @@ def _port():
 def core_proc(tmp_path):
     procs = []
 
-    def start(llm_url, temperature=None):
+    def start(llm_url, temperature=None, clock_start=None):
         voice_tok = secrets.token_urlsafe(32)
         (tmp_path / "tokens").write_text(f"jack chat {secrets.token_urlsafe(32)}\nvoice chat+speaker {voice_tok}\n")
         os.chmod(tmp_path / "tokens", 0o600)
@@ -168,6 +168,8 @@ def core_proc(tmp_path):
             f'tokens_file = "{tmp_path / "tokens"}"\n'
             + (f"temperature = {temperature}\n" if temperature is not None else ""))
         env = {**os.environ, "SC_CONFIG": str(tmp_path / "sc.toml"), "PYTHONPATH": str(REPO)}
+        if clock_start is not None:
+            env["SC_TEST_CLOCK_START"] = str(clock_start)
         with open(tmp_path / "core.log", "w") as log:
             procs.append(subprocess.Popen([sys.executable, "-m", "sc.core", "--voice"], cwd=REPO, env=env,
                                           stdout=log, stderr=subprocess.STDOUT))
@@ -344,7 +346,9 @@ async def test_vad_trigger_mode_answers_every_utterance(models, tts, person, fak
 async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_proc, tmp_path):
     # temperature 0: the check is that the remembered fact reaches the model and
     # is used, not how a 0.5B test model rolls its dice.
-    url, tok = await asyncio.to_thread(core_proc, real_llm_url, temperature=0.0)
+    # The prompt carries the local time, and with greedy decoding a 0.5B model's answer can change with
+    # it: the same code passed at 3 PM and refused at 6 PM on 16 Dec. Pin her clock to 3:20 PM.
+    url, tok = await asyncio.to_thread(core_proc, real_llm_url, temperature=0.0, clock_start=1797394800)
     # The gap must outlast the first reply plus its follow-up window (follow_up_s), or the second
     # "Hey Jarvis." is heard as a follow-up question instead of a wake word. 5 s was too tight on
     # slow CI runners: the second turn came back as "Hey Jarvis." or as no speech.
@@ -362,7 +366,8 @@ async def test_real_model_end_to_end(models, tts, person, real_llm_url, core_pro
     print(f"\nreal model reply: {last.reply!r}; first audio {last.first_audio_s}s")
     assert last.first_audio_s is not None, f"answered but said nothing: {summary}"
     core_log = (tmp_path / "core.log").read_text(errors="replace").splitlines()
-    trail = [ln[-240:] for ln in core_log if "memory gate" in ln or " kind=voice " in ln or "remember" in ln.lower()]
+    trail = [ln[-240:] for ln in core_log if "memory gate" in ln or " kind=voice " in ln or "harness:" in ln
+             or "remember" in ln.lower()]
     if "biscuit" not in last.reply.lower():
         print("core.log trail:", *trail, sep="\n  ")
     assert "biscuit" in last.reply.lower(), summary
