@@ -530,9 +530,10 @@ def test_found_block_clock_and_later_notes():
     from sc.harness import AgentRun, found_block
     from sc.tools import ToolResult
     run = AgentRun(kinds=["time"])
-    run.steps.append(SimpleNamespace(tool="clock", args={}, result=ToolResult(True, "Friday 25 December 2026 is 9 days away.")))
+    run.steps.append(SimpleNamespace(tool="clock", args={}, result=ToolResult(True, "Friday 25 December 2026 is 9 days away.",
+                                                                          data={"days": 9})))
     text = found_block(run)
-    assert "9 days away" in text and "don't count days yourself" in text
+    assert "9 days away" in text and "don't count days yourself" in text and "Say 9, and no other" in text
     run = AgentRun(kinds=["task"])
     run.steps.append(SimpleNamespace(tool="later", args={}, result=ToolResult(True, "Started on it in the background.")))
     assert "get back to them" in found_block(run)
