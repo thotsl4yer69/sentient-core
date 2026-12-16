@@ -3,9 +3,10 @@
 //   groundLock   keeps her on the floor: no foot through it, no hovering (hips height only)
 //   buildJump    a real jump from Quaternius's Jump_Start / Jump_Loop / Jump_Land: crouch, push off,
 //                a ballistic flight, a landing that absorbs the fall, standing again
+//   upright      sit her back up on a move that hunches over (the kneel)
 //   keyedMove    a hand-keyed move layered on the idle clip: keys blend in from idle and back out,
 //                smooth (Hermite) curves through the keys, idle's fingers and legs where not keyed
-//   KEYED        wave, raise arms, turn around, blow a kiss
+//   KEYED        wave, raise arms, turn around, blow a kiss, nod, cast a spell
 import { T, FPS, fk, clearance } from './vrma.mjs';
 
 /** asset.extras.athenaMotion of a move that has been through this file's clean-up */
@@ -172,6 +173,34 @@ export function buildJump({ start, loop, land }, restP, skel, { height = 0.3, la
   return { ...move, air: airIdx, phases: out.map(f => f.phase) };
 }
 
+// ── posture ──────────────────────────────────────────────────────────────
+const lateral = (deg) => new T.Quaternion().setFromAxisAngle(new T.Vector3(1, 0, 0), deg * Math.PI / 180);
+/**
+ * Sit her up on a move that bends low (Quaternius's kneel hunches over her knee, head hanging):
+ * the lower she is, the more her back is straightened toward `lean` degrees forward and her head
+ * lifted toward `look` degrees down (idle's own), spread over spine, chest, upper chest, neck and
+ * head. Legs and hips are untouched, so she stays on the floor.
+ */
+export function upright(move, skel, { lean = 8, look = 14 } = {}) {
+  const restY = move.restP.hips.y, standY = move.frames[0].hips[1];
+  const lowY = Math.min(...move.frames.map(f => f.hips[1]));
+  const measure = f => {
+    const { W, Q } = fk(skel, f, restY);
+    const torso = W.neck.clone().sub(W.hips), face = new T.Vector3(0, 0, 1).applyQuaternion(Q.head);
+    return { lean: Math.atan2(torso.z, torso.y) * 180 / Math.PI, look: Math.atan2(-face.y, Math.hypot(face.x, face.z)) * 180 / Math.PI };
+  };
+  const turn = (f, bone, deg) => { f.rot[bone] = lateral(-deg).multiply(quat(f.rot[bone] || [0, 0, 0, 1])).toArray(); };
+  for (const f of move.frames) {
+    const depth = smooth((standY - f.hips[1]) / Math.max(1e-6, standY - lowY));
+    if (depth <= 0) continue;
+    const back = Math.max(0, measure(f).lean - lean) * depth;
+    turn(f, 'spine', 0.4 * back); turn(f, 'chest', 0.3 * back); turn(f, 'upperChest', 0.3 * back);
+    const head = Math.max(0, measure(f).look - look) * depth;
+    turn(f, 'neck', 0.4 * head); turn(f, 'head', 0.6 * head);
+  }
+  return move;
+}
+
 // ── hand-keyed moves, layered on idle ────────────────────────────────────
 const D2R = Math.PI / 180;
 const eulerQ = e => new T.Quaternion().setFromEuler(new T.Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
@@ -225,26 +254,35 @@ export function keyedMove(def, idle, skel = null) {
 }
 
 // ── the keyed moves ──────────────────────────────────────────────────────
-// Angles were checked with tools/vrma/preview.mjs (where the hands end up, which way the palm faces).
+// Angles were checked with tools/vrma/hands.mjs (where the fingertips end up, how far the elbow bends,
+// which way the palm faces) and drawn on both avatars. The left and right arms of idle are not mirror
+// images, so two-handed poses are keyed per side rather than mirrored.
+// an open hand: idle's fingers are curled into a loose fist, which reads wrong for a wave, a kiss or a
+// spell. Fingers curl about Z (her right hand +Z, her left -Z); `curl` degrees per joint, thumb left to idle.
+const FINGER_JOINTS = ['Index', 'Middle', 'Ring', 'Little'].flatMap(f => ['Proximal', 'Intermediate', 'Distal'].map(j => f + j));
+const openHand = (side, curl = 6) => Object.fromEntries(FINGER_JOINTS.map(j => [`${side}${j}`, [0, 0, side === 'right' ? curl : -curl]]));
 const wavePose = (fore, hand) => ({
   rightUpperArm: [0, 18, 12], rightLowerArm: [0, 0, fore], rightHand: [-75, 0, hand],
   rightShoulder: [0, 0, -6], chest: [0, 0, -2], upperChest: [0, -4, -2], head: [2, -4, 6], neck: [0, -3, 3],
+  ...openHand('right', 4),
 });
 const waveKeys = (bone, fallback) => {
   const at = [[0.42, -100, 0], [0.68, -82, -18], [0.96, -120, 16], [1.24, -82, -18], [1.52, -120, 16], [1.78, -98, -4]];
-  return [[0, null], ...at.map(([t, f, h]) => [t, wavePose(f, h)[bone] ?? fallback]), [2.45, null]];
+  // then the arm comes down with the elbow still folded, so the hand doesn't swing out to her side
+  const down = { ...wavePose(-110, 0), rightUpperArm: [0, 30, 45] };
+  return [[0, null], ...at.map(([t, f, h]) => [t, wavePose(f, h)[bone] ?? fallback]), [2.1, down[bone]], [2.55, null]];
 };
 const WAVE_BONES = Object.keys(wavePose(0, 0));
 export const wave = {
-  dur: 2.5,
+  dur: 2.6,
   bones: Object.fromEntries(WAVE_BONES.map(b => [b, waveKeys(b)])),
-  hips: [[0, null], [0.5, [0.012, 0, 0]], [1.8, [0.012, 0, 0]], [2.45, null]], // weight onto her left foot
+  hips: [[0, null], [0.5, [0.012, 0, 0]], [1.8, [0.012, 0, 0]], [2.55, null]], // weight onto her left foot
 };
 
 // a big stretch: a small dip, arms sweep up with the elbows trailing, up on her toes at the top,
 // then the arms float back down
 const up = (a, lean, elbow, knee, toes) => ({
-  leftUpperArm: [0, -12, a], rightUpperArm: [0, 12, -a], leftLowerArm: [0, -elbow, 0], rightLowerArm: [0, elbow, 0],
+  leftUpperArm: [0, 2, a], rightUpperArm: [0, 12, -a], leftLowerArm: [0, -elbow, 0], rightLowerArm: [0, elbow, 0],
   leftHand: [0, 0, 8], rightHand: [0, 0, -8], spine: [-lean * 0.3, 0, 0], chest: [-lean * 0.4, 0, 0], upperChest: [-lean * 0.3, 0, 0],
   head: [-lean * 0.8, 0, 0],
   leftUpperLeg: [-knee, 0, 0], rightUpperLeg: [-knee, 0, 0], leftLowerLeg: [knee * 2, 0, 0], rightLowerLeg: [knee * 2, 0, 0],
@@ -275,20 +313,48 @@ export const turnAround = {
   bones: Object.fromEntries(SPIN_BONES.map(b => [b, spinKeys(b)])),
 };
 
-// hand to her lips, a beat, then the kiss sent toward the camera with the arm opening out
+// hand to her lips, a beat, then the kiss sent toward the camera: the hand opens out low and
+// forward, palm up, elbow still bent (fingertips below her shoulder, never a raised straight arm),
+// and drifts down as she lets it go
 const kiss = {
-  lips: { rightUpperArm: [-14, 62, 52], rightLowerArm: [0, 128, 0], rightHand: [0, -18, -20], head: [6, -6, -6], neck: [3, 0, -3], upperChest: [0, -4, 0] },
-  send: { rightUpperArm: [-30, 70, 0], rightLowerArm: [0, 25, 0], rightHand: [0, 0, 10], head: [-5, 0, -3], neck: [-2, 0, 0], upperChest: [-3, -6, 0] },
+  lips: { rightUpperArm: [-30, 70, 60], rightLowerArm: [-30, 135, 0], rightHand: [-60, 0, 0], head: [6, -6, -6], neck: [3, 0, -3], upperChest: [0, -4, 0], ...openHand('right', 12) },
+  send: { rightUpperArm: [-30, 90, 62], rightLowerArm: [-90, 45, 0], rightHand: [-60, 0, 0], head: [-3, 0, -3], neck: [-1, 0, 0], upperChest: [-2, -6, 0], ...openHand('right', 4) },
+  drift: { rightUpperArm: [-15, 70, 70], rightLowerArm: [-60, 75, 0], rightHand: [-60, 0, 0], head: [-2, 0, -2], neck: [0, 0, 0], upperChest: [-1, -3, 0], ...openHand('right', 10) },
 };
 const KISS_BONES = Object.keys(kiss.lips);
-const kissKeys = b => [[0, null], [0.55, kiss.lips[b]], [0.95, kiss.lips[b]], [1.35, kiss.send[b]], [1.7, kiss.send[b]], [2.35, null]];
+const kissKeys = b => [[0, null], [0.5, kiss.lips[b]], [0.95, kiss.lips[b]], [1.35, kiss.send[b]], [1.75, kiss.drift[b]], [2.45, null]];
 export const blowKiss = {
-  dur: 2.4,
+  dur: 2.5,
   bones: Object.fromEntries(KISS_BONES.map(b => [b, kissKeys(b)])),
-  hips: [[0, null], [1.35, [0, 0, 0.012]], [2.35, null]], // she leans into the kiss
+  hips: [[0, null], [1.35, [0, 0, 0.012]], [2.45, null]], // she leans into the kiss
 };
 
-export const KEYED = { wave, 'raise-arms': raiseArms, 'turn-around': turnAround, 'blow-kiss': blowKiss };
+// a nod: head and neck dip twice, the second smaller; arms stay in idle
+const nodPose = (neck, head) => ({ neck: [neck, 0, 0], head: [head, 0, 0] });
+const nodKeys = b => [[0, null], [0.3, nodPose(6, 12)[b]], [0.55, nodPose(-1, -3)[b]], [0.85, nodPose(5, 10)[b]], [1.15, nodPose(0, -1)[b]], [1.6, null]];
+export const nod = {
+  dur: 1.65,
+  bones: Object.fromEntries(['neck', 'head'].map(b => [b, nodKeys(b)])),
+};
+
+// casting a spell: both hands gather in front of her chest as if holding a ball, turn it (right hand
+// on top, palm down; left below, palm up) while she looks down at it, then open out to her sides,
+// palms up, elbows bent, as she looks up
+const arms = (r, l, curl = 14) => ({ rightUpperArm: r[0], rightLowerArm: r[1], rightHand: r[2], leftUpperArm: l[0], leftLowerArm: l[1], leftHand: l[2], ...openHand('right', curl), ...openHand('left', curl) });
+const spellPose = {
+  gather: { ...arms([[-15, 40, 70], [0, 90, 0], [-30, 0, 0]], [[0, -30, -60], [-30, -90, 0], [-30, 0, 0]]), head: [10, 0, 0], neck: [4, 0, 0], upperChest: [2, 0, 0] },
+  turn: { ...arms([[-45, 30, 80], [30, 90, 0], [30, 0, 0]], [[30, -90, -40], [-90, -75, 0], [-60, 0, 0]]), head: [12, 0, 2], neck: [4, 0, 0], upperChest: [3, 0, 0] },
+  release: { ...arms([[-60, 10, 80], [-60, 60, 0], [-30, 0, 0]], [[-45, -10, -50], [-90, -60, 0], [-30, 0, 0]], 4), head: [-6, 0, 0], neck: [-2, 0, 0], upperChest: [-4, 0, 0] },
+};
+const SPELL_BONES = Object.keys(spellPose.gather);
+const spellKeys = b => [[0, null], [0.5, spellPose.gather[b]], [0.95, spellPose.turn[b]], [1.3, spellPose.turn[b]], [1.85, spellPose.release[b]], [2.15, spellPose.release[b]], [2.7, null]];
+export const spell = {
+  dur: 2.75,
+  bones: Object.fromEntries(SPELL_BONES.map(b => [b, spellKeys(b)])),
+  hips: [[0, null], [1.85, [0, 0, -0.01]], [2.7, null]], // a small step back as the spell goes out
+};
+
+export const KEYED = { wave, 'raise-arms': raiseArms, 'turn-around': turnAround, 'blow-kiss': blowKiss, nod, spell };
 
 /** ['crouch', 'crouch', 'push', ...] -> { crouch: [0, 14], push: [15, 20], ... } (first and last frame) */
 export function summarize(phases) {

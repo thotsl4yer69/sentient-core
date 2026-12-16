@@ -6,14 +6,15 @@
 //   * every retargeted move is put on the floor (groundLock: no foot through it, no hovering)
 //   * jump.vrma written by the old build_moves.mjs (Jump_Start + 3.7 s of Jump_Loop + Jump_Land, which
 //     left her hanging in the tuck pose at floor level) is rebuilt with buildJump
-//   * the hand-keyed moves (wave, raise arms, turn around, blow a kiss) are made again over idle
+//   * kneel.vrma is sat up (upright): Quaternius's kneel hunches over her knee with her head hanging
+//   * the hand-keyed moves (wave, raise arms, turn around, blow a kiss, nod, cast a spell) are made again over idle
 // A file that has been through this carries asset.extras.athenaMotion and is not touched twice.
 import { join } from 'node:path';
 import { existsSync } from 'node:fs';
 import { readVrma, writeVrma, readVrmSkeleton } from './vrma.mjs';
-import { groundLock, splitOldJump, buildJump, keyedMove, summarize, KEYED, MOTION_VERSION } from './motion.mjs';
+import { groundLock, splitOldJump, buildJump, keyedMove, upright, summarize, KEYED, MOTION_VERSION } from './motion.mjs';
 
-const RETARGETED = ['idle', 'talk', 'kneel', 'crouch', 'sit', 'dance', 'nod', 'fold-arms', 'spell'];
+const RETARGETED = ['idle', 'talk', 'kneel', 'crouch', 'sit', 'dance', 'fold-arms']; // nod and spell are keyed now
 const HAND = 'Keyframed for ATHENA (sentient-core), CC0';
 
 const dir = process.argv[2] || 'sc/avatar/web/moves';
@@ -28,6 +29,13 @@ for (const name of RETARGETED) {
   const m = readVrma(path);
   if (done(m)) { console.log(`${name.padEnd(12)} already refined`); continue; }
   report(name, writeVrma(path, groundLock({ frames: m.frames, restP: m.restP }, skel), stamp(m)), 'on the floor');
+}
+
+const kneelPath = join(dir, 'kneel.vrma');
+if (existsSync(kneelPath)) {
+  const m = readVrma(kneelPath);
+  if ((m.meta.extras.athenaPosture || 0) >= 1) console.log('kneel        already upright');
+  else report('kneel', writeVrma(kneelPath, groundLock(upright({ frames: m.frames, restP: m.restP }, skel), skel), stamp(m, { athenaPosture: 1 })), 'back straight, head up');
 }
 
 const jumpPath = join(dir, 'jump.vrma');
