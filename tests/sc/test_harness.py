@@ -522,3 +522,17 @@ async def test_chat_turn_uses_the_harness_end_to_end(tmp_path, tokens, fake_llm)
         assert health["harness"]["work"]["timers"] == 1
     assert store.stats()["memories"] == 0       # a sum and a timer aren't facts about Jack
     store.close()
+
+
+def test_found_block_clock_and_later_notes():
+    from types import SimpleNamespace
+
+    from sc.harness import AgentRun, found_block
+    from sc.tools import ToolResult
+    run = AgentRun(kinds=["time"])
+    run.steps.append(SimpleNamespace(tool="clock", args={}, result=ToolResult(True, "Friday 25 December 2026 is 9 days away.")))
+    text = found_block(run)
+    assert "9 days away" in text and "don't count days yourself" in text
+    run = AgentRun(kinds=["task"])
+    run.steps.append(SimpleNamespace(tool="later", args={}, result=ToolResult(True, "Started on it in the background.")))
+    assert "get back to them" in found_block(run)

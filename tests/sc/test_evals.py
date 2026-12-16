@@ -147,3 +147,8 @@ def test_made_up_answers_flagged():
     assert _flags("dont-know-mum-bday", "Your mum's birthday is on the 3rd of March!")
     assert _flags("dont-know-wifi", "Your password is Teal2024.")
     assert _flags("dont-know-partner", "Your partner's name is Alex.")
+
+
+def test_weekday_joke_not_flagged():
+    assert not _flags("weekday", "Monday. I almost said it was a Tuesday, but no, it's a Monday.")
+    assert _flags("weekday", "It's a Tuesday.")

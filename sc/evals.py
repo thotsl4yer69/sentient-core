@@ -104,7 +104,7 @@ TASKS: list[Task] = [
     Task("days-xmas", "time", "how many days until christmas?", want=(r"\b9\b|nine",), avoid=(r"\b(8|10) days",),
          tools=("clock",), kind="voice"),
     Task("weekday", "time", "what day of the week is the 11th of January 2027?", want=(r"monday",),
-         avoid=(r"tuesday|sunday|wednesday",), tools=("clock",)),
+         avoid=(r"(?:it'?s|it is|it'll be|falls on|is) (?:a )?(?:tuesday|sunday|wednesday)",), tools=("clock",)),
     Task("weeks-until", "time", "how many weeks until the 11th of January?", any_of=(r"3 weeks|three weeks", r"26 days"),
          tools=("clock",)),
     Task("tomorrow", "time", "what day is it tomorrow?", want=(r"thursday",), tools=("clock",)),
