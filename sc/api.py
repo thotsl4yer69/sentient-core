@@ -280,6 +280,52 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
         if who.user != settings.mind_owner or loop.learn.lesson_owner(lesson_id) != who.user:
             raise ApiError(404, "no_such_lesson", "No lesson with that id that's yours.")
 
+    def _work(request: Request):
+        who = principal(request)
+        if not who.can("chat"):
+            raise ApiError(403, "chat_scope_required", "This token can't read notes.", "permission_error")
+        if getattr(brain, "work", None) is None:
+            raise ApiError(404, "work_disabled", "The harness workspace is off on this server (work = false).")
+        return who, brain.work
+
+    @app.get("/v1/work")
+    async def work_view(request: Request):
+        """Your timers and notes, her skills (owner only) and the background job queue (owner only)."""
+        from sc.memory import Session
+
+        who, work = _work(request)
+        alone = Session("api", (who.user,), 0.0, 0.0)
+        body: dict[str, Any] = {
+            "stats": await asyncio.to_thread(work.stats),
+            "timers": [{"id": t.id, "label": t.label, "due": t.due} for t in await asyncio.to_thread(work.timers, alone)],
+            "notes": [{"id": n.id, "text": n.text, "ts": n.ts}
+                      for n in await asyncio.to_thread(work.recent_notes, alone, k=50)],
+            "library": brain.knowledge.describe() if brain.knowledge is not None else "off",
+        }
+        if who.user == settings.mind_owner:
+            body["skills"] = [{"id": k.id, "name": k.name, "applies": k.applies, "steps": k.steps,
+                               "tools": list(k.tools), "uses": k.uses, "wins": k.wins}
+                              for k in await asyncio.to_thread(work.skills)]
+            body["jobs"] = await asyncio.to_thread(work.jobs, limit=30)
+        return body
+
+    @app.post("/v1/work/skills/{skill_id}/forget")
+    async def work_forget_skill(skill_id: int, request: Request):
+        who, work = _work(request)
+        if who.user != settings.mind_owner:
+            raise ApiError(404, "no_such_skill", "Only the owner can change her skills.")
+        return {"skill": skill_id, "changed": bool(await asyncio.to_thread(work.delete_skill, skill_id))}
+
+    @app.post("/v1/work/notes/{note_id}/forget")
+    async def work_forget_note(note_id: int, request: Request):
+        from sc.memory import Session
+
+        who, work = _work(request)
+        mine = {n.id for n in await asyncio.to_thread(work.recent_notes, Session("api", (who.user,), 0.0, 0.0), k=500)}
+        if note_id not in mine:
+            raise ApiError(404, "no_such_note", "No note with that id that's yours.")
+        return {"note": note_id, "changed": bool(await asyncio.to_thread(work.delete_note, note_id))}
+
     @app.post("/v1/mind/lessons/{lesson_id}/{action}")
     async def mind_lesson(lesson_id: int, action: str, request: Request):
         """forget | restore | pin | unpin one of her lessons (owner only)."""

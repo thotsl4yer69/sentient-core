@@ -132,6 +132,26 @@ class Settings:
     heartbeat_max_per_day: int = 4
     heartbeat_actions: tuple[str, ...] = ()
     heartbeat_path: Path = REPO_ROOT / "personality" / "heartbeat.md"
+    # Harness (sc/harness.py, sc/tools.py): route, typed tools, check, answer. Ordinary chat skips it.
+    agent: bool = True
+    agent_voice_steps: int = 2          # model steps for a spoken ask (rules handle the common ones first)
+    agent_chat_steps: int = 4
+    agent_background_steps: int = 6     # a job started with "look into it"
+    agent_voice_s: float = 10.0         # the whole loop's time budget per kind
+    agent_chat_s: float = 45.0
+    agent_background_s: float = 140.0
+    agent_step_timeout_s: float = 20.0
+    agent_step_tokens: int = 120
+    agent_tool_timeout_s: float = 10.0
+    # Notes, timers, skills, background jobs and talk summaries (sc/workspace.py, sc/jobs.py)
+    work: bool = True
+    summaries: bool = True              # fold talk older than history_turns into a summary on the idle lane
+    llm_ctx: int = 4096                 # the model's context size (models.conf), for the prompt budget
+    # Offline knowledge (sc/knowledge.py); each is optional and nothing is downloaded
+    knowledge_dirs: tuple[str, ...] = ()
+    knowledge_db: Path | None = None    # default: knowledge.db beside db_path
+    knowledge_zims: tuple[str, ...] = ()
+    kiwix_url: str = ""
 
     @property
     def lan_exposed(self) -> bool:
@@ -154,7 +174,7 @@ def _coerce(name: str, value: Any, default: Any) -> Any:
         if isinstance(value, (list, tuple)):
             return tuple(str(v) for v in value)
         return tuple(part.strip() for part in str(value).split(",") if part.strip())
-    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key", "tts_voice"}:
+    if isinstance(default, Path) or name in {"models_dir", "tls_cert", "tls_key", "tts_voice", "knowledge_db"}:
         return Path(str(value)).expanduser() if value not in (None, "") else None
     return str(value)
 
@@ -220,3 +240,14 @@ def _validate(s: Settings) -> None:
         raise ValueError("temperature must be 0-2")
     if s.background_retries < 0:
         raise ValueError("background_retries must be 0 or more")
+    for name in ("agent_voice_steps", "agent_chat_steps", "agent_background_steps", "agent_step_tokens"):
+        if getattr(s, name) < 1:
+            raise ValueError(f"{name} must be 1 or more")
+    for name in ("agent_voice_s", "agent_chat_s", "agent_background_s", "agent_step_timeout_s",
+                 "agent_tool_timeout_s"):
+        if getattr(s, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if s.llm_ctx < 1024:
+        raise ValueError("llm_ctx must be 1024 or more")
+    if s.kiwix_url and not s.kiwix_url.startswith(("http://", "https://")):
+        raise ValueError("kiwix_url must be an http(s) URL")

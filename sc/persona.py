@@ -29,6 +29,7 @@ class Capabilities:
     memory: bool = True
     home: bool = False     # KEEP's house through Home Assistant (sc/home.py)
     senses: bool = False   # camera detections and radio (sc/senses.py)
+    tools: tuple[str, ...] = ()  # the harness's tools (sc/tools.py) offered right now
 
     def describe(self) -> str:
         can = ["hold a conversation and keep context within it"]
@@ -41,6 +42,13 @@ class Capabilities:
         if self.senses:
             can.append("see what the camera has detected and what the radio receiver has picked up "
                        "(summarised below; you can't look at pictures)")
+        names = {"clock": "check the date and time exactly", "calc": "do exact arithmetic", "convert": "convert units",
+                 "timer": "set timers and reminders", "note": "keep notes", "recall": "search what you've been told",
+                 "lookup": "look things up in an offline library", "later": "work on longer jobs in the background"}
+        extra = [names[t] for t in self.tools if t in names]
+        if extra:
+            can.append("use tools to " + ", ".join(extra) + " (the code runs them before you reply; what they "
+                       "found is under 'What you found just now')")
         cannot = []
         if not self.senses:
             cannot.append("see cameras or sensors (none are connected to you right now)")

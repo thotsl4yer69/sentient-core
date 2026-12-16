@@ -1,0 +1,382 @@
+"""What the harness keeps between turns: notes, timers, skills, background jobs and talk summaries.
+
+Shares MemoryStore's connection and lock, like sc/learn.py. Every table is CREATE ... IF NOT EXISTS
+and the schema version is unchanged, so an older build opens the same database (a code rollback
+without restoring the database keeps working; the older build just ignores these tables).
+
+Privacy follows memory.py: a note, timer or job belongs to the person who made it, and is visible to a
+session only when that person is in it. Skills hold no personal content (tool steps and a "when" line),
+so they're shared; Jack can list and delete them.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from sc.memory import MemoryStore, Session
+
+logger = logging.getLogger("sc.workspace")
+
+NOTE_MAX = 600
+SKILL_DUPLICATE = 0.90
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL,
+    text TEXT NOT NULL,
+    ts REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'asked',     -- asked | research
+    deleted REAL
+);
+CREATE TABLE IF NOT EXISTS timers (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL,
+    label TEXT NOT NULL,
+    due REAL NOT NULL,
+    created REAL NOT NULL,
+    fired REAL,
+    cancelled REAL
+);
+CREATE INDEX IF NOT EXISTS timers_due ON timers(fired, cancelled, due);
+CREATE TABLE IF NOT EXISTS skills (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applies TEXT NOT NULL,          -- when it applies, in plain words
+    steps TEXT NOT NULL,            -- the tool steps that worked, in plain words
+    tools TEXT NOT NULL,            -- JSON list of tool names in order
+    ts REAL NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    last_used REAL,
+    retired REAL,
+    retired_why TEXT NOT NULL DEFAULT '',
+    embedding BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,             -- skill | summary | research | index
+    owner TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,          -- JSON
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued | done | failed
+    attempts INTEGER NOT NULL DEFAULT 0,
+    result TEXT NOT NULL DEFAULT '',
+    created REAL NOT NULL,
+    updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, id);
+CREATE TABLE IF NOT EXISTS talk_summaries (
+    session_id TEXT PRIMARY KEY,
+    upto INTEGER NOT NULL,          -- last message id folded into the summary
+    text TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+"""
+
+_FTS = "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(text, tokenize='porter unicode61')"
+
+_STOP = frozenset({"the", "and", "you", "what", "did", "was", "were", "for", "that", "this", "with", "have",
+                   "about", "when", "note", "notes", "find", "my", "can", "could", "would", "any", "there",
+                   "does", "our", "your", "saved", "save", "wrote", "write", "down"})
+
+
+def fts_query(text: str) -> str:
+    words = [w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in _STOP][:8]
+    return " OR ".join(f'"{w}"' for w in words)
+
+
+@dataclass(frozen=True)
+class Note:
+    id: int
+    owner: str
+    text: str
+    ts: float
+    source: str
+
+
+@dataclass(frozen=True)
+class Timer:
+    id: int
+    owner: str
+    label: str
+    due: float
+    created: float
+
+
+@dataclass(frozen=True)
+class Skill:
+    id: int
+    name: str
+    applies: str
+    steps: str
+    tools: tuple[str, ...]
+    uses: int
+    wins: int
+    score: float = 0.0
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    kind: str
+    owner: str
+    payload: dict
+    attempts: int
+
+
+class WorkStore:
+    def __init__(self, store: MemoryStore):
+        self.store = store
+        self.encoder = store.encoder
+        with store._lock:
+            store._db.executescript(_SCHEMA)
+            try:
+                store._db.execute(_FTS)
+                self.fts = True
+            except sqlite3.OperationalError:
+                self.fts = False
+                logger.warning("SQLite has no FTS5: note search falls back to LIKE")
+        self._skill_ids: list[int] = []
+        self._skill_vecs = np.zeros((0, 384), dtype=np.float32)
+        self._load_skills()
+
+    def _vec(self, text: str) -> np.ndarray:
+        return np.asarray(self.encoder.encode(text.strip()), dtype=np.float32)
+
+    # ── notes ─────────────────────────────────────────────────────────────
+    def add_note(self, owner: str, text: str, *, source: str = "asked", now: float | None = None) -> int:
+        text = " ".join(text.split())[:NOTE_MAX]
+        if not text:
+            raise ValueError("empty note")
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            nid = db.execute("INSERT INTO notes(owner, text, ts, source) VALUES (?, ?, ?, ?)",
+                             (owner, text, now, source)).lastrowid
+            if self.fts:
+                db.execute("INSERT INTO notes_fts(rowid, text) VALUES (?, ?)", (nid, text))
+        return int(nid)
+
+    def find_notes(self, session: Session, query: str, *, k: int = 5) -> list[Note]:
+        owners = tuple(session.participants)
+        marks = ",".join("?" * len(owners))
+        q = fts_query(query)
+        with self.store._lock:
+            db = self.store._db
+            if q and self.fts:
+                try:
+                    rows = db.execute(
+                        f"SELECT n.id, n.owner, n.text, n.ts, n.source FROM notes_fts f JOIN notes n ON n.id=f.rowid "
+                        f"WHERE notes_fts MATCH ? AND n.deleted IS NULL AND n.owner IN ({marks}) "
+                        f"ORDER BY bm25(notes_fts) LIMIT ?", (q, *owners, k)).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            elif q:
+                like = [f"%{w.strip(chr(34))}%" for w in q.split(" OR ")]
+                cond = " OR ".join("text LIKE ?" for _ in like)
+                rows = db.execute(
+                    f"SELECT id, owner, text, ts, source FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
+                    f"AND ({cond}) ORDER BY id DESC LIMIT ?", (*owners, *like, k)).fetchall()
+            else:
+                rows = db.execute(
+                    f"SELECT id, owner, text, ts, source FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
+                    f"ORDER BY id DESC LIMIT ?", (*owners, k)).fetchall()
+        return [Note(*r) for r in rows]
+
+    def recent_notes(self, session: Session, *, k: int = 5) -> list[Note]:
+        return self.find_notes(session, "", k=k)
+
+    def delete_note(self, note_id: int, *, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            cur = db.execute("UPDATE notes SET deleted=? WHERE id=? AND deleted IS NULL", (now, note_id))
+            if cur.rowcount and self.fts:
+                db.execute("DELETE FROM notes_fts WHERE rowid=?", (note_id,))
+            return bool(cur.rowcount)
+
+    # ── timers ────────────────────────────────────────────────────────────
+    def add_timer(self, owner: str, label: str, due: float, *, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            return int(db.execute("INSERT INTO timers(owner, label, due, created) VALUES (?, ?, ?, ?)",
+                                  (owner, " ".join(label.split())[:120] or "timer", due, now)).lastrowid)
+
+    def timers(self, session: Session) -> list[Timer]:
+        owners = tuple(session.participants)
+        marks = ",".join("?" * len(owners))
+        with self.store._lock:
+            rows = self.store._db.execute(
+                f"SELECT id, owner, label, due, created FROM timers WHERE fired IS NULL AND cancelled IS NULL "
+                f"AND owner IN ({marks}) ORDER BY due", owners).fetchall()
+        return [Timer(*r) for r in rows]
+
+    def cancel_timer(self, session: Session, label: str, *, now: float | None = None) -> list[Timer]:
+        """Cancel the timers whose label matches (all of them for an empty label or 'all')."""
+        now = time.time() if now is None else now
+        live = self.timers(session)
+        want = label.strip().lower()
+        if want and want not in ("all", "every", "everything"):
+            hit = [t for t in live if want in t.label.lower() or t.label.lower() in want]
+            live = hit if hit else (live if len(live) == 1 else [])
+        with self.store._tx() as db:
+            for t in live:
+                db.execute("UPDATE timers SET cancelled=? WHERE id=?", (now, t.id))
+        return live
+
+    def due_timers(self, now: float) -> list[Timer]:
+        with self.store._lock:
+            rows = self.store._db.execute(
+                "SELECT id, owner, label, due, created FROM timers WHERE fired IS NULL AND cancelled IS NULL "
+                "AND due<=? ORDER BY due", (now,)).fetchall()
+        return [Timer(*r) for r in rows]
+
+    def next_due(self) -> float | None:
+        with self.store._lock:
+            row = self.store._db.execute(
+                "SELECT MIN(due) FROM timers WHERE fired IS NULL AND cancelled IS NULL").fetchone()
+        return None if row is None or row[0] is None else float(row[0])
+
+    def mark_fired(self, timer_id: int, now: float) -> None:
+        with self.store._tx() as db:
+            db.execute("UPDATE timers SET fired=? WHERE id=?", (now, timer_id))
+
+    # ── skills ────────────────────────────────────────────────────────────
+    def _load_skills(self) -> None:
+        with self.store._lock:
+            rows = self.store._db.execute(
+                "SELECT id, embedding FROM skills WHERE retired IS NULL ORDER BY id").fetchall()
+        self._skill_ids = [r[0] for r in rows]
+        self._skill_vecs = (np.stack([np.frombuffer(r[1], dtype=np.float32) for r in rows])
+                            if rows else np.zeros((0, 384), dtype=np.float32))
+
+    def add_skill(self, name: str, applies: str, steps: str, tools: list[str], *, now: float | None = None) -> int:
+        """Store a skill; a near-duplicate of a live one replaces it (the old one is retired)."""
+        now = time.time() if now is None else now
+        name, applies, steps = (" ".join(x.split()) for x in (name[:60], applies[:160], steps[:300]))
+        vec = self._vec(applies)
+        dup = None
+        if self._skill_ids:
+            sims = self._skill_vecs @ vec
+            best = int(np.argmax(sims))
+            if float(sims[best]) >= SKILL_DUPLICATE:
+                dup = self._skill_ids[best]
+        with self.store._tx() as db:
+            sid = int(db.execute(
+                "INSERT INTO skills(name, applies, steps, tools, ts, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+                (name, applies, steps, json.dumps(tools), now, vec.tobytes())).lastrowid)
+            if dup is not None:
+                db.execute("UPDATE skills SET retired=?, retired_why='replaced' WHERE id=?", (now, dup))
+        self._load_skills()
+        return sid
+
+    def skills(self, *, include_retired: bool = False) -> list[Skill]:
+        where = "" if include_retired else "WHERE retired IS NULL"
+        with self.store._lock:
+            rows = self.store._db.execute(
+                f"SELECT id, name, applies, steps, tools, uses, wins FROM skills {where} ORDER BY id DESC").fetchall()
+        return [Skill(r[0], r[1], r[2], r[3], tuple(json.loads(r[4])), r[5], r[6]) for r in rows]
+
+    def match_skill(self, text: str, *, min_score: float = 0.5) -> Skill | None:
+        if not self._skill_ids or not text.strip():
+            return None
+        sims = self._skill_vecs @ self._vec(text)
+        best = int(np.argmax(sims))
+        if float(sims[best]) < min_score:
+            return None
+        sid = self._skill_ids[best]
+        with self.store._lock:
+            r = self.store._db.execute(
+                "SELECT id, name, applies, steps, tools, uses, wins FROM skills WHERE id=?", (sid,)).fetchone()
+        return None if r is None else Skill(r[0], r[1], r[2], r[3], tuple(json.loads(r[4])), r[5], r[6],
+                                            float(sims[best]))
+
+    def used_skill(self, skill_id: int, won: bool, *, now: float | None = None) -> None:
+        """Count a use; a skill that keeps failing (3+ uses, under a third wins) is retired."""
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            db.execute("UPDATE skills SET uses=uses+1, wins=wins+?, last_used=? WHERE id=?",
+                       (1 if won else 0, now, skill_id))
+            row = db.execute("SELECT uses, wins FROM skills WHERE id=?", (skill_id,)).fetchone()
+            if row and row[0] >= 3 and row[1] * 3 < row[0]:
+                db.execute("UPDATE skills SET retired=?, retired_why='kept failing' WHERE id=? AND retired IS NULL",
+                           (now, skill_id))
+        self._load_skills()
+
+    def delete_skill(self, skill_id: int, *, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            cur = db.execute("UPDATE skills SET retired=?, retired_why='deleted by owner' "
+                             "WHERE id=? AND retired IS NULL", (now, skill_id))
+        self._load_skills()
+        return bool(cur.rowcount)
+
+    # ── jobs ──────────────────────────────────────────────────────────────
+    def add_job(self, kind: str, payload: dict, *, owner: str = "", now: float | None = None,
+                unique: str | None = None) -> int | None:
+        """Queue a job. With ``unique``, nothing is queued if a queued job of this kind has that key."""
+        now = time.time() if now is None else now
+        body = json.dumps({**payload, **({"_key": unique} if unique else {})})
+        with self.store._tx() as db:
+            if unique is not None:
+                for (p,) in db.execute("SELECT payload FROM jobs WHERE kind=? AND status='queued'", (kind,)):
+                    if json.loads(p).get("_key") == unique:
+                        return None
+            return int(db.execute("INSERT INTO jobs(kind, owner, payload, created, updated) VALUES (?, ?, ?, ?, ?)",
+                                  (kind, owner, body, now, now)).lastrowid)
+
+    def next_job(self) -> Job | None:
+        with self.store._lock:
+            r = self.store._db.execute(
+                "SELECT id, kind, owner, payload, attempts FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"
+            ).fetchone()
+        return None if r is None else Job(r[0], r[1], r[2], json.loads(r[3]), r[4])
+
+    def finish_job(self, job_id: int, result: str = "", *, failed: bool = False, retry: bool = False,
+                   now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            if retry:
+                db.execute("UPDATE jobs SET attempts=attempts+1, updated=?, "
+                           "status=CASE WHEN attempts+1>=3 THEN 'failed' ELSE 'queued' END WHERE id=?", (now, job_id))
+            else:
+                db.execute("UPDATE jobs SET status=?, result=?, updated=?, attempts=attempts+1 WHERE id=?",
+                           ("failed" if failed else "done", result[:2000], now, job_id))
+
+    def jobs(self, *, limit: int = 50) -> list[dict]:
+        with self.store._lock:
+            rows = self.store._db.execute(
+                "SELECT id, kind, owner, status, attempts, result, created, updated FROM jobs ORDER BY id DESC LIMIT ?",
+                (limit,)).fetchall()
+        keys = ("id", "kind", "owner", "status", "attempts", "result", "created", "updated")
+        return [dict(zip(keys, r)) for r in rows]
+
+    # ── talk summaries ────────────────────────────────────────────────────
+    def summary(self, session_id: str) -> tuple[int, str] | None:
+        with self.store._lock:
+            r = self.store._db.execute("SELECT upto, text FROM talk_summaries WHERE session_id=?",
+                                       (session_id,)).fetchone()
+        return None if r is None else (int(r[0]), r[1])
+
+    def set_summary(self, session_id: str, upto: int, text: str, *, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            db.execute("INSERT INTO talk_summaries(session_id, upto, text, ts) VALUES (?, ?, ?, ?) "
+                       "ON CONFLICT(session_id) DO UPDATE SET upto=excluded.upto, text=excluded.text, ts=excluded.ts",
+                       (session_id, upto, " ".join(text.split())[:700], now))
+
+    def stats(self) -> dict[str, int]:
+        with self.store._lock:
+            db = self.store._db
+            return {
+                "notes": db.execute("SELECT COUNT(*) FROM notes WHERE deleted IS NULL").fetchone()[0],
+                "timers": db.execute("SELECT COUNT(*) FROM timers WHERE fired IS NULL AND cancelled IS NULL")
+                .fetchone()[0],
+                "skills": db.execute("SELECT COUNT(*) FROM skills WHERE retired IS NULL").fetchone()[0],
+                "jobs_queued": db.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0],
+            }

@@ -62,7 +62,9 @@ async def serve(argv: list[str] | None = None) -> int:
             asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
     media_tools = _media_tools(settings) if (settings.media_tools and home is not None) else None
     brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses, media_tools=media_tools)
+    brain.bus = bus
     mind_task = _start_mind(settings, store, brain, bus)
+    harness_tasks = _start_harness(settings, store, brain, bus)
     app = create_app(settings, brain, tokens)
 
     tls = {}
@@ -88,6 +90,9 @@ async def serve(argv: list[str] | None = None) -> int:
         if mind_task is not None:
             brain.mind_loop.stop()
             mind_task.cancel()
+        for stopper, task in harness_tasks:
+            stopper()
+            task.cancel()
         if bus is not None:
             bus.stop()
         await llm.close()
@@ -126,6 +131,41 @@ def _start_mind(settings, store, brain, bus):
                                       learn.stats() if learn else "")
     brain.mind_loop = mind
     return asyncio.get_running_loop().create_task(mind.run(), name="sc-mind")
+
+
+def _start_harness(settings, store, brain, bus):
+    """The agent loop's workspace, offline library, timers and idle-lane jobs (sc/harness.py, sc/jobs.py).
+    Returns (stop, task) pairs. Any part that fails to start is left off; she still talks."""
+    log = logging.getLogger("sc.core")
+    tasks = []
+    if not (settings.agent or settings.work):
+        return tasks
+    from sc.harness import Harness
+    from sc.jobs import Clock, Jobs
+    from sc.knowledge import Knowledge
+    from sc.workspace import WorkStore
+
+    work = knowledge = None
+    try:
+        work = WorkStore(store) if settings.work else None
+    except Exception:
+        log.exception("workspace off")
+    try:
+        knowledge = Knowledge.from_settings(settings)
+    except Exception:
+        log.exception("offline library off")
+    harness = Harness(brain, work=work, knowledge=knowledge) if settings.agent else None
+    brain.work, brain.knowledge, brain.harness = work, knowledge, harness
+    loop = asyncio.get_running_loop()
+    if work is not None:
+        jobs = Jobs(settings, brain, work, harness, bus=bus, knowledge=knowledge)
+        brain.jobs = jobs
+        tasks.append((jobs.stop, loop.create_task(jobs.run(), name="sc-jobs")))
+        clock = Clock(work, bus, tz=settings.timezone)
+        tasks.append((clock.stop, loop.create_task(clock.run(), name="sc-clock")))
+    log.info("harness %s: work=%s library=%s", "on" if harness else "off", work.stats() if work else None,
+             knowledge.describe() if knowledge else None)
+    return tasks
 
 
 def _media_tools(settings):

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from sc import media
 from sc.config import Settings
+from sc.context import MARGIN, fit
 from sc.home import Command, HomeControl, Miss
 from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
@@ -68,6 +69,12 @@ class Brain:
         self.mind = None
         self.agency = None
         self.mind_loop = None  # the Mind whose loop runs (also when its prompt blocks are off)
+        # Set by sc.core (all optional): the agent loop, its workspace, offline knowledge and the bus.
+        self.harness = None
+        self.work = None
+        self.knowledge = None
+        self.bus = None
+        self.clock = time.time  # the eval suite pins this so time answers can be checked
         self.engine = TurnEngine(
             llm,
             {
@@ -88,8 +95,9 @@ class Brain:
         text = req.text.strip()
         if not text:
             raise ValueError("empty message")
+        now = self.clock()
         session = await asyncio.to_thread(
-            self.store.open_session, participants, idle_s=self.settings.session_idle_s
+            self.store.open_session, participants, idle_s=self.settings.session_idle_s, now=now
         )
         memories = [] if is_small_talk(text) else await asyncio.to_thread(
             self.store.recall, session, text,
@@ -112,31 +120,65 @@ class Brain:
                         "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
         elif forgot:
             just_now = "## Just now in your memory\n" + forgot
+        run = None
+        found = None
+        if note is None and forgot is None and self.harness is not None:
+            kinds = self.harness.wanted(text)
+            if kinds:
+                try:
+                    run = await self.harness.run(text, speaker, session, req.kind, history, kinds)
+                    from sc.harness import found_block
+
+                    found = found_block(run)
+                except Exception:  # the tools must never cost the reply
+                    logger.exception("agent loop failed")
+        talk = None
+        if self.work is not None and req.client_history is None:
+            try:
+                got = await asyncio.to_thread(self.work.summary, session.id)
+                if got:
+                    talk = "## Earlier in this talk (summary)\n" + got[1]
+            except Exception:
+                logger.exception("talk summary failed")
         mind_blocks: list[str] = []
         if self.mind is not None:
             try:
                 mind_blocks = await asyncio.to_thread(self.mind.prompt_blocks, session, text, req.kind)
             except Exception:  # the mind must never cost the reply
                 logger.exception("mind blocks failed")
+        tools = ()
+        if self.harness is not None and self.settings.agent:
+            tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))
+        max_tokens = self.settings.voice_max_tokens if req.kind == "voice" else self.settings.chat_max_tokens
+        fitted = fit(fixed_chars=len(self.persona) + 900 + len(user_line), history=history,
+                     context=[house, seen, talk, *mind_blocks, just_now, found], memories=memories,
+                     budget_tokens=self.settings.llm_ctx - max_tokens - MARGIN)
+        if any(fitted.dropped.values()):
+            logger.info("prompt trimmed to fit %d tokens: %s", self.settings.llm_ctx, fitted.dropped)
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
-            capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None),
+            capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None,
+                                      tools=tools),
             session=session,
             speaker=speaker,
             kind=req.kind,
-            memories=memories,
-            history=history,
+            memories=fitted.memories,
+            history=fitted.history,
             user_text=user_line,
             timezone=self.settings.timezone,
-            context=[house, seen, *mind_blocks, just_now],
+            now=now,
+            context=fitted.context,
         )
         turn = Turn(kind=req.kind, user=speaker)
+        turn.agent = run
         # Log and remember after recall, so this message can't recall itself.
-        await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id)
-        if note is None and forgot is None:  # a house command or a "forget" is not a fact about anyone
-            await asyncio.to_thread(self.store.remember, session, speaker, text)
-        return turn, session, messages, len(memories)
+        await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id, now=now)
+        acted = run is not None and any(st.result.ok and st.tool in ("house_do", "timer", "note", "later")
+                                        for st in run.steps)
+        if note is None and forgot is None and not acted:  # commands and "forget" are not facts about anyone
+            await asyncio.to_thread(self.store.remember, session, speaker, text, now=now)
+        return turn, session, messages, len(fitted.memories)
 
     async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
         """Run a house or media command found in the message; the note tells the model what really
@@ -258,9 +300,18 @@ class Brain:
             if reply and result.error not in {"rejected"}:
                 try:
                     await asyncio.to_thread(self.store.log, session, "assistant", self.settings.assistant_name.lower(),
-                                            reply, turn_id=turn.id)
+                                            reply, turn_id=turn.id, now=self.clock())
                 except Exception:  # logging must never break a reply
                     logger.exception("could not log assistant reply for %s", turn.id)
+            if turn.agent is not None and self.harness is not None and result.error is None:
+                try:
+                    from sc.harness import reply_matches
+
+                    if reply_matches(turn.agent, reply) is False:
+                        logger.warning("turn %s: the reply doesn't carry the calculated figure", turn.id)
+                    self.harness.after(req.text, turn.agent, turn.user)
+                except Exception:
+                    logger.exception("agent follow-up failed")
             logger.info(
                 "turn %s kind=%s speaker=%s session=%s recalled=%d status=%s first_token=%s total=%.2fs tokens=%d",
                 turn.id, req.kind, turn.user, session.id, recalled, turn.status,
@@ -308,4 +359,8 @@ class Brain:
             "memory": await asyncio.to_thread(self.store.stats),
             **({"mind": await asyncio.to_thread(getattr(self.mind, "stats", self.mind.facts.stats))}
                if self.mind is not None else {}),
+            **({"harness": {"agent": self.harness is not None,
+                            "work": await asyncio.to_thread(self.work.stats) if self.work is not None else None,
+                            "library": self.knowledge.describe() if self.knowledge is not None else None}}
+               if (self.harness is not None or self.work is not None) else {}),
         }

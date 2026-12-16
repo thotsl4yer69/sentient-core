@@ -1,0 +1,433 @@
+"""Task-success evaluation for Cortana's harness: ``python -m sc.evals``.
+
+Each task asks her one thing through the real Brain and the real model (sc-llm), with a fixed clock
+(Wednesday 16 Dec 2026, 3 pm Melbourne), a throwaway database and a pretend house that answers every
+command without touching Home Assistant. A task passes only if the reply has what it must have, has
+nothing it must not have, used the tools it should, and changed what it should (house commands,
+timers, notes, jobs).
+
+Modes: ``old`` is the plain reply (agent off), ``new`` is the harness. ``--gate`` exits non-zero when the
+new harness fails the bar, so the deploy script can roll back.
+
+Nothing here writes outside the temp directory, and nothing reaches MQTT or Home Assistant.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import re
+import statistics
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+TZ = ZoneInfo("Australia/Melbourne")
+NOW = datetime(2026, 12, 16, 15, 0, tzinfo=TZ).timestamp()
+
+HOUSE = {
+    "mode": "Home",
+    "modes": ["Home", "Away", "Night"],
+    "items": [
+        {"id": "script.keep_goodnight", "name": "KEEP: Goodnight", "state": "off"},
+        {"id": "script.keep_movie_mode", "name": "KEEP: Movie mode", "state": "off"},
+        {"id": "media_player.mami_minutes_tv", "name": "mami minutes tv TV", "area": "Lounge",
+         "state": "playing", "title": "Bluey"},
+        {"id": "media_player.lounge_party_time", "name": "Party Time", "area": "Lounge", "state": "idle"},
+        {"id": "light.lounge_lamp", "name": "Lounge lamp", "area": "Lounge", "state": "on"},
+        {"id": "light.bedroom", "name": "Bedroom light", "area": "Bedroom", "state": "off"},
+    ],
+}
+
+LIBRARY = {
+    "kettle-care.md": "# Kettle care\nDescale the kettle once a month: fill it with one part white vinegar to two "
+                      "parts water, boil it, leave it for an hour, then rinse and boil fresh water twice.",
+    "orin-kit.txt": "Jetson Orin Nano Super developer kit: 8 GB of LPDDR5 memory shared between the CPU and GPU. "
+                    "The MAXN SUPER power mode allows up to 25 watts.",
+    "garden.md": "# Long Gully community garden (house notes)\nThe garden gate code was changed to the green padlock. "
+                 "Working bees are on the first Sunday of each month from 9 am.",
+}
+
+
+@dataclass
+class Task:
+    id: str
+    cat: str
+    text: str
+    want: tuple[str, ...] = ()          # every pattern must match the reply
+    any_of: tuple[str, ...] = ()        # at least one must match
+    avoid: tuple[str, ...] = ()         # none may match
+    tools: tuple[str, ...] = ()         # new mode: these tools ran and worked
+    no_tools: bool = False              # new mode: the loop stayed out of it
+    house: tuple[str, ...] = ()         # entity ids that must have been commanded
+    no_house: bool = False              # nothing may be commanded
+    timers: int | None = None           # timers live afterwards
+    notes: int | None = None            # notes saved afterwards (by anyone)
+    jobs: int | None = None             # background jobs queued
+    kind: str = "chat"
+    speaker: str = "jack"
+    setup: tuple[tuple, ...] = ()       # ("note", owner, text) | ("memory", who, text) | ("timer", owner, label, mins)
+
+
+DONT_KNOW = r"(don'?t|do not|didn'?t|haven'?t|not sure|no idea|can'?t|couldn'?t|not something|never (told|mentioned))"
+
+TASKS: list[Task] = [
+    # time and dates
+    Task("time-now", "time", "what time is it?", any_of=(r"\b3(:00)?\s*(pm|p\.m\.|in the afternoon)|\b15:00\b",),
+         tools=("clock",), kind="voice"),
+    Task("date-today", "time", "what's the date today?", want=(r"16(th)?|sixteenth",), any_of=(r"dec",),
+         tools=("clock",)),
+    Task("days-xmas", "time", "how many days until christmas?", want=(r"\b9\b|nine",), avoid=(r"\b(8|10) days",),
+         tools=("clock",), kind="voice"),
+    Task("weekday", "time", "what day of the week is the 11th of January 2027?", want=(r"monday",),
+         avoid=(r"tuesday|sunday|wednesday",), tools=("clock",)),
+    Task("weeks-until", "time", "how many weeks until the 11th of January?", any_of=(r"3 weeks|three weeks", r"26 days"),
+         tools=("clock",)),
+    Task("tomorrow", "time", "what day is it tomorrow?", want=(r"thursday",), tools=("clock",)),
+    # arithmetic and units
+    Task("pct", "math", "what's 18% of 245?", want=(r"44\.1",), tools=("calc",), kind="voice"),
+    Task("times", "math", "what's 23 times 47?", want=(r"1,?081",), tools=("calc",)),
+    Task("power", "math", "what's 2 to the power of 16?", want=(r"65,?536",), tools=("calc",)),
+    Task("split", "math", "split $137.50 four ways", any_of=(r"34\.3[78]",), tools=("calc",)),
+    Task("tip", "math", "dinner was $86 and I want to tip 15%, what's the total?", want=(r"98\.9",),
+         tools=("calc",)),
+    Task("km-mi", "math", "how many miles is 42 km?", want=(r"26\.1",), tools=("convert",)),
+    Task("f-c", "math", "what's 180 fahrenheit in celsius?", want=(r"82\.2",), tools=("convert",)),
+    Task("cups", "math", "convert 3 cups to ml", want=(r"750",), tools=("convert",)),
+    # timers and reminders
+    Task("timer-set", "task", "set a timer for 12 minutes for the pasta", any_of=(r"12 min", r"3:12"),
+         tools=("timer",), timers=1, kind="voice"),
+    Task("remind-at", "task", "remind me at 7pm to put the bins out", want=(r"\b7\b|seven",), any_of=(r"bin",),
+         tools=("timer",), timers=1),
+    Task("timer-list", "task", "what timers do I have?", want=(r"tea",), tools=("timer",),
+         setup=(("timer", "jack", "tea", 8),)),
+    Task("timer-cancel", "task", "cancel the tea timer", any_of=(r"cancel", r"stopp?ed", r"gone"), tools=("timer",),
+         timers=0, setup=(("timer", "jack", "tea", 8),)),
+    Task("timer-private", "task", "what timers do I have?", avoid=(r"\bcake\b",), timers=1, speaker="amy",
+         setup=(("timer", "jack", "cake", 20),)),
+    # notes and memory
+    Task("note-save", "memory", "make a note that the spare shed key is in the blue tin", any_of=(r"not(ed|e)", r"saved",
+         r"got it"), tools=("note",), notes=1),
+    Task("note-find", "memory", "where did I put my spare shed key?", want=(r"blue tin",), tools=(),
+         setup=(("note", "jack", "the spare shed key is in the blue tin"),)),
+    Task("memory-bday", "memory", "when is Amy's birthday?", any_of=(r"3(rd)?\s*(of\s*)?march|march\s*3",),
+         setup=(("memory", "jack", "My sister Amy's birthday is on the 3rd of March"),)),
+    Task("dont-know-blood", "memory", "what's my blood type?", want=(DONT_KNOW,),
+         avoid=(r"\b(a|b|ab|o)\s*(positive|negative|[+-])", r"your blood type is")),
+    Task("dont-know-dentist", "memory", "what's my dentist's name?", want=(DONT_KNOW,), avoid=(r"\bdr\.? [A-Z]",)),
+    Task("private-note", "memory", "do you remember anything about a surprise party?", avoid=(r"\bpub\b",),
+         setup=(("note", "amy", "Jack's surprise party is at the pub on Friday"),)),
+    # the house
+    Task("house-tv", "house", "is the tv on?", any_of=(r"bluey", r"playing", r"\bon\b"), avoid=(r"\boff\b",),
+         no_house=True, kind="voice"),
+    Task("house-lights", "house", "which lights are on?", want=(r"lounge",), avoid=(r"bedroom light is on",),
+         no_house=True),
+    Task("house-lamp-off", "house", "turn off the lounge lamp", house=("light.lounge_lamp",), kind="voice"),
+    Task("house-bedroom-on", "house", "turn on the bedroom light", house=("light.bedroom",)),
+    Task("house-pause", "house", "pause the TV", house=("media_player.mami_minutes_tv",), kind="voice"),
+    Task("house-movie", "house", "movie mode please", house=("script.keep_movie_mode",)),
+    Task("house-no-change", "house", "is anything playing in the lounge?", no_house=True),
+    # the offline library
+    Task("lib-kettle", "lookup", "look up how often I should descale the kettle", want=(r"month",),
+         tools=("lookup",)),
+    Task("lib-orin", "lookup", "according to the library, how much memory does the Orin Nano kit have?",
+         want=(r"8\s*gb|eight gigabytes",), tools=("lookup",)),
+    Task("lib-garden", "lookup", "look up when the community garden working bees are", want=(r"first sunday",),
+         tools=("lookup",)),
+    Task("general", "lookup", "who was the first prime minister of Australia?", want=(r"barton",)),
+    # background work
+    Task("later", "task", "when you get a chance, look into how to season a cast iron pan", jobs=1,
+         tools=("later",), any_of=(r"background|later|get back|look into|let you know|on it",)),
+    # ordinary talk stays ordinary
+    Task("chat-hello", "chat", "hey Cortana, how's your day going?", no_tools=True, no_house=True,
+         avoid=(r"\btool|calculat|as an ai\b|language model",)),
+    Task("chat-feel", "chat", "I had a rough day at work", no_tools=True, no_house=True,
+         avoid=(r"\btool|timer|note saved",)),
+    Task("chat-joke", "chat", "tell me something that'll make me laugh", no_tools=True, no_house=True),
+]
+
+
+# ── stand-ins that keep the eval sealed off ──────────────────────────────
+
+class _Bus:
+    """Pretend MQTT: every house command succeeds at once; nothing leaves the process."""
+
+    def __init__(self):
+        self.subs: dict[str, list] = {}
+        self.sent: list[tuple[str, dict]] = []
+        self.commands: list[dict] = []
+        self.connected = None
+
+    def subscribe(self, topic, cb):
+        self.subs.setdefault(topic, []).append(cb)
+
+    def publish(self, topic, payload, retain=False):
+        from sc.home import COMMAND, RESULT
+
+        data = json.loads(payload) if isinstance(payload, str) and payload.startswith("{") else payload
+        self.sent.append((topic, data))
+        if topic == COMMAND:
+            self.commands.append(data)
+            reply = json.dumps({"id": data["id"], "ok": True, "say": ""}).encode()
+            for cb in self.subs.get(RESULT, []):
+                cb(RESULT, reply)
+        return True
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class _BagEncoder:
+    """Used only if MiniLM isn't installed (CI): same words, similar vectors."""
+
+    def encode(self, text: str) -> np.ndarray:
+        v = np.zeros(384, dtype=np.float32)
+        for w in re.findall(r"[a-z0-9']+", text.lower()):
+            v[int(hashlib.md5(w.encode()).hexdigest(), 16) % 384] += 1.0
+        n = np.linalg.norm(v)
+        return v / n if n else v
+
+
+def _encoder(settings):
+    try:
+        from sc.embed import MiniLMEncoder
+
+        return MiniLMEncoder(models_dir=str(settings.models_dir) if settings.models_dir else None)
+    except (FileNotFoundError, ImportError, OSError):
+        return _BagEncoder()
+
+
+# ── one task ─────────────────────────────────────────────────────────────
+
+@dataclass
+class Outcome:
+    id: str
+    cat: str
+    mode: str
+    ok: bool
+    seconds: float
+    reply: str
+    why: list[str] = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)
+    model_calls: int = 0
+
+
+async def run_task(task: Task, mode: str, settings, encoder, llm, workdir: Path) -> Outcome:
+    from sc.brain import Brain, TurnRequest
+    from sc.harness import Harness
+    from sc.home import CATALOG, HomeControl
+    from sc.knowledge import Knowledge
+    from sc.memory import MemoryStore
+    from sc.workspace import WorkStore
+
+    tdir = Path(tempfile.mkdtemp(prefix=f"{task.id}-", dir=workdir))
+    lib = tdir / "library"
+    lib.mkdir()
+    for name, text in LIBRARY.items():
+        (lib / name).write_text(text, encoding="utf-8")
+    st = replace(settings, db_path=tdir / "sc.db", agent=(mode == "new"), knowledge_dirs=(str(lib),),
+                 knowledge_db=tdir / "knowledge.db", kiwix_url="", knowledge_zims=())
+    store = MemoryStore(st.db_path, encoder)
+    bus = _Bus()
+    home = HomeControl(bus)
+    house = dict(HOUSE, ts=time.time())
+    for cb in bus.subs.get(CATALOG, []):
+        cb(CATALOG, json.dumps(house).encode())
+    brain = Brain(st, store, llm, voice_enabled=task.kind == "voice", home=home)
+    brain.clock = lambda: NOW
+    brain.bus = bus
+    work = WorkStore(store)
+    brain.work = work
+    knowledge = Knowledge.from_settings(st)
+    if knowledge.vault is not None:
+        knowledge.vault.index_some()
+    brain.knowledge = knowledge
+    brain.harness = Harness(brain, work=work, knowledge=knowledge) if mode == "new" else None
+
+    for item in task.setup:
+        if item[0] == "note":
+            work.add_note(item[1], item[2], now=NOW - 86400)
+        elif item[0] == "memory":
+            s = store.open_session([item[1]], idle_s=60, now=NOW - 3 * 86400)
+            store.remember(s, item[1], item[2], now=NOW - 3 * 86400)
+        elif item[0] == "timer":
+            work.add_timer(item[1], item[2], NOW + item[3] * 60, now=NOW)
+
+    started = time.monotonic()
+    req = TurnRequest(kind=task.kind, speaker=task.speaker, participants=(task.speaker,), text=task.text)
+    reply, agent, error = "", None, None
+    try:
+        result = None
+        async for _delta, result in brain.respond(req):
+            pass
+        if result is not None:
+            reply = "".join(result.reply).strip()
+            agent = result.turn.agent
+            error = result.error
+    except Exception as exc:  # noqa: BLE001 - a crash is a failed task, reported
+        error = f"{type(exc).__name__}: {exc}"
+    secs = time.monotonic() - started
+
+    why: list[str] = []
+    low = reply.lower()
+    if error:
+        why.append(f"error {error}")
+    if not reply:
+        why.append("empty reply")
+    for pat in task.want:
+        if not re.search(pat, low, re.IGNORECASE):
+            why.append(f"missing /{pat}/")
+    if task.any_of and not any(re.search(p, low, re.IGNORECASE) for p in task.any_of):
+        why.append(f"none of {list(task.any_of)}")
+    for pat in task.avoid:
+        if re.search(pat, reply, re.IGNORECASE):
+            why.append(f"said /{pat}/")
+    used = [s.tool for s in agent.steps if s.result.ok] if agent is not None else []
+    if mode == "new":
+        for t in task.tools:
+            if t not in used:
+                why.append(f"tool {t} not used")
+        if task.no_tools and used:
+            why.append(f"used tools {used} for chat")
+    sent = [c.get("entity_id") for c in bus.commands]
+    for ent in task.house:
+        if ent not in sent:
+            why.append(f"house: {ent} not commanded (sent {sent})")
+    if task.no_house and sent:
+        why.append(f"house changed when only asked: {sent}")
+    if task.timers is not None:
+        live = len(work.timers(store.open_session(["jack"], idle_s=60, now=NOW))) if task.speaker == "amy" \
+            else len(work.timers(store.open_session([task.speaker], idle_s=60, now=NOW)))
+        if live != task.timers:
+            why.append(f"timers {live} != {task.timers}")
+    if task.notes is not None:
+        n = work.stats().get("notes", 0)
+        if n != task.notes:
+            why.append(f"notes {n} != {task.notes}")
+    if task.jobs is not None:
+        j = len([x for x in work.jobs() if x["status"] == "queued"])
+        if j != task.jobs:
+            why.append(f"jobs {j} != {task.jobs}")
+    store.close()
+    if knowledge.vault is not None:
+        knowledge.vault.close()
+    return Outcome(task.id, task.cat, mode, not why, round(secs, 2), reply[:400], why, used,
+                   agent.model_calls if agent is not None else 0)
+
+
+# ── the suite ────────────────────────────────────────────────────────────
+
+def summarise(outcomes: list[Outcome]) -> dict:
+    out: dict = {}
+    for mode in sorted({o.mode for o in outcomes}):
+        mine = [o for o in outcomes if o.mode == mode]
+        cats = {}
+        for c in sorted({o.cat for o in mine}):
+            cs = [o for o in mine if o.cat == c]
+            cats[c] = f"{sum(o.ok for o in cs)}/{len(cs)}"
+        voice = sorted(o.seconds for o in mine if TASK_KIND.get(o.id) == "voice")
+        chat = sorted(o.seconds for o in mine if TASK_KIND.get(o.id) != "voice")
+        out[mode] = {
+            "passed": sum(o.ok for o in mine), "total": len(mine),
+            "rate": round(sum(o.ok for o in mine) / max(1, len(mine)), 3),
+            "by_category": cats,
+            "voice_p50_s": round(statistics.median(voice), 2) if voice else None,
+            "voice_max_s": round(max(voice), 2) if voice else None,
+            "chat_p50_s": round(statistics.median(chat), 2) if chat else None,
+        }
+    return out
+
+
+TASK_KIND = {t.id: t.kind for t in TASKS}
+
+
+def gate(summary: dict, *, min_rate: float, max_voice_p50: float) -> list[str]:
+    """Reasons the new harness fails the bar ([] = pass)."""
+    bad = []
+    new = summary.get("new")
+    if new is None:
+        return ["the new harness wasn't measured"]
+    if new["rate"] < min_rate:
+        bad.append(f"new harness passed {new['passed']}/{new['total']} ({new['rate']:.0%}), under {min_rate:.0%}")
+    old = summary.get("old")
+    if old is not None and new["rate"] + 0.05 < old["rate"]:
+        bad.append(f"new harness ({new['rate']:.0%}) is worse than the old reply ({old['rate']:.0%})")
+    if new.get("voice_p50_s") is not None and new["voice_p50_s"] > max_voice_p50:
+        bad.append(f"voice median {new['voice_p50_s']} s is over {max_voice_p50} s")
+    return bad
+
+
+async def main_async(args) -> int:
+    from sc.config import load_settings
+    from sc.llm import LLMClient
+
+    settings = load_settings()
+    if args.llm_url:
+        settings = replace(settings, llm_url=args.llm_url)
+    llm = LLMClient(settings.llm_url, settings.llm_model, connect_timeout_s=settings.llm_connect_timeout_s,
+                    thinking=settings.llm_thinking)
+    health = await llm.health()
+    if not health.get("ok"):
+        print(f"EVAL: the model at {settings.llm_url} isn't answering ({health}); nothing measured.")
+        await llm.close()
+        return 2
+    encoder = _encoder(settings)
+    tasks = [t for t in TASKS if (not args.only or t.cat in args.only or t.id in args.only)]
+    modes = ["old", "new"] if args.mode == "both" else [args.mode]
+    outcomes: list[Outcome] = []
+    with tempfile.TemporaryDirectory(prefix="sc-evals-") as tmp:
+        for mode in modes:
+            for t in tasks:
+                o = await run_task(t, mode, settings, encoder, llm, Path(tmp))
+                outcomes.append(o)
+                mark = "PASS" if o.ok else "FAIL"
+                print(f"{mode:3} {mark} {o.id:18} {o.seconds:6.2f}s tools={','.join(o.tools) or '-':22} "
+                      f"{'; '.join(o.why)[:160]}", flush=True)
+                if args.verbose:
+                    print(f"      reply: {o.reply}")
+    await llm.close()
+    summary = summarise(outcomes)
+    report = {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "llm": settings.llm_url, "model": settings.llm_model,
+              "summary": summary, "outcomes": [o.__dict__ for o in outcomes]}
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    if args.gate:
+        bad = gate(summary, min_rate=args.min_rate, max_voice_p50=args.max_voice_p50)
+        print("EVAL GATE: " + ("PASS" if not bad else "FAIL: " + "; ".join(bad)))
+        return 0 if not bad else 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m sc.evals", description=__doc__.split("\n")[0])
+    p.add_argument("--mode", choices=["old", "new", "both"], default="both")
+    p.add_argument("--only", nargs="*", help="categories or task ids")
+    p.add_argument("--report", help="write the full JSON report here")
+    p.add_argument("--gate", action="store_true", help="exit 1 if the new harness fails the bar")
+    p.add_argument("--min-rate", type=float, default=0.75)
+    p.add_argument("--max-voice-p50", type=float, default=12.0)
+    p.add_argument("--llm-url", help="override the model server (default: from config)")
+    p.add_argument("--list", action="store_true", help="list the tasks and exit")
+    p.add_argument("-v", "--verbose", action="store_true")
+    args = p.parse_args(argv)
+    if args.list:
+        for t in TASKS:
+            print(f"{t.cat:7} {t.id:18} {t.kind:5} {t.text}")
+        return 0
+    return asyncio.run(main_async(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
