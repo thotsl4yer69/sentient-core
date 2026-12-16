@@ -44,7 +44,7 @@ for a in "$@"; do
   case $a in
     */healthz)
       [[ $(cat "$FAKE_STATE/sc-core.service" 2>/dev/null) == active ]] || exit 7
-      echo '{"status":"ok","db":"ok","llm":{"ok":true},"harness":{"agent":true,"library":"none"}}'; exit 0 ;;
+      echo '{"status":"ok","db":"ok","llm":{"ok":true},"harness":{"agent":true,"library":"none"},"ungrounded_replies":0}'; exit 0 ;;
     */health) echo '{"status":"ok"}'; exit 0 ;;
   esac
 done
@@ -60,6 +60,7 @@ echo started > "$FAKE_STATE/eval.started"
 case ${FAKE_EVAL_MODE:-pass} in
   pass) echo "gate: PASS"; exit 0 ;;
   fail) echo "gate: FAIL"; exit 1 ;;
+  honesty) echo "EVAL GATE: FAIL: memory honesty failed: dont-know-gp (2/3)"; exit 3 ;;
   slow) sleep 3; echo "gate: PASS"; exit 0 ;;
   hang) exec sleep 60 ;;
 esac
@@ -229,6 +230,14 @@ exec "{sys.executable}" "$@"
         self.assertTrue(self.drop_off.exists())
         self.assertIn("SC_AGENT=false", self.drop_off.read_text())
         self.assertTrue((self._run_dir() / "finished").exists())
+        self.assertEqual(self._core(), "active")
+
+    def test_memory_honesty_miss_keeps_the_harness_and_says_which(self):
+        r = self._run(FAKE_EVAL_MODE="honesty")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RESULT: PASS. Eval gate passed, but memory honesty missed: dont-know-gp (2/3)", r.stdout)
+        self.assertIn("memory gate on", r.stdout)
+        self.assertFalse(self.drop_off.exists())
         self.assertEqual(self._core(), "active")
 
     def test_eval_timeout_counts_as_not_passed(self):

@@ -33,6 +33,8 @@ from typing import Protocol
 
 import numpy as np
 
+from sc.memory_gate import OWNER, accept, clean_origin
+
 logger = logging.getLogger("sc.memory")
 
 SCHEMA_VERSION = 1
@@ -170,6 +172,7 @@ class MemoryStore:
         # Every statement is CREATE ... IF NOT EXISTS, so a crash midway is safe.
         with self._lock:
             self._db.executescript(_SCHEMA)
+            self._add_origin_columns()
         with self._tx():
             row = self._db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
@@ -184,6 +187,14 @@ class MemoryStore:
         self._load_index()
 
     # ── plumbing ──────────────────────────────────────────────────────────
+    def _add_origin_columns(self) -> None:
+        """Where each line came from (sc/memory_gate.py). Added in place, defaulting to 'owner', so an
+        older build still reads and writes the same file (it simply never sets the column)."""
+        for table in ("memories", "messages"):
+            cols = {r[1] for r in self._db.execute(f"PRAGMA table_info({table})")}
+            if "origin" not in cols:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'owner'")
+
     def _tx(self):
         store = self
 
@@ -247,12 +258,16 @@ class MemoryStore:
 
     # ── conversation log ──────────────────────────────────────────────────
     def log(self, session: Session, role: str, speaker: str, content: str,
-            *, turn_id: str | None = None, now: float | None = None) -> None:
+            *, turn_id: str | None = None, now: float | None = None, origin: str = OWNER) -> None:
+        """Append to the conversation log. Lines whose origin may not be kept (tests) are dropped."""
+        if not accept(origin):
+            return
         now = time.time() if now is None else now
         with self._tx() as db:
             db.execute(
-                "INSERT INTO messages(session_id, turn_id, role, speaker, content, ts) VALUES (?,?,?,?,?,?)",
-                (session.id, turn_id, role, speaker, content, now),
+                "INSERT INTO messages(session_id, turn_id, role, speaker, content, ts, origin) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (session.id, turn_id, role, speaker, content, now, clean_origin(origin)),
             )
             db.execute("UPDATE sessions SET last_active=? WHERE id=?", (now, session.id))
 
@@ -283,11 +298,13 @@ class MemoryStore:
         return importance
 
     def remember(self, session: Session, speaker: str, text: str,
-                 *, importance: float | None = None, now: float | None = None) -> int | None:
+                 *, importance: float | None = None, now: float | None = None, origin: str = OWNER) -> int | None:
         """Store what ``speaker`` said, heard by everyone in ``session``.
-        Returns the memory id, or None if it wasn't worth storing.
+        Returns the memory id, or None if it wasn't worth storing (or its origin may not be kept).
         A near-duplicate from the same speaker heard by the same people just
         refreshes its timestamp."""
+        if not accept(origin):
+            return None
         now = time.time() if now is None else now
         imp = self.worth_remembering(text) if importance is None else importance
         if imp <= 0:
@@ -310,9 +327,10 @@ class MemoryStore:
                         )
                         return mid
             cur = db.execute(
-                "INSERT INTO memories(speaker, participants, session_id, text, ts, importance, embedding) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (speaker, json.dumps(sorted(who)), session.id, text.strip(), now, imp, vec.tobytes()),
+                "INSERT INTO memories(speaker, participants, session_id, text, ts, importance, embedding, origin) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (speaker, json.dumps(sorted(who)), session.id, text.strip(), now, imp, vec.tobytes(),
+                 clean_origin(origin)),
             )
             mid = int(cur.lastrowid)
             self._ids.append(mid)

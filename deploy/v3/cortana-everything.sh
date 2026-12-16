@@ -17,8 +17,11 @@
 #   3. Offline library: a systemd drop-in pointing sc-core at text folders, ZIM files and a running
 #      kiwix-serve, whichever exist on the NVMe. Nothing is downloaded, copied or installed.
 #      /mnt/orin-ai/library is made as the place to drop your own notes and manuals.
-#   4. Eval gate: sc-core stopped, then python -m sc.evals runs 40 real tasks twice (old way, new
-#      harness) against the loaded model. The new harness stays on only if it passes the bar.
+#   4. Eval gate: sc-core stopped, then python -m sc.evals runs every real task the old way and with
+#      the new harness against the loaded model; the memory-honesty tasks (say "I don't know" when
+#      nothing is saved, recall what is) run 3 times each with the harness and must pass every time.
+#      The new harness stays on only if it passes the bar. A memory-honesty miss alone keeps the
+#      harness on (the memory gate works either way) and the result says which question missed.
 #   5. sc-core started, then the final check: health, harness, purge clean, avatar page, library.
 # If parts 1, 2, 3 or 5 fail, everything is rolled back. If only the eval gate fails, the purge
 # and avatars stay, the harness is switched off with a drop-in, and the result says FAIL so you know.
@@ -41,7 +44,7 @@ DROP_LIB=$DROPDIR/60-cortana-library.conf
 DROP_OFF=$DROPDIR/61-cortana-harness-off.conf
 AVATAR_URL=${SC_ATHENA_URL:-http://127.0.0.1:8780}
 HEALTH_WAIT=${SC_HEALTH_WAIT_S:-180}
-EVAL_TIMEOUT=${SC_EVAL_TIMEOUT_S:-3600}
+EVAL_TIMEOUT=${SC_EVAL_TIMEOUT_S:-5400}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PURGE=$REPO/deploy/v3/cortana-purge.sh
 ATHENA=$REPO/deploy/v3/athena-update.sh
@@ -179,6 +182,9 @@ check_all() {  # prints one line per part; returns 0 only when every required pa
     if (( up )); then echo "  PASS  ATHENA page serves at $AVATAR_URL"
     else echo "  FAIL  ATHENA page not serving"; bad=1; fi
   else echo "  SKIP  sc-avatar isn't installed"; fi
+  v=$(health_get "$body" ungrounded_replies)
+  if [[ -n $v ]]; then echo "  PASS  memory gate on (made-up answers caught since start: $v)"
+  else echo "  FAIL  memory gate missing from health (old code still running?)"; bad=1; fi
   v=$(health_get "$body" harness.library)
   echo "  INFO  library: ${v:-none}"
   return $bad
@@ -279,7 +285,7 @@ if (( DRY )); then
   say "3/5 library: would make $LIBRARY if missing and write $DROP_LIB:"
   show_library
   library_dropin | sed 's/^/      /'
-  say "4/5 would stop sc-core and run: $VENV/bin/python -m sc.evals --gate (80 runs against $(llm_url))"
+  say "4/5 would stop sc-core and run: $VENV/bin/python -m sc.evals --gate --trials 3 against $(llm_url)"
   say "5/5 would start sc-core and run the final check (sudo bash $0 check)"
   say "backups would go to $BACKUPS/<time>; undo: sudo bash $0 rollback"
   exit 0
@@ -345,12 +351,12 @@ EVAL=skipped
 if [[ ${SC_EVERYTHING_SKIP_EVAL:-0} == 1 ]]; then
   warn "4/5 eval gate skipped (SC_EVERYTHING_SKIP_EVAL=1)"
 else
-  say "4/5 eval gate: 40 tasks, old way then new harness (this takes a while; sc-core is stopped meanwhile)"
+  say "4/5 eval gate: every task the old way, then the new harness (this takes a while; sc-core is stopped meanwhile)"
   systemctl stop sc-core.service
   # In the background with wait: bash holds a trap until a foreground command ends, so a kill during
   # an hour-long eval would otherwise leave sc-core stopped until the eval finished.
   (cd / && SC_CONFIG="$ETC/sc.toml" exec timeout "$EVAL_TIMEOUT" "$VENV/bin/python" -I -m sc.evals --gate \
-       --report "$RUN/eval-report.json") > >(tee "$RUN/eval.log") 2>&1 &
+       --trials 3 --report "$RUN/eval-report.json") > >(tee "$RUN/eval.log") 2>&1 &
   EVAL_PID=$!
   set +e
   wait "$EVAL_PID"
@@ -361,10 +367,11 @@ else
     0) EVAL=passed ;;
     1) EVAL=failed ;;
     2) EVAL="not run (model not answering)" ;;
+    3) EVAL="passed, but memory honesty missed: $(sed -n 's/.*memory honesty failed: //p' "$RUN/eval.log" | head -1)" ;;
     124) EVAL="timed out after ${EVAL_TIMEOUT}s" ;;
     *) EVAL="crashed (exit $rc)" ;;
   esac
-  if [[ $EVAL != passed ]]; then
+  if [[ $EVAL != passed* ]]; then
     warn "eval gate $EVAL: switching the new harness off, keeping the purge and avatars"
     printf '# written by cortana-everything.sh: eval gate %s on %s\n[Service]\nEnvironment="SC_AGENT=false"\n' \
       "$EVAL" "$STAMP" > "$DROP_OFF"

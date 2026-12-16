@@ -334,7 +334,8 @@ async def test_failed_checks_tell_her_to_say_she_does_not_know(tmp_path, store, 
     run = await Harness(brain, work=work).run("what's my blood type?", "jack", session_for(store), "chat", [])
     assert run.steps[0].tool == "recall" and not run.steps[0].result.ok
     block = found_block(run)
-    assert "don't remember" in block and "don't invent" in block
+    assert "don't know" in block and "don't invent" in block
+    assert run.ended == "direct" and run.model_calls == 0      # recall already looked; no 20 s second search
 
 
 def test_reply_check_catches_a_wrong_figure():

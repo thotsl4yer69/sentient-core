@@ -5,7 +5,7 @@ Run on nanob against the installed services. Every check prints PASS/FAIL with
 the numbers and appends a JSON line to --report (default ./sc-acceptance.jsonl).
 
     sudo python3 tools/sc_acceptance.py identity                 # A1
-    sudo python3 tools/sc_acceptance.py --user tester text       # B1 (talking checks: never as the owner)
+    sudo python3 tools/sc_acceptance.py text                     # B1 (marked as a test: nothing is kept)
     sudo python3 tools/sc_acceptance.py memory --seed            # D1/D2, part 1
     sudo reboot
     sudo python3 tools/sc_acceptance.py memory --verify          # D1/D2, part 2 (after reboot)
@@ -111,7 +111,12 @@ def _ctx(args):
 
 def chat(args, user: str, text: str, **extra) -> tuple[dict, float, float]:
     """One streamed turn. Returns (final body summary, first_token_s, total_s)."""
-    body = json.dumps({"messages": [{"role": "user", "content": text}], "stream": True, **extra}).encode()
+    payload = {"messages": [{"role": "user", "content": text}], "stream": True, **extra}
+    if getattr(args, "test_turns", False):
+        # Checks talk as a test: sc-core keeps their context for the session but never logs or
+        # remembers them, so nothing they say becomes part of anyone's memory.
+        payload["metadata"] = {"sc_origin": "test"}
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(args.url + "/v1/chat/completions", data=body, method="POST", headers={
         "Authorization": f"Bearer {token(user)}", "Content-Type": "application/json"})
     t0 = time.monotonic()
@@ -302,7 +307,7 @@ def main(argv=None) -> int:
                    help="who the talking checks speak as (needs a token line); not the owner")
     p.add_argument("--owner", default=OWNER, help="Cortana's owner (mind_owner in sc.toml)")
     p.add_argument("--allow-owner", action="store_true",
-                   help="talk as the owner anyway; afterwards run tools/sc_mind_clean.py to remove the test lines")
+                   help="memory check only: seed as the owner anyway; afterwards run tools/sc_mind_clean.py")
     p.add_argument("--other", default="partner", help="second person for the privacy check")
     p.add_argument("--report", default="sc-acceptance.jsonl")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -319,7 +324,10 @@ def main(argv=None) -> int:
     r = sub.add_parser("resources")
     r.add_argument("--minutes", type=float, default=60)
     args = p.parse_args(argv)
-    if args.cmd in TALKING and args.user == args.owner and not args.allow_owner:
+    # Only the memory check needs its lines really stored (it proves recall across a reboot); the
+    # other talking checks are marked as tests and leave nothing behind, so they may run as anyone.
+    args.test_turns = args.cmd != "memory"
+    if args.cmd == "memory" and args.user == args.owner and not args.allow_owner:
         raise SystemExit(f"refusing to run '{args.cmd}' as {args.owner}: everything it says becomes part of "
                          f"{args.owner}'s real memory (fake dog, fake car...). Use --user <test person> with "
                          f"their own token, or --allow-owner and then: sudo /opt/sc/venv/bin/python "

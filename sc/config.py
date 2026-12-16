@@ -43,6 +43,11 @@ class Settings:
     llm_connect_timeout_s: float = 3.0
     # Let reasoning models think before answering (slow; spends max_tokens on it).
     llm_thinking: bool = False
+    # Sampling the model's makers recommend for Qwen3 Instruct (temperature is set per turn below).
+    # top_k 0 or top_p 1.0 means "off"; min_p 0 is llama-server's off already.
+    llm_top_p: float = 0.8
+    llm_top_k: int = 20
+    llm_min_p: float = 0.0
 
     # Turn deadlines
     voice_queue_s: float = 2.0
@@ -238,6 +243,8 @@ def _validate(s: Settings) -> None:
         raise ValueError("heartbeat_active_hours must look like 08:00-22:00")
     if not 0.0 <= s.temperature <= 2.0:
         raise ValueError("temperature must be 0-2")
+    if not 0.0 < s.llm_top_p <= 1.0 or s.llm_top_k < 0 or not 0.0 <= s.llm_min_p < 1.0:
+        raise ValueError("llm_top_p must be 0-1, llm_top_k 0 or more, llm_min_p 0-1")
     if s.background_retries < 0:
         raise ValueError("background_retries must be 0 or more")
     for name in ("agent_voice_steps", "agent_chat_steps", "agent_background_steps", "agent_step_tokens"):
@@ -251,3 +258,8 @@ def _validate(s: Settings) -> None:
         raise ValueError("llm_ctx must be 1024 or more")
     if s.kiwix_url and not s.kiwix_url.startswith(("http://", "https://")):
         raise ValueError("kiwix_url must be an http(s) URL")
+
+
+def sampling(s: Settings) -> dict[str, float]:
+    """The sampling fields sent with every model request (temperature is chosen per turn)."""
+    return {"top_p": s.llm_top_p, "top_k": s.llm_top_k, "min_p": s.llm_min_p}

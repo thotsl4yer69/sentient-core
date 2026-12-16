@@ -1,0 +1,97 @@
+name: sc (v3) real-model eval
+# The eval suite against the same model family the Orin runs (Qwen3 4B Instruct 2507, Q4_K_M) on a CPU
+# runner. Slow (about half an hour), so it runs only on request: by hand, or on a push whose commit
+# message contains [eval]. Timeouts are stretched for the CPU; the voice-speed bar is not checked here
+# (the Orin's GPU sets that), everything else is the same gate the deploy uses.
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+permissions:
+  contents: read
+concurrency:
+  group: sc-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  eval:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[eval]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Cache llama-server and the model
+        uses: actions/cache@v4
+        with:
+          path: ext
+          key: sc-eval-${{ hashFiles('deploy/v3/install.sh') }}-qwen3-4b-2507-v1
+      - name: Build llama-server (the Jetson image's tag)
+        run: |
+          set -euo pipefail
+          mkdir -p ext && cd ext
+          PORTABLE="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"
+          LLAMA_TAG=$(sed -n 's/^IMAGE_DEFAULT=".*llama_cpp:\(b[0-9]*\)-.*/\1/p' ../deploy/v3/install.sh)
+          if [ ! -x llama.cpp/build/bin/llama-server ]; then
+            git clone -q --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp
+            # shellcheck disable=SC2086
+            cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF \
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF $PORTABLE >/dev/null
+            cmake --build llama.cpp/build --target llama-server -j "$(nproc)" >/dev/null
+          fi
+      - name: Model (Qwen3 4B Instruct 2507, Q4_K_M)
+        run: |
+          set -euo pipefail
+          cd ext && mkdir -p models
+          f=models/qwen3-4b-2507-q4_k_m.gguf
+          if [ ! -s "$f" ] || ! head -c 4 "$f" | grep -q GGUF; then
+            for u in \
+              https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+              https://huggingface.co/lmstudio-community/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+              https://huggingface.co/bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+            do
+              curl -fsSL --retry 3 -o "$f.part" "$u" && head -c 4 "$f.part" | grep -q GGUF && mv "$f.part" "$f" && break
+              rm -f "$f.part"
+            done
+          fi
+          ls -la models
+          sha256sum "$f"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m sc.embed --fetch
+      - name: Start llama-server
+        run: |
+          ext/llama.cpp/build/bin/llama-server -m ext/models/qwen3-4b-2507-q4_k_m.gguf --host 127.0.0.1 \
+            --port 18080 -c 4096 --parallel 1 --jinja -t "$(nproc)" > llama.log 2>&1 &
+          for _ in $(seq 1 180); do curl -sf http://127.0.0.1:18080/health | grep -q ok && exit 0; sleep 2; done
+          tail -50 llama.log; exit 1
+      - name: Eval (new harness; memory-honesty tasks 3 times each)
+        env:
+          SC_CONFIG: ${{ runner.temp }}/sc.toml
+        run: |
+          cat > "$SC_CONFIG" <<'EOF'
+          llm_url = "http://127.0.0.1:18080"
+          chat_first_token_s = 240.0
+          chat_total_s = 400.0
+          voice_first_token_s = 240.0
+          voice_total_s = 400.0
+          agent_step_timeout_s = 240.0
+          agent_chat_s = 600.0
+          agent_voice_s = 600.0
+          EOF
+          sed -i 's/^ *//' "$SC_CONFIG"
+          python -m sc.evals --mode new --gate --trials 3 --max-voice-p50 9999 -v --report eval-report.json \
+            ${{ contains(github.event.head_commit.message, '[eval-memory]') && '--only memory' || '' }}
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: |
+            eval-report.json
+            llama.log
+          if-no-files-found: ignore

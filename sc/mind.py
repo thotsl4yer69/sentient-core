@@ -38,6 +38,7 @@ from sc.learn import (
 )
 from sc.llm import LLMError
 from sc.memory import Session, asks_about_self, is_small_talk
+from sc.memory_gate import grounded
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.mind")
@@ -208,6 +209,7 @@ class Mind:
         self._last_reflect_day: str | None = None
         self._stop = asyncio.Event()
         self.last_run: dict[str, float] = {}
+        self.ungrounded = 0                     # facts the model offered that nobody actually said
 
     # prompt pieces for a live turn
     def prompt_blocks(self, session: Session, text: str, kind: str = "chat") -> list[str]:
@@ -307,7 +309,12 @@ class Mind:
                 continue
             ops = parse_ops(raw, len(candidates), subjects)
             sources = [mid for mid, _, _ in p.lines]
+            said = [text for _, _, text in p.lines if not text.rstrip().endswith("?")]   # a question tells nothing
             for op in ops:
+                if op["op"] in ("add", "update") and not grounded(op["text"], said, subjects=subjects):
+                    self.ungrounded += 1
+                    logger.warning("consolidation dropped a fact nobody said: %r", op["text"][:120])
+                    continue
                 try:
                     if op["op"] == "add":
                         fid = await asyncio.to_thread(self.facts.add, op["subject"], subjects, op["text"],
