@@ -23,6 +23,7 @@ from sc.avatar.server import (
     load_token,
     make_server,
     meminfo,
+    orb_preset,
     temperature,
     vrm_licence,
     vrm_meta,
@@ -308,7 +309,7 @@ def test_the_shipped_page_is_complete():
     html = (WEB / "index.html").read_text(encoding="utf-8")
     assert "__REV__" in html and "athena.mjs" in html
     for rel in ("athena.mjs", "athena.css", "avatar.mjs", "avatars.mjs", "lipsync.mjs", "models/athena.glb",
-                "models/lillith.vrm", "models/vita.vrm",
+                "models/lillith.vrm", "models/vita.vrm", "orb.mjs", "orb-stage.mjs", "models/fairy-sprite.orb",
                 "vendor/three-vrm.module.min.js", "vendor/three-vrm-animation.module.min.js",
                 "moves/idle.vrma", "moves/talk.vrma", "moves/moves.json",
                 "vendor/three/three.module.min.js", "vendor/three/addons/loaders/GLTFLoader.js",
@@ -451,6 +452,48 @@ def test_the_shipped_avatars_and_moves():
         assert head[:4] == b"glTF" and b"VRMC_vrm_animation" in head[:4096], name
     assert moves["idle"]["hidden"] and not moves["jump"]["hidden"]
     assert "turn around" in moves["turn-around"]["words"]
+
+
+def test_the_shipped_fairy_orbs():
+    """Five fairy-orb presets, each naming a design and colour that orb.mjs draws."""
+    import re
+
+    js = (WEB / "orb.mjs").read_text(encoding="utf-8")
+    orbs = [a for a in list_avatars(WEB) if a["kind"] == "orb"]
+    assert len(orbs) == 5
+    for a in orbs:
+        assert a["url"].startswith("models/fairy-") and a["url"].endswith(".orb") and not a["thumb"]
+        assert re.search(rf"\n  {a['orb']['design']}: {{", js), a["url"]
+        assert re.search(rf"\n  {a['orb']['color']}: +{{", js), a["url"]
+        assert f"glow: '{a['orb']['glow']}'" in js, a["url"]
+
+
+def test_orb_presets_are_checked(avatar, web, tmp_path):
+    models = web / "models"
+    (models / "fairy-a.orb").write_text('{"name": "Fairy A", "design": "sprite", "color": "moonlight", "glow": "#6fcbff"}',
+                                        encoding="utf-8")
+    (models / "fairy-b.orb").write_text('{"design": "moth", "color": "ember", "glow": "red"}', encoding="utf-8")
+    (models / "broken.orb").write_text("{not json", encoding="utf-8")
+    (models / "nodesign.orb").write_text('{"name": "x", "color": "ember"}', encoding="utf-8")
+    (models / "huge.orb").write_text('{"design": "sprite", "color": "rose", "pad": "' + "x" * 5000 + '"}', encoding="utf-8")
+    assert orb_preset(models / "fairy-b.orb") == {"name": "Fairy B", "design": "moth", "color": "ember", "glow": "#6fcbff"}
+    j = json.loads(avatar("GET", "/api/avatars")[1])
+    orbs = {a["url"]: a for a in j["avatars"] if a["kind"] == "orb"}
+    assert sorted(orbs) == ["models/fairy-a.orb", "models/fairy-b.orb"]
+    assert orbs["models/fairy-a.orb"]["name"] == "Fairy A" and orbs["models/fairy-a.orb"]["orb"]["design"] == "sprite"
+    resp, data = avatar("POST", "/api/avatar", json.dumps({"url": "models/fairy-a.orb"}).encode())
+    assert resp.status == 200 and json.loads(avatar("GET", "/api/avatars")[1])["default"] == "models/fairy-a.orb"
+    resp, data = avatar("GET", "/models/fairy-a.orb")
+    assert resp.status == 200 and resp.getheader("Content-Type") == "application/json" and b"sprite" in data
+    assert avatar("POST", "/api/avatar", json.dumps({"url": "models/broken.orb"}).encode())[0].status == 400
+    assert avatar("GET", "/api/avatar-thumb?url=models/fairy-a.orb")[0].status == 404
+    # a preset dropped in the folder for avatars added from the screen is never offered
+    added = tmp_path / "state" / "avatars"
+    added.mkdir(parents=True, exist_ok=True)
+    (added / "sneaky.orb").write_text('{"design": "sprite", "color": "rose"}', encoding="utf-8")
+    urls = [a["url"] for a in json.loads(avatar("GET", "/api/avatars")[1])["avatars"]]
+    assert "user-avatars/sneaky.orb" not in urls
+    assert avatar("POST", "/api/avatar", json.dumps({"url": "user-avatars/sneaky.orb"}).encode())[0].status == 400
 
 
 def test_avatars_and_moves_are_read_from_their_folders(web):

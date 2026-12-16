@@ -55,6 +55,12 @@ button{cursor:pointer}
 .av.on .av-pick{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
 .av-pic{width:72px;height:72px;border-radius:9px;object-fit:cover;background:#1a1328;display:grid;place-items:center;
   font-size:28px;font-weight:700;color:var(--muted)}
+.av-pic.orb{background:radial-gradient(circle,#fff 0 9%,var(--glow) 22%,transparent 62%),#1a1328}
+#orb-colors{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+#orb-colors[hidden]{display:none}
+#orb-colors button{width:28px;height:28px;border-radius:50%;border:1px solid var(--line);
+  background:radial-gradient(circle,#fff 0 18%,var(--glow) 40%,#1a1328 75%)}
+#orb-colors button[aria-pressed="true"]{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
 .av-pick b{font-size:13px;font-weight:600;line-height:1.2;word-break:break-word}
 .av-pick small{font-size:11px;color:var(--muted)}
 .av-rm{position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;border:1px solid var(--line);
