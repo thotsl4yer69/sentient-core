@@ -105,3 +105,16 @@ memory_min_score = 0.35
 # Ready also means Jellyfin rescanned and can find the title. Turn off only if
 # Radarr's files are known not to be Jellyfin's library (see README section 24).
 # requests_jellyfin_refresh = true
+
+# Generic task registry (README section 25, sc/tasks.py). Every task is a registry
+# record (tier auto|confirm|never, who owner|household|anyone, executor); these keys
+# switch tasks off and say who is who. A disabled task is not offered to the model,
+# not claimed in her capabilities, and refused honestly when asked for. Unknown task
+# names are a startup error. The speak/requests flags above still gate those tasks.
+# task_owner = "jack"              # "" means requests_owner, else mind_owner
+# task_household = ["amy"]         # may ask for household tasks (shopping, bins, Tapline)
+# task_anyone = ["guest"]          # named guests; unlisted speakers are anyone-tier too
+# tasks_disabled = ["tapline_routine"]
+# tasks_enabled = []               # allowlist when non-empty; disabled still wins
+# tasks_who = ["speak:household"]  # per-task who override
+# tasks_confirm_expiry_s = 300

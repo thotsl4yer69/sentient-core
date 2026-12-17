@@ -1,9 +1,11 @@
-# Home Assistant side of Cortana speaking (Phase 1)
+# Home Assistant side of Cortana (Phases 1 and 3)
 
-Paste-ready YAML for "speak through any speaker". The Orin side is `sc/speak.py`
-(runbook `deploy/v3/README.md` section 23); this folder is the Home Assistant side
-Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere (the
-"Ask KEEP" label on the Home view is a dashboard change, Phase 8).
+Paste-ready YAML for "speak through any speaker" (Phase 1) and for the generic
+task registry's first new tasks (Phase 3: shopping-list add, bins reminder,
+Tapline routine). The Orin side is `sc/speak.py` / `sc/tasks.py` (runbook
+`deploy/v3/README.md` sections 23 and 25); this folder is the Home Assistant
+side Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere
+(the "Ask KEEP" label on the Home view is a dashboard change, Phase 8).
 
 ## Install order
 
@@ -60,3 +62,58 @@ Per speaker, before trusting it:
 - [ ] At 23:00 a proactive (heartbeat) notice notifies but does not speak;
       a dictated "tell the lounge …" still speaks.
 - [ ] From voice and from Assist: announce to two different rooms.
+
+## Adding a task (Phase 3 pattern — documented once)
+
+Every task Cortana can do is one record in `sc/tasks.py` (name, description,
+arg schema, tier auto|confirm|never, who owner|household|anyone, executor,
+monitor, completion notice, room default). The rules parsers, the model
+router's tool enum, her capabilities line and the tier/who checks all read
+that record, so a new capability is data plus — usually — one KEEP script
+here, not new parser code paths. The pattern, end to end:
+
+1. **Registry entry** in `sc/tasks.py` `TASKS` (executor `keep_script` with
+   the script id below), plus a small rules front-end parser if people will
+   ask for it by voice, and tests in `tests/sc/test_tasks.py`.
+2. **KEEP script** in HA, `script.keep_<task>`, fields = the task's args.
+   The script is the second allowlist gate: it re-checks its inputs (one
+   list, an allowlist of routine names, the speaker list) and can only do
+   the one thing, whatever sc-core sent. Copy `script.keep_shopping_add.yaml`
+   as the template.
+3. **Catalog**: the script must appear in KEEP's catalog (the publisher
+   already publishes `script.keep_*` — check it isn't excluded by name).
+   Until it does, sc-core does not offer the task to the model, does not
+   claim it in her capabilities, and refuses honestly when asked.
+4. **Command branch**: one branch in KEEP's "run her commands" automation
+   matching the script id, calling it with the payload's data fields, then
+   publishing the ok/not-ok result on `sc/home/result` — see
+   `keep-task-snippets.yaml`. No new MQTT topics.
+5. **Not a scene**: add the script id to `NOT_SCENES` in `sc/home.py`, or
+   scene matching / the decide tools could run it by name with no fields.
+6. **Config**: nothing needed to enable it (registered = on). Switch it off
+   with `tasks_disabled = ["<task>"]` in `sc.toml`; household tasks need
+   people listed in `task_household`. See runbook section 25.
+
+A task that only needs HA *data* (bins reminder) skips the script: publish an
+entity in the catalog whose state is the fact, and a python executor in
+`sc/tasks.py` composes the action (speaking it, via the Phase 1 script). No
+entity = she says it isn't published yet; she never invents the fact.
+
+## Phase 3 install (shopping, bins, Tapline)
+
+1. Add `script.keep_shopping_add.yaml` and `script.keep_tapline_routine.yaml`
+   as scripts (must end up with exactly those entity ids). Edit the
+   VERIFY LIVE variables: the todo list entity, the Tapline routine
+   allowlist and conversation sentence/agent.
+2. Merge `keep-task-snippets.yaml`: catalog (both scripts published; a bins
+   entity whose state reads as the reminder, e.g. `sensor.keep_bins`) and
+   the two command-automation branches.
+3. In `/etc/sc/sc.toml`, list the household: `task_household = ["amy", ...]`
+   (Jack is the owner by default). Restart sc-core.
+4. Verify live: "add milk to the shopping list" lands on the list and she
+   says so; an unlisted routine is refused by the script and she says it
+   wasn't run; "remind the house about the bins" speaks HA's bins state in
+   the lounge, and with the bins entity removed from the catalog she says
+   she doesn't know; a guest (not in `task_household`) asking for any of
+   the three is refused; `tasks_disabled = ["tapline_routine"]` + restart
+   and she honestly says she can't run Tapline routines.

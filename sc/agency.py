@@ -53,13 +53,23 @@ class Tool:
     command: Command
 
 
-def build_tools(cat: Catalog | None) -> list[Tool]:
-    """What she may do in one step, from KEEP's catalog (never anything KEEP doesn't list)."""
+def build_tools(cat: Catalog | None, settings=None) -> list[Tool]:
+    """What she may do in one step, from KEEP's catalog (never anything KEEP doesn't list).
+
+    Scenes are the registry's house_scene task (sc/tasks.py): disabled in
+    config, they are not offered here either."""
     if cat is None:
         return []
+    scenes_on = True
+    if settings is not None:
+        from sc.tasks import Registry
+
+        reg = Registry(settings)
+        scene_task = reg.get("house_scene")
+        scenes_on = scene_task is not None and reg.enabled(scene_task)
     tools: list[Tool] = []
     for item in cat.of("script"):
-        if item.id in NOT_SCENES or item.id == "script.keep_play_movie":
+        if not scenes_on or item.id in NOT_SCENES or item.id == "script.keep_play_movie":
             continue
         name = re.sub(r"^KEEP:\s*", "", item.name)
         tools.append(Tool(f"scene:{item.id}", f"run the scene {name}", Command("script.turn_on", item.id, name)))
@@ -173,7 +183,7 @@ class Agency:
         home = self.brain.home
         if home is None:
             return None
-        tools = build_tools(home.catalog)
+        tools = build_tools(home.catalog, self.settings)
         if not tools:
             return None
         turn = Turn(kind="background", user="decide")
@@ -232,7 +242,7 @@ class Agency:
     async def heartbeat(self, now: float) -> str:
         s = self.settings
         home = self.brain.home
-        tools = [t for t in build_tools(home.catalog if home else None)
+        tools = [t for t in build_tools(home.catalog if home else None, self.settings)
                  if t.command.entity in s.heartbeat_actions or t.id in s.heartbeat_actions]
         local = datetime.fromtimestamp(now, self.tz)
         context = [f"Local time: {local.strftime('%A %-d %B %Y, %-I:%M %p')}."]

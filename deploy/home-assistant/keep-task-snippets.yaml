@@ -1,0 +1,62 @@
+# Phase 3 task fragments to merge into KEEP's existing automations — NOT
+# standalone automations. See README.md in this folder ("Adding a task") for
+# the pattern these belong to, and keep-integration-snippets.yaml for the
+# Phase 1 speak fragments.
+#
+# ── 1. Catalog publisher ("KEEP Cortana: publish what she can control") ─────
+# The catalog already publishes script.keep_* scripts, so the two new task
+# scripts appear once they exist — check they are not excluded by name:
+#   script.keep_shopping_add, script.keep_tapline_routine
+# sc-core only offers/claims a task when its script is in the catalog, and
+# refuses honestly ("isn't set up in Home Assistant yet") when it isn't.
+#
+# Bins reminder needs data, not a script: publish a bins entity in the catalog
+# whose state reads as the reminder, e.g. a template sensor:
+#
+#   sensor.keep_bins:
+#     name: "KEEP: Bins"
+#     state: "Red bin goes out tonight"        # <- your bin logic here
+#
+# However Jack already works out bin night (a calendar, a waste-collection
+# integration, a template on the collection weekday), the published state is
+# what Cortana speaks, verbatim-ish. A state of unknown/unavailable/off, or
+# no bins entity in the catalog at all, means she honestly says Home
+# Assistant doesn't publish the bins yet — she never invents which bin or
+# which night. Verify live: what entity, if any, already knows bin night.
+#
+# ── 2. "Run her commands" automation ────────────────────────────────────────
+# Add one branch per task script, alongside the existing entity/action
+# re-checks and the speak branch. Same shape every time: match the script id,
+# call it with the payload's data fields, then publish the existing ok result
+# for trigger.payload_json.id on sc/home/result (not-ok if the script fails).
+# Adapt variable names to the automation's existing payload parsing.
+#
+# Shopping list add:
+# - if:
+#     - condition: template
+#       value_template: >-
+#         {{ trigger.payload_json.entity_id == 'script.keep_shopping_add'
+#            and trigger.payload_json.action == 'script.keep_shopping_add' }}
+#   then:
+#     - action: script.keep_shopping_add
+#       data:
+#         item: "{{ trigger.payload_json.data.item }}"
+#         by: "{{ trigger.payload_json.data.by | default('') }}"
+#     # then publish the ok result for trigger.payload_json.id, as other branches do.
+#
+# Tapline routine:
+# - if:
+#     - condition: template
+#       value_template: >-
+#         {{ trigger.payload_json.entity_id == 'script.keep_tapline_routine'
+#            and trigger.payload_json.action == 'script.keep_tapline_routine' }}
+#   then:
+#     - action: script.keep_tapline_routine
+#       data:
+#         routine: "{{ trigger.payload_json.data.routine }}"
+#         by: "{{ trigger.payload_json.data.by | default('') }}"
+#     # then publish the ok result for trigger.payload_json.id, as other branches do.
+#
+# No new MQTT topics: task commands ride sc/home/cmd and sc/home/result like
+# every other house command, and the bins reminder is spoken through the
+# Phase 1 speak script.

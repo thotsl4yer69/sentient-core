@@ -33,6 +33,13 @@ class Capabilities:
     speak: bool = False    # speak through house speakers by room (sc/speak.py; script in catalog)
     requests: bool = False  # download movie/TV via Radarr/Sonarr (sc/requests.py; keys configured)
     tools: tuple[str, ...] = ()  # the harness's tools (sc/tools.py) offered right now
+    # Task capabilities generated from the registry (sc/tasks.py): phrases for
+    # tasks that are registered, enabled, for this person and available now,
+    # plus honest cannot phrases for registered tasks that aren't. When
+    # tasks is not None it replaces the speak/requests phrases above, so she
+    # only ever claims what the registry says she can do.
+    tasks: tuple[str, ...] | None = None
+    tasks_cannot: tuple[str, ...] = ()
 
     def describe(self) -> str:
         can = ["hold a conversation and keep context within it"]
@@ -42,13 +49,16 @@ class Capabilities:
             can.append("listen and speak through the speakerphone")
         if self.home:
             can.append("control the house through KEEP (its scenes, House Mode, media players and lights)")
-        if self.speak:
-            can.append("speak a message through the house speakers by room when someone asks "
-                       "(for example, tell the lounge dinner's ready)")
-        if self.requests:
-            can.append("download movies and TV shows for Jack through Radarr/Sonarr, always "
-                       "confirming the exact title and year first, then watch the download and "
-                       "announce when it is ready")
+        if self.tasks is not None:
+            can.extend(self.tasks)
+        else:
+            if self.speak:
+                can.append("speak a message through the house speakers by room when someone asks "
+                           "(for example, tell the lounge dinner's ready)")
+            if self.requests:
+                can.append("download movies and TV shows for Jack through Radarr/Sonarr, always "
+                           "confirming the exact title and year first, then watch the download and "
+                           "announce when it is ready")
         if self.senses:
             can.append("see what the camera has detected and what the radio receiver has picked up "
                        "(summarised below; you can't look at pictures)")
@@ -56,7 +66,10 @@ class Capabilities:
                  "timer": "set timers and reminders", "note": "keep notes", "recall": "search what you've been told",
                  "lookup": "look things up in an offline library", "later": "work on longer jobs in the background",
                  "speak": "speak a message through a house speaker by room",
-                 "request_media": "request a movie/TV download (confirmed with Jack first)"}
+                 "request_media": "request a movie/TV download (confirmed with Jack first)",
+                 "shopping_add": "add items to the shopping list",
+                 "bins_reminder": "speak the bins reminder through a house speaker",
+                 "tapline_routine": "run a Tapline routine by name"}
         extra = [names[t] for t in self.tools if t in names]
         if extra:
             can.append("use tools to " + ", ".join(extra) + " (the code runs them before you reply; what they "
@@ -66,10 +79,13 @@ class Capabilities:
             cannot.append("see cameras or sensors (none are connected to you right now)")
         cannot.append("run commands or change settings on computers" if self.home
                       else "run commands, change settings or control devices")
-        if self.home and not self.speak:
-            cannot.append("speak through the house speakers (that isn't set up in Home Assistant yet)")
-        if not self.requests:
-            cannot.append("download movies or shows (Radarr/Sonarr requests aren't set up yet)")
+        if self.tasks is not None:
+            cannot.extend(self.tasks_cannot)
+        else:
+            if self.home and not self.speak:
+                cannot.append("speak through the house speakers (that isn't set up in Home Assistant yet)")
+            if not self.requests:
+                cannot.append("download movies or shows (Radarr/Sonarr requests aren't set up yet)")
         cannot.append("browse the internet")
         return (
             "What you can do right now: " + "; ".join(can) + ".\n"

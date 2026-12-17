@@ -37,6 +37,7 @@ from sc.memory_gate import personal_question
 from sc.requests import parse as parse_request
 from sc.requests import wants_request
 from sc.speak import wants_speak
+from sc.tasks import parse_new_task, route_needs, wants_new_task
 from sc.tools import (
     Tool,
     ToolContext,
@@ -98,6 +99,8 @@ def route(text: str) -> list[str]:
         kinds = ["speak", *[k for k in kinds if k != "lookup"]]
     elif wants_request(t):  # "download Dune": the request tool, not a lookup about downloading
         kinds = ["request", *[k for k in kinds if k not in ("lookup", "task")]]
+    elif (task_kind := wants_new_task(t)):  # shopping list / bins / Tapline (sc/tasks.py)
+        kinds = [task_kind, *[k for k in kinds if k not in ("lookup", "task")]]
     # "who's my GP?", "do you know my mum's birthday?": only memory can answer the speaker's own details.
     if "memory" not in kinds and personal_question(t):
         kinds.insert(0, "memory")
@@ -123,6 +126,10 @@ def direct(text: str, kinds: list[str], local) -> list[Call]:
     """Calls the rules can make with certainty; [] when the model should plan."""
     t = " ".join(text.lower().split()).rstrip("?.! ")
     t = re.sub(r"^(hey |ok |okay )?(cortana[, ]+)", "", t)
+    if kinds and kinds[0] in ("shopping", "bins", "tapline"):
+        found = parse_new_task(text)
+        if found is not None:
+            return [Call(found[0], found[1])]
     if "task" in kinds:
         if re.search(r"\b(cancel|stop|delete|clear)\b.*\b(timers?|alarms?|reminders?)\b", t):
             label = re.sub(r".*\b(?:cancel|stop|delete|clear)\b\s*(?:the|my|all)?\s*", "", t)
@@ -464,11 +471,10 @@ _NEEDS = {
     "time": ("clock",),
     "math": ("calc", "convert"),
     "house": ("house_state", "house_do"),
-    "speak": ("speak",),
-    "request": ("request_media",),
     "memory": ("recall", "note"),
     "lookup": ("lookup",),
     "task": ("timer", "note", "later"),
+    **route_needs(),   # speak/request/shopping/bins/tapline, from sc/tasks.py
 }
 _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
@@ -477,6 +483,12 @@ _COULDNT = {
     "speak": "You couldn't speak that through a house speaker. Say so plainly; never claim it was said.",
     "request": ("That download couldn't be started. Say plainly that nothing was downloaded and why; "
                 "never claim a title was added or is downloading."),
+    "shopping": ("That couldn't be added to the shopping list. Say plainly that it wasn't "
+                 "added and why; never claim it's on the list."),
+    "bins": ("You couldn't speak the bins reminder. Say so plainly; never invent which "
+             "bin or which night."),
+    "tapline": ("That Tapline routine couldn't be run. Say plainly that it wasn't run "
+                "and why; never claim it ran."),
     "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
                "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
                "weren't told; don't guess, and don't invent a name, number, date or detail."),
@@ -526,6 +538,10 @@ def found_block(run: AgentRun) -> str | None:
                 lines.append(f"The count is {days} days. Say {days}, and no other count.")
     if any(st.tool == "timer" and st.result.ok and st.result.text.startswith("Set ") for st in run.steps):
         lines.append("Confirm it in a few words: say what it's for and when, as the timer line gives them.")
+    if any(st.result.ok and st.result.data.get("task") and "Say yes" in st.result.text
+           and st.tool != "request_media" for st in run.steps):
+        lines.append("That task is waiting on their confirmation: relay the question exactly "
+                     "as given, and don't claim anything has happened yet.")
     if any(st.tool == "request_media" and st.result.ok for st in run.steps):
         lines.append("That download request is waiting on Jack's confirmation (or was already in the "
                      "library): relay the exact title/year and the question as given, and don't claim "
