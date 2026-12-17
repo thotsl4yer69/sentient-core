@@ -1,10 +1,12 @@
-# Home Assistant side of Cortana (Phases 1, 3 and 4)
+# Home Assistant side of Cortana (Phases 1, 3, 4 and 6)
 
 Paste-ready YAML for "speak through any speaker" (Phase 1), the generic
 task registry's first new tasks (Phase 3: shopping-list add, bins reminder,
-Tapline routine), and heartbeat initiative (Phase 4: presence and fact sensors
-in the catalog, notice routing). The Orin side is `sc/speak.py` / `sc/tasks.py`
-/ `sc/agency.py` (runbook `deploy/v3/README.md` sections 23, 25 and 26); this
+Tapline routine), heartbeat initiative (Phase 4: presence and fact sensors
+in the catalog, notice routing), and senses/presence in every turn (Phase 6:
+the full presence/occupancy catalog contract). The Orin side is
+`sc/speak.py` / `sc/tasks.py` / `sc/agency.py` / `sc/home.py` / `sc/senses.py`
+(runbook `deploy/v3/README.md` sections 23, 25, 26 and 27); this
 folder is the Home Assistant side Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere
 (the "Ask KEEP" label on the Home view is a dashboard change, Phase 8).
 
@@ -151,3 +153,53 @@ existing `sc/home/cmd` re-check as ordinary catalog commands.
    `sc/home/catalog` carries `presence` and the bins/fire states, and that it
    republishes at least every minute (the heartbeat refuses to act on a
    catalog older than 5 minutes by default).
+
+## Phase 6 install (presence and occupancy in the catalog)
+
+Orin side is `sc/home.py` / `sc/senses.py` / `sc/brain.py` / `sc/agency.py`
+(runbook section 27). HA side is catalog data only — no new scripts, no new
+MQTT topics, no new command branches. Phase 4's minimal `person.jack`
+presence already works; this phase widens it to the full contract and adds
+occupancy routing.
+
+1. **Verify live what presence exists.** In Developer Tools > States, list
+   `person.*`: confirm `person.jack` (and any household members) and that
+   the entity behind the dashboard's "Jack is home" chip is the same one
+   Cortana will read. Check the state values (`home` / `not_home` / a zone
+   name) and how much it flaps over a day — debounce in HA (tracker
+   settings or a delayed template helper) if it toggles while Jack is home.
+2. **Publish the full presence map.** Merge the Phase 6 fragment in
+   `keep-integration-snippets.yaml` section 1 into the catalog publisher:
+   `presence` with `state`/`entity`/`since` per household member, and the
+   catalog `ts` field if it isn't there yet (freshness wording and the
+   heartbeat's stale-catalog refusal depend on it). Household members only —
+   presence is household data, and guests' person entities don't belong in
+   the catalog.
+3. **Occupancy only if sensors exist.** Check for `binary_sensor.*occupancy*`
+   (or mmWave presence sensors). If they exist, publish the `occupancy` map
+   keyed by canonical speak rooms (lounge, bedroom, bathroom, upstairs,
+   echo pop, home theatre), or publish the sensors as catalog items with
+   `device_class: occupancy` and a room `area`. If they don't exist, publish
+   nothing: routing falls back to the default room and nothing else changes.
+   Don't buy hardware for this phase.
+4. **Notice automation.** Replace with the current
+   `automation.cortana_notice.yaml`: its presence second gate is now
+   household-wide (anyone home passes), so a notice routed to an occupied
+   room isn't blocked because Jack specifically is out. Heartbeat notices
+   also carry `presence` (home/away/unknown, never names) and `room_reason`
+   for debugging; the automation doesn't need them.
+5. **Orin side.** `home_control = true` (presence rides the catalog) and
+   `senses = true` for camera/radio; list the household in
+   `task_household = [...]` so they can see presence in conversation
+   (guests can't). Defaults stay off in code — turning them on is a
+   deliberate `sc.toml` edit; see `sc.toml.example` for the recommended
+   values and the presence debounce/stale knobs. Restart sc-core.
+6. Verify live: ask "who's home?" with Jack home, away, and with the
+   presence fragment removed (honest unknown, not nobody); check the
+   catalog payload on `sc/home/catalog` carries `ts`, `presence` with
+   `since`, and `occupancy` if published; with occupancy in one room only,
+   a heartbeat notice speaks there (`room_reason` says why); stop the
+   catalog publisher for 10 minutes and confirm she words presence as
+   last-known and the heartbeat won't act or route on it; ask "what does
+   the camera see?" for full senses detail, and check an ordinary turn's
+   prompt carries one quiet senses line (sc-core log prompt tokens).

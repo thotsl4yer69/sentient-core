@@ -412,12 +412,36 @@ async def t_house_state(args: dict, ctx: ToolContext) -> ToolResult:
     cat = home.catalog if home is not None else None
     if cat is None:
         return ToolResult(False, "Home Assistant isn't connected, so I can't read the house.")
-    hits = _match_items(cat, str(args.get("what", "")))
+    what = str(args.get("what", ""))
+    # Presence is household data (Phase 6): person items and who's-home
+    # readings are owner/household only, whatever the model asked the tool.
+    role = ctx.brain.tasks.role(ctx.speaker) if getattr(ctx.brain, "tasks", None) else "anyone"
+    presence_visible = role in ("owner", "household")
+    wants_presence = bool(re.search(r"\b(?:home|presence|who|person|people|away|occupied|occupancy)\b",
+                                    what.lower()))
+    if wants_presence and not presence_visible:
+        return ToolResult(False, "I don't share who's home outside the household.")
+    hits = _match_items(cat, what)
     lines = []
-    if cat.mode and (not str(args.get("what", "")).strip() or "mode" in str(args.get("what", "")).lower()):
+    if cat.mode and (not what.strip() or "mode" in what.lower()):
         lines.append(f"House Mode is {cat.mode}")
+    if wants_presence and presence_visible:
+        from sc.home import render_occupancy, render_presence
+
+        settings = getattr(ctx.brain, "settings", None)
+        lines.append(render_presence(
+            cat, ctx.now,
+            debounce_s=float(getattr(settings, "presence_debounce_s", 120.0)),
+            stale_s=float(getattr(settings, "presence_stale_s", 300.0))).rstrip("."))
+        occupancy = render_occupancy(
+            cat, ctx.now, stale_s=float(getattr(settings, "presence_stale_s", 300.0)))
+        if occupancy:
+            lines.append(occupancy.rstrip("."))
     for item in hits[:12]:
-        if item.domain == "script":
+        if item.domain == "script" or (item.domain == "person" and not presence_visible):
+            continue
+        if not presence_visible and item.domain == "binary_sensor" \
+                and (item.device_class == "occupancy" or "occupancy" in item.id):
             continue
         state = item.state or "unknown"
         extra = f", playing {item.title}" if item.title else ""

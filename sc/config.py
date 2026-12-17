@@ -104,13 +104,26 @@ class Settings:
     jellyfin_key_path: str = "/etc/sc/jellyfin.key"  # one line: a Jellyfin API key (not in sc.toml)
     dlna_renderer: str = "samsung"               # which DLNA TV "the Samsung" means (name or maker match)
     media_router: bool = True                    # let the model pick a media tool when the rules don't
+    # Presence and occupancy (sc/home.py, runbook section 27). KEEP publishes
+    # person.jack (+ household) and, only if sensors exist, room occupancy in
+    # the house catalog; she reads them, never guesses them. A presence change
+    # younger than presence_debounce_s is worded as just-arrived/just-left
+    # (presence can flap; debounce the entity in HA too). A catalog older than
+    # presence_stale_s makes presence last-known wording, and proactive speech
+    # treats it as unknown (which allows, as before) rather than routing on
+    # stale occupancy. Presence is household data: shown to the owner and
+    # task_household members, not to guests. No switch: unpublished presence
+    # is simply unknown, and she says so.
+    presence_debounce_s: float = 120.0
+    presence_stale_s: float = 300.0
     # Speak through any speaker (sc/speak.py, runbook section 23). Needs home_control and
     # script.keep_cortana_speak in Home Assistant; without the script in KEEP's catalog she
     # says it isn't set up and sends nothing, so this is safe to leave on. A dictated
     # message ("tell the lounge dinner's ready") speaks when asked; her own proactive
     # notices speak only inside speak_active_hours, at most speak_proactive_max_per_day
-    # times a day, and not when presence says nobody is home (unknown presence allows,
-    # until Phase 6 publishes it). Timers and alerts (priority high) are exempt.
+    # times a day, and not when presence says nobody is home (unknown presence allows;
+    # known occupancy routes her own notices to an occupied room, section 27).
+    # Timers and alerts (priority high) are exempt.
     speak: bool = True
     speak_default_room: str = "lounge"           # room when none is named (media_player.lounge_party_time)
     speak_active_hours: str = "08:00-22:00"      # proactive speech only; quiet hours are outside this
@@ -341,6 +354,8 @@ def _validate(s: Settings) -> None:
         raise ValueError("speak_volume must be 0-1 and speak_volume_cap above 0 and at most 1")
     if s.tasks_confirm_expiry_s <= 0:
         raise ValueError("tasks_confirm_expiry_s must be positive")
+    if s.presence_debounce_s < 0 or s.presence_stale_s <= 0:
+        raise ValueError("presence_debounce_s must be 0 or more and presence_stale_s positive")
     for name in ("requests_max_size_gb", "requests_deadline_h", "requests_poll_s",
                  "requests_confirm_expiry_s", "requests_stall_h"):
         if getattr(s, name) <= 0:

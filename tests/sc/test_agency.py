@@ -262,7 +262,7 @@ async def test_presence_gate_falls_back_to_notification():
     (notice,) = bus.notices()
     assert notice["speak"] is False
     assert "Nobody's home" in notice["speak_reason"]
-    assert "Home now: nobody" in engine.prompt()
+    assert "Jack is away" in engine.prompt()                # presence, Phase 6 wording
 
 
 # ── stale catalog: refuse to act ──────────────────────────────────────────
@@ -311,7 +311,7 @@ async def test_open_loops_sensors_and_checklist_in_prompt(tmp_path):
     assert "best bin night" in prompt                      # research done
     assert "Red bin goes out tonight" in prompt            # bins fact sensor
     assert "total fire ban" in prompt                      # fire fact sensor
-    assert "Home now: jack" in prompt                      # presence
+    assert "Jack is home" in prompt                        # presence
     assert "Mention a total fire ban tomorrow" in prompt   # checklist
 
 

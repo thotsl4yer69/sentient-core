@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sc import media
 from sc.config import Settings
 from sc.context import MARGIN, fit
-from sc.home import Command, HomeControl, Miss
+from sc.home import Command, HomeControl, Miss, parse_presence_question, whos_home_answer
 from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, is_small_talk, people
@@ -133,10 +133,32 @@ class Brain:
             if not accept(req.origin):
                 history = (history + self._scratch.get(session.id, []))[-2 * self.settings.history_turns:]
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
+        # Presence in "Right now" (Phase 6): one line, household data — shown
+        # only when everyone in the conversation is the owner or household,
+        # the same all-participants rule memories use. A guest in the talk
+        # means no presence line at all, not a redacted one she might fill in.
+        # Occupancy in the house block follows the same rule.
+        presence_visible = all(self.tasks.role(p) in ("owner", "household")
+                               for p in participants)
         house = self.home.describe(
-            {t.name for t in self.tasks.tasks if self.tasks.enabled(t)}
+            {t.name for t in self.tasks.tasks if self.tasks.enabled(t)},
+            include_occupancy=presence_visible,
         ) if self.home is not None else None
-        seen = self.senses.describe() if self.senses is not None else None
+        presence_line = None
+        presence_known: bool | None = None
+        if self.home is not None and presence_visible:
+            presence_line = self.home.presence_line(
+                now, debounce_s=self.settings.presence_debounce_s,
+                stale_s=self.settings.presence_stale_s)
+            last = self.home.last_catalog
+            presence_known = bool(last is not None and last.presence_detail)
+        # Senses compaction (Phase 6): one quiet line normally, full detail
+        # on a recent detection or when the turn asks about cameras/radio.
+        seen = None
+        if self.senses is not None:
+            from sc.senses import wants_detail as senses_wants_detail
+
+            seen = self.senses.describe(detail=senses_wants_detail(text))
         # A live pending confirmation (sc/requests.py) resolves before any other
         # parsing: "yes" after "Add Dune: Part Two (2024)?" is that yes, not small
         # talk, and any other turn from the same person cancels it first. Test and
@@ -165,7 +187,8 @@ class Brain:
         forgot = await self._forget(session, speaker, text) if pending_note is None else None
         note = pending_note
         if note is None and forgot is None:
-            note = await self._house_command(text, speaker, req.kind, origin=req.origin)
+            note = await self._house_command(text, speaker, req.kind, origin=req.origin,
+                                             participants=participants)
         if play_query and self.media is None:
             note = (f"You already have {play_query} in Jellyfin, but media playback isn't "
                     "set up for me, so I can't put it on the TV.")
@@ -178,6 +201,9 @@ class Brain:
         if note and note.startswith(("From your actions log", "Your actions log")):
             just_now = ("## Why you did that\n" + note + "\nAnswer their question from that record, "
                         "plainly and briefly. Don't quote this note.")
+        elif note and note.startswith("From presence:"):
+            just_now = ("## Who is home\n" + note + "\nAnswer their question from that, plainly. "
+                        "Don't add anyone, don't guess beyond it, and don't quote this note.")
         elif note:
             just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
                         "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
@@ -240,6 +266,7 @@ class Brain:
             assistant_name=self.settings.assistant_name,
             capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None,
                                       speak=self._can_speak(), requests=self.requests.configured_any(),
+                                      presence=presence_known,
                                       tools=tools, tasks=tuple(task_can),
                                       tasks_cannot=tuple(task_cannot)),
             session=session,
@@ -251,6 +278,7 @@ class Brain:
             timezone=self.settings.timezone,
             now=now,
             context=fitted.context,
+            presence=presence_line,
         )
         turn = Turn(kind=req.kind, user=speaker)
         turn.agent = run
@@ -329,7 +357,8 @@ class Brain:
                            wait=wait, now=self.clock() if now is None else now,
                            source=source, volume=volume, media_request=media_request)
 
-    async def _house_command(self, text: str, speaker: str, kind: str, *, origin: str = "owner") -> str | None:
+    async def _house_command(self, text: str, speaker: str, kind: str, *, origin: str = "owner",
+                             participants: tuple[str, ...] = ()) -> str | None:
         """Run a house, speak, download or media command found in the message; the note
         tells the model what really happened. Speak rules go first ("tell the lounge play
         music" is a message, not a music request), then download requests ("download
@@ -352,6 +381,26 @@ class Brain:
                     return note
         except Exception:  # the log must never cost the reply
             logger.exception("why-answer failed")
+        # "Who's home?" / "is Jack home?" — answered by rules from catalog
+        # presence (Phase 6), honest unknown when it isn't published, never
+        # guessed from House Mode. Presence is household data: a guest in the
+        # conversation (anyone-tier participant) gets a plain refusal.
+        try:
+            last = self.home.last_catalog if self.home is not None else None
+            known = set(last.presence_detail) if last is not None else set()
+            known.add(self.tasks.owner)
+            asked = parse_presence_question(text, known=known)
+            if asked is not None:
+                everyone = participants or (speaker,)
+                if not all(self.tasks.role(p) in ("owner", "household") for p in everyone):
+                    return ("From presence: I don't share who's home outside the household, "
+                            "so I can't answer that here.")
+                return "From presence: " + whos_home_answer(
+                    last, self.clock(), name=asked,
+                    debounce_s=self.settings.presence_debounce_s,
+                    stale_s=self.settings.presence_stale_s)
+        except Exception:  # presence must never cost the reply
+            logger.exception("who's-home answer failed")
         try:
             request = parse_speak(text, self.speaker.default_room)
         except Exception:  # a parser bug must never cost the reply
@@ -626,6 +675,16 @@ class Brain:
                       "enabled": [t.name for t in self.tasks.tasks if self.tasks.enabled(t)],
                       "disabled": [t.name for t in self.tasks.tasks
                                    if not self.tasks.enabled(t)]},
+            # House catalog freshness + presence summary (Phase 6). Counts
+            # and booleans only, no names: presence is household data and
+            # /healthz is the widest-read surface she has.
+            "house": ({"catalog_age_s": (round(self.home.catalog_age_s())
+                                         if self.home.catalog_age_s() is not None else None),
+                       "anyone_home": (self.home.last_catalog.anyone_home
+                                       if self.home.last_catalog is not None else None),
+                       "occupied_rooms": (len(self.home.last_catalog.occupied_rooms)
+                                          if self.home.last_catalog is not None else 0)}
+                      if self.home is not None else None),
             **({"harness": {"agent": self.harness is not None,
                             "work": await asyncio.to_thread(self.work.stats) if self.work is not None else None,
                             "library": self.knowledge.describe() if self.knowledge is not None else None}}

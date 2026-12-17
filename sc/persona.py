@@ -32,6 +32,11 @@ class Capabilities:
     senses: bool = False   # camera detections and radio (sc/senses.py)
     speak: bool = False    # speak through house speakers by room (sc/speak.py; script in catalog)
     requests: bool = False  # download movie/TV via Radarr/Sonarr (sc/requests.py; keys configured)
+    # Presence (Phase 6): True = KEEP publishes who is home and this
+    # conversation may see it; False = house connected but presence not
+    # published (she must say she doesn't know); None = no house / not shown
+    # to this conversation, so neither claim is made.
+    presence: bool | None = None
     tools: tuple[str, ...] = ()  # the harness's tools (sc/tools.py) offered right now
     # Task capabilities generated from the registry (sc/tasks.py): phrases for
     # tasks that are registered, enabled, for this person and available now,
@@ -62,6 +67,8 @@ class Capabilities:
         if self.senses:
             can.append("see what the camera has detected and what the radio receiver has picked up "
                        "(summarised below; you can't look at pictures)")
+        if self.presence:
+            can.append("tell who is home from Home Assistant's presence (under 'Right now')")
         names = {"clock": "check the date and time exactly", "calc": "do exact arithmetic", "convert": "convert units",
                  "timer": "set timers and reminders", "note": "keep notes", "recall": "search what you've been told",
                  "lookup": "look things up in an offline library", "later": "work on longer jobs in the background",
@@ -77,6 +84,9 @@ class Capabilities:
         cannot = []
         if not self.senses:
             cannot.append("see cameras or sensors (none are connected to you right now)")
+        if self.presence is False:
+            cannot.append("tell who is home (Home Assistant doesn't publish presence to you yet; "
+                          "say you don't know, never guess from House Mode)")
         cannot.append("run commands or change settings on computers" if self.home
                       else "run commands, change settings or control devices")
         if self.tasks is not None:
@@ -126,6 +136,7 @@ def build_messages(
     timezone: str,
     now: float | None = None,
     context: list[str] | None = None,
+    presence: str | None = None,   # who is home, one line (sc/home.py render_presence)
 ) -> list[dict[str, str]]:
     now = time.time() if now is None else now
     tz = ZoneInfo(timezone)
@@ -138,8 +149,10 @@ def build_messages(
         capabilities.describe(),
         f"Local time: {local.strftime('%A %-d %B %Y, %-I:%M %p')} ({local.tzname()}).",
         f"People in this conversation: {present}. The latest message is from {speaker.capitalize()}.",
-        VOICE_RULES if kind == "voice" else CHAT_RULES,
     ]
+    if presence:
+        lines.append(presence)
+    lines.append(VOICE_RULES if kind == "voice" else CHAT_RULES)
     for block in context or []:
         if block:
             lines.append("")
