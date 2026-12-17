@@ -190,17 +190,36 @@ class Settings:
     learn_episodes_k: int = 2                   # past-talk summaries when someone asks about the past
     learn_stale_days: float = 60.0              # a lesson unused this long is retired (restorable)
     learn_max_lessons: int = 40
-    # Agency (sc/agency.py). decide: indirect house asks ("it's too dark") -> the model picks one KEEP
-    # action or nothing; KEEP stays the allowlist. heartbeat: a look at the house every interval inside
-    # active hours; she says something (MQTT sc/cortana/notice) only when it's worth it, at most
-    # heartbeat_max_per_day times, and acts by herself only on ids listed in heartbeat_actions.
+    # Agency (sc/agency.py, runbook section 26). decide: indirect house asks ("it's too dark") ->
+    # the model picks one KEEP action or nothing; KEEP stays the allowlist. heartbeat: a look at
+    # the house every interval; she says something (MQTT sc/cortana/notice, spoken in a room only
+    # when the speak guardrails allow) or runs one trusted action, at most heartbeat_max_per_day
+    # times a day in all, with the cap and don't-repeat list persisted in SQLite so a restart
+    # resets neither. Saying and acting have separate hours: heartbeat_say_hours "" means
+    # speak_active_hours (08:00-22:00; outside it a heartbeat message is a notification, never
+    # speech), heartbeat_act_hours "" means heartbeat_active_hours (the tick window; extend both
+    # to 23:30 if a late-night pause is trusted, speech still stops at 22:00).
+    # heartbeat_actions is TOOL ids, one exact action each ("pause:media_player.mami_minutes_tv",
+    # "light_off:light.lounge_lamp") — never a bare entity id: trusting a TV must not also trust
+    # turning it off. A bare entity id from an older config is ignored and logged, not widened.
+    # Only quietening/stopping verbs can be trusted (pause, quieter, off, light_off, light_dim);
+    # House Mode, scenes, heating and locks are never heartbeat actions, whatever is listed.
+    # Empty by default on purpose: acting unprompted is opt-in, per action, after checking the
+    # entity ids against the live catalog (runbook section 26 has the recommended list to paste).
+    # Before acting she refuses a catalog older than heartbeat_catalog_max_age_s: acting on stale
+    # state is how a pause lands on a TV someone just turned back on.
     decide: bool = True
     decide_timeout_s: float = 8.0
     heartbeat: bool = True
     heartbeat_interval_s: float = 1800.0
     heartbeat_active_hours: str = "08:00-22:00"
+    heartbeat_say_hours: str = ""                # "" = speak_active_hours
+    heartbeat_act_hours: str = ""                # "" = heartbeat_active_hours
     heartbeat_max_per_day: int = 4
-    heartbeat_actions: tuple[str, ...] = ()
+    heartbeat_actions: tuple[str, ...] = ()      # tool ids only; empty = she notices, never acts
+    heartbeat_catalog_max_age_s: float = 300.0   # refuse to act on a catalog older than this
+    heartbeat_owner: str = ""                    # notice/action owner; "" = mind_owner
+    heartbeat_room: str = ""                     # spoken-notice room; "" = speak_default_room
     heartbeat_path: Path = REPO_ROOT / "personality" / "heartbeat.md"
     # Harness (sc/harness.py, sc/tools.py): route, typed tools, check, answer. Ordinary chat skips it.
     agent: bool = True
@@ -306,6 +325,13 @@ def _validate(s: Settings) -> None:
         raise ValueError("mind_reflect_hour must be 0-23")
     if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.heartbeat_active_hours.replace(" ", "")):
         raise ValueError("heartbeat_active_hours must look like 08:00-22:00")
+    for name in ("heartbeat_say_hours", "heartbeat_act_hours"):
+        value = getattr(s, name)
+        if value and not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", value.replace(" ", "")):
+            raise ValueError(f"{name} must look like 08:00-22:00, or be empty")
+    if s.heartbeat_max_per_day < 0 or s.heartbeat_catalog_max_age_s <= 0:
+        raise ValueError("heartbeat_max_per_day must be 0 or more and "
+                         "heartbeat_catalog_max_age_s must be positive")
     if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.speak_active_hours.replace(" ", "")):
         raise ValueError("speak_active_hours must look like 08:00-22:00")
     if s.speak_proactive_max_per_day < 0 or s.speak_max_chars < 1 or s.speak_min_interval_s < 0:
