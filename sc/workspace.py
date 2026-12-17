@@ -9,6 +9,12 @@ without restoring the database keeps working; the older build just ignores these
 Privacy follows memory.py: a note, timer or job belongs to the person who made it, and is visible to a
 session only when that person is in it. Skills hold no personal content (tool steps and a "when" line),
 so they're shared; Jack can list and delete them.
+
+Provenance (Phase 5): notes, jobs, skills and talk summaries carry ``origin`` — the
+origin of the turn/job they came from — alongside a note's ``source`` kind
+(asked|research|download), so recall can say "you told me", "I researched this" or
+"from your notes" honestly. ``test``/``unknown`` origins write nothing here either.
+Columns are additive; older rows read ``unknown``. Back up the DB before deploying.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sc.memory import MemoryStore, Session
+from sc.memory_gate import OWNER, UNKNOWN, accept, clean_origin
 
 logger = logging.getLogger("sc.workspace")
 
@@ -159,6 +166,7 @@ class Note:
     text: str
     ts: float
     source: str
+    origin: str = UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -251,6 +259,7 @@ class Job:
     owner: str
     payload: dict
     attempts: int
+    origin: str = UNKNOWN
 
 
 class WorkStore:
@@ -259,6 +268,11 @@ class WorkStore:
         self.encoder = store.encoder
         with store._lock:
             store._db.executescript(_SCHEMA)
+            for table in ("notes", "jobs", "skills", "talk_summaries"):  # additive only
+                cols = {r[1] for r in store._db.execute(f"PRAGMA table_info({table})")}
+                if cols and "origin" not in cols:
+                    store._db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
             try:
                 store._db.execute(_FTS)
                 self.fts = True
@@ -273,14 +287,17 @@ class WorkStore:
         return np.asarray(self.encoder.encode(text.strip()), dtype=np.float32)
 
     # ── notes ─────────────────────────────────────────────────────────────
-    def add_note(self, owner: str, text: str, *, source: str = "asked", now: float | None = None) -> int:
+    def add_note(self, owner: str, text: str, *, source: str = "asked", now: float | None = None,
+                 origin: str = OWNER) -> int:
+        if not accept(origin):
+            raise ValueError(f"notes are not kept from {clean_origin(origin)!r} turns")
         text = " ".join(text.split())[:NOTE_MAX]
         if not text:
             raise ValueError("empty note")
         now = time.time() if now is None else now
         with self.store._tx() as db:
-            nid = db.execute("INSERT INTO notes(owner, text, ts, source) VALUES (?, ?, ?, ?)",
-                             (owner, text, now, source)).lastrowid
+            nid = db.execute("INSERT INTO notes(owner, text, ts, source, origin) VALUES (?, ?, ?, ?, ?)",
+                             (owner, text, now, source, clean_origin(origin))).lastrowid
             if self.fts:
                 db.execute("INSERT INTO notes_fts(rowid, text) VALUES (?, ?)", (nid, text))
         return int(nid)
@@ -294,7 +311,7 @@ class WorkStore:
             if q and self.fts:
                 try:
                     rows = db.execute(
-                        f"SELECT n.id, n.owner, n.text, n.ts, n.source FROM notes_fts f JOIN notes n ON n.id=f.rowid "
+                        f"SELECT n.id, n.owner, n.text, n.ts, n.source, n.origin FROM notes_fts f JOIN notes n ON n.id=f.rowid "
                         f"WHERE notes_fts MATCH ? AND n.deleted IS NULL AND n.owner IN ({marks}) "
                         f"ORDER BY bm25(notes_fts) LIMIT ?", (q, *owners, k)).fetchall()
                 except sqlite3.OperationalError:
@@ -303,13 +320,13 @@ class WorkStore:
                 like = [f"%{w.strip(chr(34))}%" for w in q.split(" OR ")]
                 cond = " OR ".join("text LIKE ?" for _ in like)
                 rows = db.execute(
-                    f"SELECT id, owner, text, ts, source FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
+                    f"SELECT id, owner, text, ts, source, origin FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
                     f"AND ({cond}) ORDER BY id DESC LIMIT ?", (*owners, *like, k)).fetchall()
             else:
                 rows = db.execute(
-                    f"SELECT id, owner, text, ts, source FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
+                    f"SELECT id, owner, text, ts, source, origin FROM notes WHERE deleted IS NULL AND owner IN ({marks}) "
                     f"ORDER BY id DESC LIMIT ?", (*owners, k)).fetchall()
-        return [Note(*r) for r in rows]
+        return [Note(r[0], r[1], r[2], r[3], r[4], clean_origin(r[5])) for r in rows]
 
     def recent_notes(self, session: Session, *, k: int = 5) -> list[Note]:
         return self.find_notes(session, "", k=k)
@@ -377,7 +394,8 @@ class WorkStore:
         self._skill_vecs = (np.stack([np.frombuffer(r[1], dtype=np.float32) for r in rows])
                             if rows else np.zeros((0, 384), dtype=np.float32))
 
-    def add_skill(self, name: str, applies: str, steps: str, tools: list[str], *, now: float | None = None) -> int:
+    def add_skill(self, name: str, applies: str, steps: str, tools: list[str], *, now: float | None = None,
+                  origin: str = OWNER) -> int:
         """Store a skill; a near-duplicate of a live one replaces it (the old one is retired)."""
         now = time.time() if now is None else now
         name, applies, steps = (" ".join(x.split()) for x in (name[:60], applies[:160], steps[:300]))
@@ -390,8 +408,8 @@ class WorkStore:
                 dup = self._skill_ids[best]
         with self.store._tx() as db:
             sid = int(db.execute(
-                "INSERT INTO skills(name, applies, steps, tools, ts, embedding) VALUES (?, ?, ?, ?, ?, ?)",
-                (name, applies, steps, json.dumps(tools), now, vec.tobytes())).lastrowid)
+                "INSERT INTO skills(name, applies, steps, tools, ts, embedding, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (name, applies, steps, json.dumps(tools), now, vec.tobytes(), clean_origin(origin))).lastrowid)
             if dup is not None:
                 db.execute("UPDATE skills SET retired=?, retired_why='replaced' WHERE id=?", (now, dup))
         self._load_skills()
@@ -440,8 +458,11 @@ class WorkStore:
 
     # ── jobs ──────────────────────────────────────────────────────────────
     def add_job(self, kind: str, payload: dict, *, owner: str = "", now: float | None = None,
-                unique: str | None = None) -> int | None:
-        """Queue a job. With ``unique``, nothing is queued if a queued job of this kind has that key."""
+                unique: str | None = None, origin: str = OWNER) -> int | None:
+        """Queue a job. With ``unique``, nothing is queued if a queued job of this kind has that key.
+        Test/unknown turns queue nothing (returns None), so a test can't leave work behind."""
+        if not accept(origin):
+            return None
         now = time.time() if now is None else now
         body = json.dumps({**payload, **({"_key": unique} if unique else {})})
         with self.store._tx() as db:
@@ -449,15 +470,17 @@ class WorkStore:
                 for (p,) in db.execute("SELECT payload FROM jobs WHERE kind=? AND status='queued'", (kind,)):
                     if json.loads(p).get("_key") == unique:
                         return None
-            return int(db.execute("INSERT INTO jobs(kind, owner, payload, created, updated) VALUES (?, ?, ?, ?, ?)",
-                                  (kind, owner, body, now, now)).lastrowid)
+            return int(db.execute(
+                "INSERT INTO jobs(kind, owner, payload, created, updated, origin) VALUES (?, ?, ?, ?, ?, ?)",
+                (kind, owner, body, now, now, clean_origin(origin))).lastrowid)
 
     def next_job(self) -> Job | None:
         with self.store._lock:
             r = self.store._db.execute(
-                "SELECT id, kind, owner, payload, attempts FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"
+                "SELECT id, kind, owner, payload, attempts, origin FROM jobs WHERE status='queued' "
+                "ORDER BY id LIMIT 1"
             ).fetchone()
-        return None if r is None else Job(r[0], r[1], r[2], json.loads(r[3]), r[4])
+        return None if r is None else Job(r[0], r[1], r[2], json.loads(r[3]), r[4], clean_origin(r[5]))
 
     def finish_job(self, job_id: int, result: str = "", *, failed: bool = False, retry: bool = False,
                    now: float | None = None) -> None:
@@ -473,9 +496,10 @@ class WorkStore:
     def jobs(self, *, limit: int = 50) -> list[dict]:
         with self.store._lock:
             rows = self.store._db.execute(
-                "SELECT id, kind, owner, status, attempts, result, created, updated FROM jobs ORDER BY id DESC LIMIT ?",
+                "SELECT id, kind, owner, status, attempts, result, created, updated, origin FROM jobs "
+                "ORDER BY id DESC LIMIT ?",
                 (limit,)).fetchall()
-        keys = ("id", "kind", "owner", "status", "attempts", "result", "created", "updated")
+        keys = ("id", "kind", "owner", "status", "attempts", "result", "created", "updated", "origin")
         return [dict(zip(keys, r)) for r in rows]
 
     # ── talk summaries ────────────────────────────────────────────────────
@@ -485,12 +509,14 @@ class WorkStore:
                                        (session_id,)).fetchone()
         return None if r is None else (int(r[0]), r[1])
 
-    def set_summary(self, session_id: str, upto: int, text: str, *, now: float | None = None) -> None:
+    def set_summary(self, session_id: str, upto: int, text: str, *, now: float | None = None,
+                    origin: str = UNKNOWN) -> None:
         now = time.time() if now is None else now
         with self.store._tx() as db:
-            db.execute("INSERT INTO talk_summaries(session_id, upto, text, ts) VALUES (?, ?, ?, ?) "
-                       "ON CONFLICT(session_id) DO UPDATE SET upto=excluded.upto, text=excluded.text, ts=excluded.ts",
-                       (session_id, upto, " ".join(text.split())[:700], now))
+            db.execute("INSERT INTO talk_summaries(session_id, upto, text, ts, origin) VALUES (?, ?, ?, ?, ?) "
+                       "ON CONFLICT(session_id) DO UPDATE SET upto=excluded.upto, text=excluded.text, "
+                       "ts=excluded.ts, origin=excluded.origin",
+                       (session_id, upto, " ".join(text.split())[:700], now, clean_origin(origin)))
 
     # ── pending actions (confirm-first tasks, sc/requests.py) ─────────────
     def add_pending(self, person: str, task: str, args: dict, prompt: str, *, expires: float,
@@ -688,6 +714,16 @@ class WorkStore:
                                        "result": " ".join(str(result).split())[:200],
                                        "updated": updated})
         return loops
+
+    def origin_counts(self) -> dict[str, dict[str, int]]:
+        with self.store._lock:
+            db = self.store._db
+            return {
+                "notes": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM notes WHERE deleted IS NULL GROUP BY origin")},
+                "jobs": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM jobs GROUP BY origin")},
+            }
 
     def stats(self) -> dict[str, int]:
         with self.store._lock:

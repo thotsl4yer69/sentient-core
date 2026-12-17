@@ -75,7 +75,7 @@ _ROUTES: list[tuple[str, re.Pattern]] = [
     ("house", re.compile(r"\b(is (?:the |my )?[\w ]{2,30} (?:on|off|playing|paused)\b|what(?:'s| is) (?:on|playing)|"
                          r"which (?:lights?|tvs?|speakers?)|are (?:any|the) (?:lights?|tvs?)|house mode|"
                          r"anything (?:on|playing)|state of the house|what'?s happening in the house)", re.IGNORECASE)),
-    ("memory", re.compile(r"\b(do you remember|did i (?:tell|say|mention)|what did i (?:say|tell)|have i (?:told|"
+    ("memory", re.compile(r"\b(do you remember|how do you know|did i (?:tell|say|mention)|what did i (?:say|tell)|have i (?:told|"
                           r"mentioned)|what(?:'s| is) my (?!name\b)[a-z']+(?: [a-z']+){0,3}\s*(?:\?|$)|who is my|when is my|where (?:is|did i put) my|"
                           r"what did we (?:say|decide|talk)|last time we)(?:\b|(?<=\?)|$)", re.IGNORECASE)),
     ("lookup", re.compile(r"^(?:who (?:is|was|were)|what (?:is|are|was|were) (?:a |an |the )?(?!the time|my |your )"
@@ -358,11 +358,12 @@ class Harness:
     def settings(self):
         return self.brain.settings
 
-    def context(self, session, speaker: str, kind: str, now: float | None = None) -> ToolContext:
+    def context(self, session, speaker: str, kind: str, now: float | None = None,
+                origin: str = "owner") -> ToolContext:
         clock = getattr(self.brain, "clock", time.time)
         return ToolContext(brain=self.brain, session=session, speaker=speaker, kind=kind,
                            now=clock() if now is None else now, timezone=self.settings.timezone,
-                           work=self.work, knowledge=self.knowledge)
+                           work=self.work, knowledge=self.knowledge, origin=origin)
 
     def tool_names(self, session, speaker: str, kind: str) -> list[Tool]:
         """The tools offered right now, for the capabilities line."""
@@ -372,12 +373,12 @@ class Harness:
         return route(text) if self.settings.agent else []
 
     async def run(self, text: str, speaker: str, session, kind: str, history: list[dict[str, str]],
-                  kinds: list[str] | None = None) -> AgentRun:
+                  kinds: list[str] | None = None, origin: str = "owner") -> AgentRun:
         s = self.settings
         started = time.monotonic()
         kinds = route(text) if kinds is None else kinds
         run = AgentRun(kinds=kinds)
-        ctx = self.context(session, speaker, kind)
+        ctx = self.context(session, speaker, kind, origin=origin)
         tools = registry(ctx)
         by_name = {t.name: t for t in tools}
         budget = {"voice": s.agent_voice_s, "chat": s.agent_chat_s}.get(kind, s.agent_background_s)
@@ -451,7 +452,7 @@ class Harness:
         return run
 
     # ── after the reply: learning ─────────────────────────────────────────
-    def after(self, text: str, run: AgentRun, speaker: str) -> None:
+    def after(self, text: str, run: AgentRun, speaker: str, origin: str = "owner") -> None:
         """Count a skill's use, and queue a new skill when several tools worked together."""
         if self.work is None:
             return
@@ -462,7 +463,8 @@ class Harness:
         if won and len(model_steps) >= 2 and run.skill_id is None:
             self.work.add_job("skill", {"ask": text[:300], "steps": [
                 {"tool": st.tool, "args": st.args, "result": st.result.text[:160]} for st in model_steps]},
-                owner=speaker, unique=" ".join(st.tool for st in model_steps) + "|" + text[:60].lower())
+                owner=speaker, origin=origin,
+                unique=" ".join(st.tool for st in model_steps) + "|" + text[:60].lower())
 
 
 # ── the check before answering ──────────────────────────────────────────
