@@ -20,10 +20,9 @@ from sc.memory import MemoryStore, Session, is_small_talk, people
 from sc.memory_gate import abstained, accept, mentions, personal_question, subject_words, unknown_block
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
 from sc.requests import RequestService
-from sc.selfmodel import earlier_today_block, log_action, parse_follow_up
-from sc.selfmodel import wants_working_on, working_on_note
 from sc.requests import parse as parse_request
 from sc.requests import parse_status as parse_request_status
+from sc.selfmodel import earlier_today_block, log_action, parse_follow_up, wants_working_on, working_on_note
 from sc.speak import SCRIPT as SPEAK_SCRIPT
 from sc.speak import Speaker
 from sc.speak import parse as parse_speak

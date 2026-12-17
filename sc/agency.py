@@ -449,7 +449,7 @@ class Agency:
                 lines.append(f"- Download finished {when} for {download['owner'].capitalize()}: "
                              f"{title} is {download['state']} (already announced once when it finished).")
             else:
-                pct = int(round(100 * float(download.get("progress") or 0)))
+                pct = round(100 * float(download.get("progress") or 0))
                 lines.append(f"- Download running for {download['owner'].capitalize()}: {title}, "
                              f"{download['state']}, {pct}% there.")
         for confirm in loops.get("confirms", []):

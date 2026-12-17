@@ -22,8 +22,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-from sc.agency import (NOTICE_TOPIC, Agency, build_tools, catalog_fresh, explain_actions,
-                       trusted_tools, wants_why)
+from sc.agency import NOTICE_TOPIC, Agency, build_tools, catalog_fresh, explain_actions, trusted_tools, wants_why
 from sc.config import Settings, load_settings
 from sc.home import RESULT, Catalog, HomeControl
 from sc.speak import Speaker
@@ -319,7 +318,7 @@ async def test_open_loops_sensors_and_checklist_in_prompt(tmp_path):
 
 async def test_decide_logs_and_why_answers_from_the_log():
     engine = ScriptedEngine({"choice": "light_off:light.lounge_lamp", "why": "they are off to bed"})
-    agency, bus, work = make(engine)
+    agency, _bus, work = make(engine)
     # decide reads the live catalog (real clock), unlike the pinned heartbeat ticks.
     agency.brain.home._on_catalog("sc/home/catalog",
                                   json.dumps(house(ts=time.time())).encode())

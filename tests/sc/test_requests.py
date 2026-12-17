@@ -209,7 +209,7 @@ def test_ranking_exact_year_popularity():
 
 async def test_already_have_offers_play_no_download(tmp_path):
     jellyfin = FakeJellyfin(Found("1", "Dune: Part Two", "Movie", "mkv"))
-    service, work, _ = make_service(tmp_path, movies=[movie("Dune: Part Two", 2024)],
+    service, _work, _ = make_service(tmp_path, movies=[movie("Dune: Part Two", 2024)],
                                     jellyfin=jellyfin)
     out = await service.start(parse("download Dune: Part Two"), "jack", now=NOON)
     assert out.ok and "already have" in out.note and "play it" in out.note
@@ -232,7 +232,7 @@ async def test_confirm_yes_adds_and_watches(tmp_path):
     assert payload["addOptions"] == {"searchForMovie": True}
     watches = work.live_watches("jack")
     assert len(watches) == 1 and watches[0].arr_id == 42 and watches[0].room == "lounge"
-    assert watches[0].deadline == NOON + 24 * 3600
+    assert watches[0].deadline == NOON + 30 + 24 * 3600  # 24 h from the yes
 
 
 async def test_confirm_no_and_other_turn_cancels(tmp_path):
@@ -251,7 +251,7 @@ async def test_confirm_no_and_other_turn_cancels(tmp_path):
 
 
 async def test_confirm_expires(tmp_path):
-    service, work, _ = make_service(tmp_path, movies=[movie("Heat", 1995)])
+    service, _work, _ = make_service(tmp_path, movies=[movie("Heat", 1995)])
     await service.start(parse("download Heat"), "jack", now=NOON)
     out = await service.handle_turn("yes", "jack", now=NOON + 301)
     assert out is not None and "expired" in out.note
@@ -269,7 +269,7 @@ async def test_only_owner_and_only_same_person_confirms(tmp_path):
 
 
 async def test_ambiguous_offers_choices_then_year_picks(tmp_path):
-    service, work, _ = make_service(
+    service, _work, _ = make_service(
         tmp_path, movies=[movie("Heat", 1995, tmdbId=949), movie("Heat", 1986, tmdbId=1)])
     out = await service.start(parse("download Heat"), "jack", now=NOON)
     assert out.ok and "Which 'Heat'?" in out.note and "1995" in out.note and "1986" in out.note
@@ -280,7 +280,7 @@ async def test_ambiguous_offers_choices_then_year_picks(tmp_path):
 
 
 async def test_year_in_request_disambiguates(tmp_path):
-    service, work, _ = make_service(
+    service, _work, _ = make_service(
         tmp_path, movies=[movie("Heat", 1995), movie("Heat", 1986)])
     out = await service.start(parse("download Heat from 1986"), "jack", now=NOON)
     assert "Heat (1986)" in out.note and "Add it?" in out.note
@@ -301,7 +301,7 @@ async def test_size_cap_and_disk_refusals(tmp_path):
 async def test_not_found_and_series_latest_season(tmp_path):
     service, work, _ = make_service(tmp_path, shows=[series("Severance", 2022)])
     out = await service.start(parse("download Nonexistent Title XYZ"), "jack", now=NOON)
-    assert not out.ok and "couldn't find" in out.note
+    assert not out.ok and "nothing was downloaded" in out.note
     out = await service.start(parse("download Severance"), "jack", now=NOON)
     assert "Severance (2022), latest season (2) only" in out.note
     done = await service.handle_turn("yes", "jack", now=NOON + 10)
@@ -373,7 +373,7 @@ async def test_watch_downloading_then_ready_exactly_once(tmp_path):
 
 
 async def test_watch_restart_resumes(tmp_path):
-    service, work, store, bus, jellyfin = await _watching(tmp_path)
+    service, _work, store, _bus, jellyfin = await _watching(tmp_path)
     store.close()                       # sc-core restart mid-download
     store2 = MemoryStore(tmp_path / "sc.db", BagEncoder())
     work2 = WorkStore(store2)
@@ -386,7 +386,7 @@ async def test_watch_restart_resumes(tmp_path):
 
 
 async def test_watch_ready_but_jellyfin_cannot_see_it(tmp_path):
-    service, work, store, bus, jellyfin = await _watching(tmp_path)
+    service, work, _store, bus, _jellyfin = await _watching(tmp_path)
     service.clients["movie"].item_row = {"hasFile": True}
     # Jellyfin never finds it: verifying, silent, then one honest notice.
     assert await service.poll_once(now=NOON + 3600) == []
@@ -397,7 +397,7 @@ async def test_watch_ready_but_jellyfin_cannot_see_it(tmp_path):
 
 
 async def test_watch_jellyfin_refresh_off(tmp_path):
-    service, work, store, bus, jellyfin = await _watching(tmp_path, requests_jellyfin_refresh=False)
+    service, _work, _store, _bus, jellyfin = await _watching(tmp_path, requests_jellyfin_refresh=False)
     service.clients["movie"].item_row = {"hasFile": True}
     sent = await service.poll_once(now=NOON + 3600)
     assert len(sent) == 1 and "has downloaded and is ready" in sent[0]
@@ -406,7 +406,7 @@ async def test_watch_jellyfin_refresh_off(tmp_path):
 
 async def test_watch_too_big_failed_stalled_deadline(tmp_path):
     # Too big once grabbed: reported, never deleted.
-    service, work, store, bus, jellyfin = await _watching(tmp_path / "big")
+    service, _work, _store, _bus, _jellyfin = await _watching(tmp_path / "big")
     arr = service.clients["movie"]
     arr.item_row = {"hasFile": False}
     arr.queue_rows = [{"movieId": 42, "size": 40 * GB, "sizeleft": 39 * GB, "status": "downloading"}]
@@ -414,7 +414,7 @@ async def test_watch_too_big_failed_stalled_deadline(tmp_path):
     assert len(sent) == 1 and "over the 25 GB cap" in sent[0] and "haven't deleted" in sent[0]
 
     # Queue failure: a few polls of grace, then one plain failure notice.
-    service, work, store, bus, jellyfin = await _watching(tmp_path / "fail")
+    service, _work, _store, _bus, _jellyfin = await _watching(tmp_path / "fail")
     arr = service.clients["movie"]
     arr.item_row = {"hasFile": False}
     arr.queue_rows = [{"movieId": 42, "size": 5 * GB, "sizeleft": 5 * GB, "status": "failed",
@@ -427,7 +427,7 @@ async def test_watch_too_big_failed_stalled_deadline(tmp_path):
     assert await service.poll_once(now=NOON + 400) == []
 
     # Deadline with no release found.
-    service, work, store, bus, jellyfin = await _watching(tmp_path / "slow")
+    service, _work, _store, _bus, _jellyfin = await _watching(tmp_path / "slow")
     service.clients["movie"].item_row = {"hasFile": False}
     sent = await service.poll_once(now=NOON + 25 * 3600)
     assert len(sent) == 1 and "isn't ready after 24 hours" in sent[0]
@@ -437,7 +437,7 @@ async def test_watch_too_big_failed_stalled_deadline(tmp_path):
 async def test_watch_series_first_episode_ready(tmp_path):
     bus = FakeBus()
     jellyfin = FakeJellyfin()
-    service, work, store = make_service(tmp_path, shows=[series("Severance", 2022)],
+    service, _work, _store = make_service(tmp_path, shows=[series("Severance", 2022)],
                                         jellyfin=jellyfin, bus=bus)
     await service.start(parse("download Severance"), "jack", now=NOON)
     await service.handle_turn("yes", "jack", now=NOON + 10)
@@ -454,7 +454,7 @@ async def test_watch_series_first_episode_ready(tmp_path):
 async def test_ready_announcement_speak_guardrails(tmp_path):
     settings = replace(Settings(), db_path=tmp_path / "sc.db")
     speaker = Speaker(settings)
-    service, work, store, bus, jellyfin = await _watching(tmp_path, speaker=speaker)
+    service, _work, _store, bus, jellyfin = await _watching(tmp_path, speaker=speaker)
     catalog = SimpleNamespace(
         anyone_home=True,
         of=lambda kind: [SimpleNamespace(id="script.keep_cortana_speak")] if kind == "script" else [])
@@ -468,7 +468,7 @@ async def test_ready_announcement_speak_guardrails(tmp_path):
 
 
 async def test_status(tmp_path):
-    service, work, store, bus, jellyfin = await _watching(tmp_path)
+    service, _work, _store, _bus, _jellyfin = await _watching(tmp_path)
     out = service.status("jack", now=NOON + 60)
     assert out.ok and "Dune: Part Two (2024)" in out.note
     assert not service.status("amy", now=NOON + 60).ok

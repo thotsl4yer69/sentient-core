@@ -30,8 +30,14 @@ from sc.home import Catalog
 from sc.jobs import Clock, Jobs
 from sc.mind import Mind, guard_self
 from sc.requests import RequestService
-from sc.selfmodel import (action_summary, correction_evidence, earlier_today_block,
-                          parse_follow_up, wants_working_on, working_on_note)
+from sc.selfmodel import (
+    action_summary,
+    correction_evidence,
+    earlier_today_block,
+    parse_follow_up,
+    wants_working_on,
+    working_on_note,
+)
 from sc.speak import Speaker
 from sc.tasks import Registry
 from sc.tools import Tool, ToolContext, run_tool, t_calc, t_task

@@ -47,9 +47,10 @@ import time
 from dataclasses import dataclass, field
 
 from sc.home import NOT_SCENES, Command
-from sc.selfmodel import log_action
 from sc.requests import MediaRequest, answer_kind
-from sc.speak import ROOMS, SCRIPT as SPEAK_SCRIPT, SpeakRequest, room_for
+from sc.selfmodel import log_action
+from sc.speak import ROOMS, SpeakRequest, room_for
+from sc.speak import SCRIPT as SPEAK_SCRIPT
 
 log = logging.getLogger("sc.tasks")
 
@@ -420,9 +421,7 @@ class Registry:
         # The Phase 1/2 feature flags still gate their tasks, as before.
         if task.name == "speak" and not bool(getattr(self.settings, "speak", True)):
             return False
-        if task.name == "request_media" and not bool(getattr(self.settings, "requests", True)):
-            return False
-        return True
+        return not (task.name == "request_media" and not bool(getattr(self.settings, "requests", True)))
 
     def role(self, person: str) -> str:
         """owner | household | anyone. An unlisted speaker is anyone (a guest
