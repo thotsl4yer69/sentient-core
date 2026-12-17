@@ -24,6 +24,7 @@ from sc.requests import parse_status as parse_request_status
 from sc.speak import SCRIPT as SPEAK_SCRIPT
 from sc.speak import Speaker
 from sc.speak import parse as parse_speak
+from sc.tasks import Registry, TaskContext, available_tasks, parse_new_task
 from sc.turns import Limits, Turn, TurnEngine, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.brain")
@@ -76,6 +77,10 @@ class Brain:
         # sc.requests: download movie/TV with confirm + watch. sc.core attaches the
         # workspace, bus and home catalog once they exist; until then it says so.
         self.requests = RequestService(settings, speaker=self.speaker, media_tools=media_tools)
+        # sc.tasks: the generic task registry — definition, tier, who and
+        # capability source for speak, request_media, house scenes and the
+        # Phase 3 tasks. Bad task config is a startup error (ValueError).
+        self.tasks = Registry(settings)
         self._db_check: tuple[float, bool] = (0.0, True)
         # Set by sc.core after construction (both optional): sc.mind.Mind and sc.agency.Agency.
         self.mind = None
@@ -127,7 +132,9 @@ class Brain:
             if not accept(req.origin):
                 history = (history + self._scratch.get(session.id, []))[-2 * self.settings.history_turns:]
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
-        house = self.home.describe() if self.home is not None else None
+        house = self.home.describe(
+            {t.name for t in self.tasks.tasks if self.tasks.enabled(t)}
+        ) if self.home is not None else None
         seen = self.senses.describe() if self.senses is not None else None
         # A live pending confirmation (sc/requests.py) resolves before any other
         # parsing: "yes" after "Add Dune: Part Two (2024)?" is that yes, not small
@@ -137,13 +144,23 @@ class Brain:
         play_query = ""
         if accept(req.origin):
             try:
-                outcome = await self.requests.handle_turn(text, speaker, now=now)
-            except Exception:  # a request bug must never cost the reply
-                logger.exception("pending-action resolution failed")
-                outcome = None
-            if outcome is not None:
-                pending_note = outcome.note
-                play_query = outcome.play_query
+                task_outcome = await self.tasks.handle_pending_turn(
+                    text, self._task_context(speaker, req.kind, now=now))
+            except Exception:  # a task bug must never cost the reply
+                logger.exception("task pending-action resolution failed")
+                task_outcome = None
+            if task_outcome is not None:
+                pending_note = task_outcome.note
+                play_query = task_outcome.play_query
+            else:
+                try:
+                    outcome = await self.requests.handle_turn(text, speaker, now=now)
+                except Exception:  # a request bug must never cost the reply
+                    logger.exception("pending-action resolution failed")
+                    outcome = None
+                if outcome is not None:
+                    pending_note = outcome.note
+                    play_query = outcome.play_query
         forgot = await self._forget(session, speaker, text) if pending_note is None else None
         note = pending_note
         if note is None and forgot is None:
@@ -209,12 +226,17 @@ class Brain:
                      budget_tokens=self.settings.llm_ctx - max_tokens - MARGIN)
         if any(fitted.dropped.values()):
             logger.info("prompt trimmed to fit %d tokens: %s", self.settings.llm_ctx, fitted.dropped)
+        task_can, task_cannot = self.tasks.capability_lines(
+            speaker, available_tasks(self._task_context(speaker, req.kind, now=now)))
+        if house is None:   # no house at all: the generic cannot line covers it
+            task_cannot = [c for c in task_cannot if not c.startswith("speak through")]
         messages = build_messages(
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
             capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None,
                                       speak=self._can_speak(), requests=self.requests.configured_any(),
-                                      tools=tools),
+                                      tools=tools, tasks=tuple(task_can),
+                                      tasks_cannot=tuple(task_cannot)),
             session=session,
             speaker=speaker,
             kind=req.kind,
@@ -233,7 +255,8 @@ class Brain:
         if accept(req.origin):
             await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id, now=now,
                                     origin=req.origin)
-            acted = run is not None and any(st.result.ok and st.tool in ("house_do", "timer", "note", "later", "speak")
+            acted = run is not None and any(st.result.ok and st.tool in ("house_do", "timer", "note", "later", "speak",
+                                            "shopping_add", "bins_reminder", "tapline_routine")
                                             for st in run.steps)
             if note is None and forgot is None and not acted:  # commands and "forget" aren't facts about anyone
                 await asyncio.to_thread(self.store.remember, session, speaker, text, now=now, origin=req.origin)
@@ -287,8 +310,19 @@ class Brain:
 
     def _can_speak(self) -> bool:
         catalog = self.home.catalog if self.home is not None else None
+        speak_task = self.tasks.get("speak")
         return bool(self.speaker.enabled and catalog is not None
+                    and speak_task is not None and self.tasks.enabled(speak_task)
                     and any(i.id == SPEAK_SCRIPT for i in catalog.of("script")))
+
+    def _task_context(self, speaker: str, kind: str, *, now: float | None = None,
+                      source: str = "dictated", volume: float | None = None,
+                      media_request=None) -> TaskContext:
+        wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+        return TaskContext(person=speaker, settings=self.settings, home=self.home,
+                           speaker=self.speaker, requests=self.requests, work=self.work,
+                           wait=wait, now=self.clock() if now is None else now,
+                           source=source, volume=volume, media_request=media_request)
 
     async def _house_command(self, text: str, speaker: str, kind: str, *, origin: str = "owner") -> str | None:
         """Run a house, speak, download or media command found in the message; the note
@@ -304,10 +338,10 @@ class Brain:
             logger.exception("speak parser failed")
             request = None
         if request is not None:
-            catalog = self.home.catalog if self.home is not None else None
-            presence = catalog.anyone_home if catalog is not None else None
-            return await self.speaker.speak(self.home, request, speaker, wait,
-                                            now=self.clock(), presence=presence)
+            outcome = await self.tasks.run(
+                "speak", {"room": request.room, "message": request.message},
+                self._task_context(speaker, kind, volume=request.volume))
+            return outcome.note
         try:
             download = parse_request(text)
             status_ask = parse_request_status(text) if download is None else None
@@ -320,11 +354,33 @@ class Brain:
                         "so nothing was downloaded.")
             try:
                 if download is not None:
-                    return (await self.requests.start(download, speaker, now=self.clock())).note
+                    outcome = await self.tasks.run(
+                        "request_media",
+                        {"title": download.title, "kind": download.kind,
+                         "year": download.year or 0, "season": download.season or 0,
+                         "room": download.room},
+                        self._task_context(speaker, kind, media_request=download))
+                    return outcome.note
                 return self.requests.status(speaker, now=self.clock()).note
             except Exception:  # a request bug must never cost the reply
                 logger.exception("download request failed")
                 return "Something went wrong checking that download, so nothing was downloaded."
+        try:
+            new_task = parse_new_task(text)
+        except Exception:  # a parser bug must never cost the reply
+            logger.exception("task parser failed")
+            new_task = None
+        if new_task is not None:
+            if not accept(origin):
+                return ("Test and unrecognised-origin turns can't run house tasks, "
+                        "so nothing was done.")
+            try:
+                outcome = await self.tasks.run(new_task[0], new_task[1],
+                                               self._task_context(speaker, kind))
+                return outcome.note
+            except Exception:  # a task bug must never cost the reply
+                logger.exception("task %s failed", new_task[0])
+                return "Something went wrong with that task, so nothing was done."
         call = None
         if self.media is not None:
             try:
@@ -345,6 +401,11 @@ class Brain:
                     return decided
             return f"Nothing was changed. {found.note}"
         if isinstance(found, Command):
+            if found.action == "script.turn_on" and found.entity.startswith("script."):
+                outcome = await self.tasks.run(
+                    "house_scene", {"entity": found.entity, "name": found.what},
+                    self._task_context(speaker, kind))
+                return outcome.note
             note = await self.home.run(found, speaker, wait)
             if (self.media is not None and self.media.jellyfin is not None and found.entity == "script.keep_play_movie"
                     and found.data.get("action") == "play" and "couldn't find" in note):
@@ -404,7 +465,13 @@ class Brain:
                 from sc.speak import room_for
 
                 download.room = room_for(call.target) or download.room
-            return (await self.requests.start(download, speaker, now=self.clock())).note
+            outcome = await self.tasks.run(
+                "request_media",
+                {"title": download.title, "kind": download.kind,
+                 "year": download.year or 0, "season": download.season or 0,
+                 "room": download.room},
+                self._task_context(speaker, "chat", media_request=download))
+            return outcome.note
         if call.tool == "movie":
             cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
                           {"title": call.query, "action": "play", **({"where": call.target} if call.target else {})})
@@ -523,6 +590,10 @@ class Brain:
             "ungrounded_replies": self.ungrounded,
             **({"mind": await asyncio.to_thread(getattr(self.mind, "stats", self.mind.facts.stats))}
                if self.mind is not None else {}),
+            "tasks": {"owner": self.tasks.owner,
+                      "enabled": [t.name for t in self.tasks.tasks if self.tasks.enabled(t)],
+                      "disabled": [t.name for t in self.tasks.tasks
+                                   if not self.tasks.enabled(t)]},
             **({"harness": {"agent": self.harness is not None,
                             "work": await asyncio.to_thread(self.work.stats) if self.work is not None else None,
                             "library": self.knowledge.describe() if self.knowledge is not None else None}}

@@ -32,7 +32,9 @@ RESULT = "sc/home/result"
 REFRESH = "sc/home/refresh"
 # KEEP scripts that are tools, not scenes someone runs by name.
 NOT_SCENES = ("script.keep_play_movie", "script.keep_find_radio_sensors", "script.keep_cortana_media",
-              "script.keep_cortana_speak")
+              "script.keep_cortana_speak",
+              # Phase 3 task scripts (sc/tasks.py): tools with fields, not scenes by name.
+              "script.keep_shopping_add", "script.keep_tapline_routine")
 STALE_S = 900.0  # a catalog older than this is not trusted (Home Assistant republishes every minute)
 
 _SYNONYMS = [(r"\b(telly|television)\b", "tv"), (r"\blamps?\b", "light"), (r"\bspeakers\b", "speaker"),
@@ -332,20 +334,38 @@ class HomeControl:
             loop, fut = waiter
             loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(data))
 
-    def describe(self) -> str | None:
-        """For the prompt: what she can control, and the house right now."""
+    def describe(self, enabled_tasks: set[str] | None = None) -> str | None:
+        """For the prompt: what she can control, and the house right now.
+
+        ``enabled_tasks`` is the task registry's enabled set (sc/tasks.py):
+        a disabled speak/house_scene task is not claimed here either. None
+        keeps the pre-registry behaviour (claim what the catalog shows)."""
         cat = self.catalog
         if cat is None:
             return None
         scenes = [re.sub(r"^KEEP:\s*", "", i.name) for i in cat.of("script") if i.id not in NOT_SCENES]
-        can_speak = any(i.id == "script.keep_cortana_speak" for i in cat.of("script"))
+        if enabled_tasks is not None and "house_scene" not in enabled_tasks:
+            scenes = []
+        can_speak = any(i.id == "script.keep_cortana_speak" for i in cat.of("script")) \
+            and (enabled_tasks is None or "speak" in enabled_tasks)
+        can_tasks = enabled_tasks or set()
+        extra = ""
+        if "shopping_add" in can_tasks and any(i.id == "script.keep_shopping_add"
+                                               for i in cat.of("script")):
+            extra += "; add items to the shopping list"
+        if "tapline_routine" in can_tasks and any(i.id == "script.keep_tapline_routine"
+                                                  for i in cat.of("script")):
+            extra += "; run Tapline routines by name"
         lines = ["## The house (KEEP, through Home Assistant)",
-                 "You can run these when someone asks: " + ", ".join(scenes) + "; set House Mode ("
+                 "You can run these when someone asks: "
+                 + (", ".join(scenes) + "; " if scenes else "")
+                 + "set House Mode ("
                  + "/".join(cat.modes) + "); pause, resume, stop, mute and change the volume of the media "
                  "players; turn lights on and off; play films from the movie archive; play music on Spotify (through the "
                  "Echo speakers); open TV apps; play shows and films from Jellyfin on the TV, Kodi or the Samsung"
                  + ("; speak a message through the house speakers by room when someone asks "
                     "(\"tell the lounge dinner's ready\"; Echo rooms hear Alexa's voice)" if can_speak else "")
+                 + extra
                  + ". You only change something when the latest message asks for it; "
                  "what Home Assistant actually did is under 'Just now in the house'. Never claim a change it "
                  "doesn't confirm."]

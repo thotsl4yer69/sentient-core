@@ -762,3 +762,76 @@ plan section 7.7). Acceptance: request a real film by voice, confirm, watch it
 appear in Radarr, get the spoken ready announcement, say "play it"; request a
 film already owned and be offered playback; "download Heat" then "the 1995 one"
 adds the 1995 film.
+
+## 25. Generic task registry (`sc/tasks.py`)
+
+Everything she can do as a task is one declarative record in `sc/tasks.py`:
+name, router description, arg schema, tier (`auto` just do it, `confirm`
+echo back and wait for a yes, `never` not offered to the model at all), who
+may ask (`owner` / `household` / `anyone`), executor (KEEP script, catalog
+action, Orin API, or a python handler), monitor spec, completion notice and
+room default. Execution is uniform: rules parse first (the Phase 1/2 parsers
+stay as front-ends), then enabled/tier/who/arg checks in code, then a
+pending-action confirmation when the tier says confirm, then the executor,
+then the honest note the reply is built from. The model router's tool enum
+(`sc/tools.py`), the harness routes (`sc/harness.py`), her capabilities line
+(`sc/persona.py`) and the house description (`sc/home.py`) are all generated
+from the registry: she only claims a task that is registered, enabled, for
+the person asking, and whose executor is actually there (KEEP script in the
+catalog, Radarr/Sonarr configured). KEEP's automation remains the second
+allowlist gate in Home Assistant.
+
+Migrated without behaviour change: `speak` (auto, anyone — tighten with
+`tasks_who = ["speak:household"]` if guests shouldn't), `request_media`
+(confirm, owner; it keeps its own title-echo confirmation and download watch
+inside `sc/requests.py`), and `house_scene` (auto, anyone; catalog scripts
+that aren't tool scripts). Registered as never-tier, with no executor:
+`unlock_door`, `disable_alarm`, `delete_media` — asked for by name she
+refuses in words; the model is never offered them.
+
+First new tasks, proving a capability is now data plus a KEEP script:
+
+| Task | Ask | Tier / who | Executor |
+|---|---|---|---|
+| `shopping_add` | "add milk to the shopping list" | auto / household | `script.keep_shopping_add` `{item, by}` |
+| `bins_reminder` | "remind the house about the bins" | auto / household | python: reads the bins entity from KEEP's catalog, speaks it via section 23 |
+| `tapline_routine` | "run the morning routine on Tapline" | auto / household | `script.keep_tapline_routine` `{routine, by}` |
+
+Tapline is auto, not confirm, deliberately: running a named routine is
+reversible, household-gated, and the KEEP script allowlists routine names in
+HA, where Tapline's main-only rule is enforced (the script asks HA's
+conversation agent; sc-core never talks to Tapline directly). Bins has no
+script: HA publishes a bins entity (e.g. `sensor.keep_bins`) whose state
+reads as the reminder, and she speaks that state. No entity, or an
+unavailable one, and she honestly says Home Assistant doesn't publish the
+bins yet — she never invents which bin or which night. Until a task's KEEP
+script is in the catalog she says it isn't set up and sends nothing, the
+speak pattern. HA-side YAML and the add-a-task pattern are in
+`deploy/home-assistant/` (README, "Adding a task").
+
+Config (`sc.toml`, see `sc.toml.example`): `task_owner` (default
+`requests_owner`, else `mind_owner` — jack), `task_household = ["amy", ...]`
+(household tasks need people listed; unlisted token holders are guests,
+anyone-tier only), `task_anyone` (named guests, for the record),
+`tasks_disabled = ["tapline_routine"]` (not offered, not claimed, refused
+honestly when asked), `tasks_enabled` (allowlist when non-empty; disabled
+still wins), `tasks_who = ["speak:household"]` (per-task who override),
+`tasks_confirm_expiry_s` (300). Unknown task names in config are a startup
+error. The `speak` / `requests` flags still gate those two tasks. A generic
+confirm-tier task reuses the `pending_actions` table from section 24: one
+live confirmation per person, yes/no/other-turn rules and expiry identical,
+and it never touches a download confirmation (or vice versa). `/healthz`
+lists enabled/disabled tasks.
+
+**Setup (Jack, once):** paste the two scripts and merge the catalog/command
+fragments from `deploy/home-assistant/keep-task-snippets.yaml`; publish a
+bins entity; set `task_household` in `sc.toml`; restart sc-core.
+
+**Verify live:** the todo list entity id behind `script.keep_shopping_add`
+(built-in Shopping List is usually `todo.shopping_list`); Tapline's exact
+conversation sentence, agent id, routine allowlist, and that a refused
+routine surfaces as a conversation error the script can fail on; what entity
+already knows bin night, and its state wording. Acceptance: add one new
+task end-to-end by registry entry + KEEP script only; disable a task in
+config and she honestly says she can't do it; a guest asking for a household
+task is refused; "unlock the front door" is refused and nothing is sent.

@@ -1,0 +1,49 @@
+# KEEP: shopping list add — paste into Home Assistant (Settings > Automations &
+# scenes > Scripts > Add script > Edit in YAML), or merge into your scripts.yaml
+# as `keep_shopping_add:` with the body below. See README.md in this folder
+# ("Adding a task") for the whole pattern.
+#
+# Cortana (sc/tasks.py, shopping_add task) sends {item, by} over MQTT; KEEP's
+# "run her commands" automation calls this script with those fields as
+# variables and answers on sc/home/result. Household members only — sc-core
+# checks who asked before sending, and this script is the second gate: it only
+# ever adds one item to the one list below.
+#
+# VERIFY LIVE before relying on this: the todo list entity id
+# (`todo_list` below). HA's built-in Shopping List is usually
+# `todo.shopping_list`; check yours in Developer Tools > States and edit the
+# variable if it differs. If your list is not a todo entity (e.g. Bring!,
+# Grocy, a Google Keep list), replace the todo.add_item action with that
+# integration's add action — nothing else should need editing.
+alias: "KEEP: shopping list add"
+description: >-
+  Add one item to the house shopping list for Cortana. Called by KEEP's
+  "run her commands" automation, not by hand.
+icon: mdi:cart-plus
+mode: queued
+max: 4
+fields:
+  item:
+    name: Item
+    description: What to add (80 characters at most; sc-core enforces this too)
+    required: true
+    selector:
+      text:
+  by:
+    name: Asked by
+    description: Who asked Cortana, for logs
+    required: false
+    selector:
+      text:
+variables:
+  # VERIFY LIVE: the shopping list entity. This is the allowlist — the script
+  # can only ever write to this one list, whatever sc-core sent.
+  todo_list: todo.shopping_list
+sequence:
+  - condition: template
+    value_template: "{{ item is defined and item | trim | length >= 2 and item | length <= 80 }}"
+  - action: todo.add_item
+    target:
+      entity_id: "{{ todo_list }}"
+    data:
+      item: "{{ item | trim }}"

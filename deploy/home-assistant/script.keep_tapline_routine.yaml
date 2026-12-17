@@ -1,0 +1,68 @@
+# KEEP: Tapline routine — paste into Home Assistant (Settings > Automations &
+# scenes > Scripts > Add script > Edit in YAML), or merge into your scripts.yaml
+# as `keep_tapline_routine:` with the body below. See README.md in this folder
+# ("Adding a task") for the whole pattern.
+#
+# Cortana (sc/tasks.py, tapline_routine task) sends {routine, by} over MQTT;
+# KEEP's "run her commands" automation calls this script with those fields as
+# variables and answers on sc/home/result. Household members only, auto tier
+# (no confirmation): running a named routine is reversible, and the allowlist
+# below is the real gate.
+#
+# How the routine runs is HA-side, deliberately: sc-core never talks to
+# Tapline directly. This draft asks HA's conversation agent to run it
+# (conversation.process), which is where Tapline's Assist intent lives and
+# where its main-only rule is enforced. VERIFY LIVE before relying on this:
+#   - the exact sentence Tapline's intent expects (the `text:` template);
+#   - the conversation agent id, if the default agent isn't the one with
+#     Tapline's intents (uncomment `agent_id` and set it);
+#   - that a refused/unknown routine comes back as a conversation error this
+#     script can see, rather than a cheerful no-op — if Tapline answers with
+#     plain speech text instead, check `response` in a trace and add a
+#     condition on it here so Cortana reports failure honestly.
+# Fill `allowed_routines` with the exact routine names Jack wants runnable by
+# voice. An unlisted routine is refused here even if sc-core sent it.
+alias: "KEEP: Tapline routine"
+description: >-
+  Run one allowlisted Tapline routine by name for Cortana. Called by KEEP's
+  "run her commands" automation, not by hand.
+icon: mdi:gesture-tap-button
+mode: queued
+max: 2
+fields:
+  routine:
+    name: Routine
+    description: Routine name, must be in allowed_routines below
+    required: true
+    selector:
+      text:
+  by:
+    name: Asked by
+    description: Who asked Cortana, for logs
+    required: false
+    selector:
+      text:
+variables:
+  # VERIFY LIVE / EDIT: the only routines Cortana may run. Lowercase, exactly
+  # as people say them ("run the morning routine on Tapline").
+  allowed_routines:
+    - morning
+    - evening
+sequence:
+  - condition: template
+    value_template: "{{ routine is defined and (routine | lower | trim) in allowed_routines }}"
+  - action: conversation.process
+    data:
+      # agent_id: conversation.home_assistant   # VERIFY LIVE if not the default
+      text: "run the {{ routine | lower | trim }} routine"
+    response_variable: tapline_reply
+  # A conversation error means the routine did not run: fail the script so
+  # KEEP's automation answers not-ok and Cortana says so, instead of
+  # claiming it ran.
+  - if:
+      - condition: template
+        value_template: >-
+          {{ tapline_reply.response.response_type | default('') == 'error' }}
+    then:
+      - stop: "Tapline did not run that routine"
+        error: true
