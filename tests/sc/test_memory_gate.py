@@ -297,7 +297,7 @@ async def test_notes_search_stays_out_when_she_already_remembers(tmp_path, fake_
         def wanted(self, text):
             return ["memory"]
 
-        async def run(self, *a):
+        async def run(self, *a, **kw):
             run = harness.AgentRun(kinds=["memory"])
             run.steps.append(SimpleNamespace(tool="recall", args={}, result=ToolResult(False, "nothing found")))
             return run

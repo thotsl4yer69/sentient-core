@@ -268,7 +268,7 @@ class Agency:
         if choice == "say" and message:
             self.hb.count += 1
             self.hb.said_today = [*(self.hb.said_today or []), message][-6:]
-            self._notice(message, now)
+            self._notice(message, now, **self._speak_fields(message, now))
             logger.info("heartbeat said: %s", message)
             return "said"
         tool = next((t for t in tools if t.id == choice), None)
@@ -276,10 +276,33 @@ class Agency:
             self.hb.count += 1
             note = await home.run(tool.command, "cortana", s.home_wait_chat_s)
             self.hb.said_today = [*(self.hb.said_today or []), f"(did) {tool.command.what}"][-6:]
-            self._notice(message or f"I {tool.command.what}.", now, action=tool.id, result=note)
+            self._notice(message or f"I {tool.command.what}.", now, kind="heartbeat_action",
+                         priority="normal", speak=False, action=tool.id, result=note)
             logger.info("heartbeat did %s: %s", tool.id, note)
             return "acted"
         return "nothing"
+
+    def _speak_fields(self, message: str, now: float) -> dict:
+        """Notice fields for a proactive heartbeat message (sc/speak.py guardrails):
+        the Home Assistant automation speaks it in the default room only when the
+        hours, daily cap and presence allow; otherwise it is a notification only.
+        Without the speak script in KEEP's catalog it never speaks."""
+        speaker = getattr(self.brain, "speaker", None)
+        home = getattr(self.brain, "home", None)
+        catalog = home.catalog if home is not None else None
+        if speaker is None or catalog is None:
+            return {"kind": "heartbeat", "priority": "normal", "speak": False,
+                    "speak_reason": "speaking isn't set up"}
+        from sc.speak import SCRIPT as SPEAK_SCRIPT
+
+        request, refused = speaker.proactive_decision(message, now=now, presence=catalog.anyone_home)
+        if not any(i.id == SPEAK_SCRIPT for i in catalog.of("script")):
+            refused = refused or "speaking isn't set up in Home Assistant yet"
+        if not refused:
+            speaker.record_notice(request, now=now)
+        fields = speaker.notice_fields(request, speak=not refused, reason=refused)
+        fields["kind"] = "heartbeat"
+        return fields
 
     def _notice(self, message: str, now: float, **more) -> None:
         if self.bus is None:

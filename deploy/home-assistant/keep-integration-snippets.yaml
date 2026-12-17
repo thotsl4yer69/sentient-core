@@ -1,0 +1,47 @@
+# Snippets to merge into KEEP's existing automations — NOT standalone automations.
+# KEEP's catalog publisher and "run her commands" automation live in Jack's HA/KEEP
+# config, outside this repo, so Phase 1 ships the exact additions as fragments.
+# See README.md in this folder for the install order.
+
+# ── 1. Catalog publisher ("KEEP Cortana: publish what she can control") ──────
+# The catalog already publishes script.keep_* scripts, so script.keep_cortana_speak
+# appears once the script exists — check it is not excluded by name, and that the
+# six speakers below are published as media_player items (in a room or on a KEEP
+# page) so sc-core can see an unavailable speaker and refuse honestly:
+#   media_player.bathroom, media_player.downstairs, media_player.upstairs,
+#   media_player.jack_s_2nd_echo_pop, media_player.home_theater,
+#   media_player.lounge_party_time
+# Presence (Phase 6, optional now): publish person.jack either as a catalog item
+# or as a top-level presence map. sc-core reads both; without it, presence is
+# "unknown" and proactive speech is gated by hours and the daily cap only.
+# Example catalog payload addition:
+#   "presence": {"jack": "{{ states('person.jack') }}"}
+
+# ── 2. "Run her commands" automation ─────────────────────────────────────────
+# Add this branch alongside the existing entity/action re-checks. It must answer
+# ok on sc/home/result when the announcement is QUEUED, not when it finishes
+# speaking, or sc-core's 4-second voice wait reports a false failure on long
+# sentences. Adapt the variable names to the automation's existing payload
+# parsing (trigger.payload_json below assumes an MQTT trigger on sc/home/cmd).
+#
+# - if:
+#     - condition: template
+#       value_template: >-
+#         {{ trigger.payload_json.entity_id == 'script.keep_cortana_speak'
+#            and trigger.payload_json.action == 'script.keep_cortana_speak' }}
+#   then:
+#     - action: script.keep_cortana_speak
+#       data:
+#         target: "{{ trigger.payload_json.data.target }}"
+#         text: "{{ trigger.payload_json.data.text }}"
+#         speak_via: "{{ trigger.payload_json.data.speak_via | default('alexa') }}"
+#         volume: "{{ trigger.payload_json.data.volume | default(0.5) }}"
+#         room: "{{ trigger.payload_json.data.room | default('') }}"
+#     # then publish the existing ok result for trigger.payload_json.id on
+#     # sc/home/result, exactly as the other branches do.
+
+# ── 3. MQTT bridge (Orin mosquitto, /etc/mosquitto/conf.d/ha-bridge.conf) ────
+# Notices must reach HA. Add to the topic list in runbook section 15:
+#   topic sc/cortana/notice out 1     # her notices (heartbeat, timers, research)
+# The speak command itself needs no new topic: it rides sc/home/cmd and
+# sc/home/result like every other house command.

@@ -212,7 +212,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
         if memory_db is not None and not conversations:
             report.conversations_not_imported = m.execute("SELECT count(*) FROM conversations").fetchone()[0]
         if memory_db is not None and conversations:
-            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, id"):
+            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, rowid"):
                 report.episodic_seen += 1
                 text = str(text or "").strip()
                 if _PROBE.search(text):
@@ -239,7 +239,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
                 report.summaries_not_imported = m.execute("SELECT count(*) FROM summaries").fetchone()[0]
         if explicit_db is not None:
             for key, value, status, ts in e.execute(
-                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, id"):
+                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, rowid"):
                 report.explicit_seen += 1
                 if status != "active" or not key or value is None:
                     report.skipped += 1

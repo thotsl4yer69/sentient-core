@@ -30,6 +30,7 @@ class Capabilities:
     memory: bool = True
     home: bool = False     # KEEP's house through Home Assistant (sc/home.py)
     senses: bool = False   # camera detections and radio (sc/senses.py)
+    speak: bool = False    # speak through house speakers by room (sc/speak.py; script in catalog)
     tools: tuple[str, ...] = ()  # the harness's tools (sc/tools.py) offered right now
 
     def describe(self) -> str:
@@ -40,12 +41,16 @@ class Capabilities:
             can.append("listen and speak through the speakerphone")
         if self.home:
             can.append("control the house through KEEP (its scenes, House Mode, media players and lights)")
+        if self.speak:
+            can.append("speak a message through the house speakers by room when someone asks "
+                       "(for example, tell the lounge dinner's ready)")
         if self.senses:
             can.append("see what the camera has detected and what the radio receiver has picked up "
                        "(summarised below; you can't look at pictures)")
         names = {"clock": "check the date and time exactly", "calc": "do exact arithmetic", "convert": "convert units",
                  "timer": "set timers and reminders", "note": "keep notes", "recall": "search what you've been told",
-                 "lookup": "look things up in an offline library", "later": "work on longer jobs in the background"}
+                 "lookup": "look things up in an offline library", "later": "work on longer jobs in the background",
+                 "speak": "speak a message through a house speaker by room"}
         extra = [names[t] for t in self.tools if t in names]
         if extra:
             can.append("use tools to " + ", ".join(extra) + " (the code runs them before you reply; what they "
@@ -55,6 +60,8 @@ class Capabilities:
             cannot.append("see cameras or sensors (none are connected to you right now)")
         cannot.append("run commands or change settings on computers" if self.home
                       else "run commands, change settings or control devices")
+        if self.home and not self.speak:
+            cannot.append("speak through the house speakers (that isn't set up in Home Assistant yet)")
         cannot.append("browse the internet")
         return (
             "What you can do right now: " + "; ".join(can) + ".\n"
