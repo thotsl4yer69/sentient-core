@@ -24,8 +24,15 @@ import pytest
 from sc.agency import NOTICE_TOPIC, Agency
 from sc.config import Settings, load_settings
 from sc.context import tokens
-from sc.home import (RESULT, Catalog, HomeControl, parse_presence_question,
-                     render_occupancy, render_presence, whos_home_answer)
+from sc.home import (
+    RESULT,
+    Catalog,
+    HomeControl,
+    parse_presence_question,
+    render_occupancy,
+    render_presence,
+    whos_home_answer,
+)
 from sc.persona import Capabilities, build_messages
 from sc.senses import Senses, wants_detail
 from sc.speak import Speaker, choose_room

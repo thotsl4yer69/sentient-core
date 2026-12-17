@@ -155,7 +155,7 @@ def working_on_note(work, person: str, *, owner: str, tz: ZoneInfo, now: float) 
         if d.get("finished") or not mine(d):
             continue
         title = d["title"] + (f" ({d['year']})" if d.get("year") else "")
-        pct = int(round(100 * float(d.get("progress") or 0)))
+        pct = round(100 * float(d.get("progress") or 0))
         lines.append(f"- Downloading {title}: {d['state']}, {pct}% there; "
                      f"you'll announce it in the {d.get('room') or 'lounge'} when it's ready.")
     for c in loops.get("confirms", []):
@@ -199,7 +199,7 @@ _FOLLOW_UP = re.compile(
 )
 _TIMED = re.compile(
     r"\b(?:at \d|in \d|tomorrow|tonight|today|next \w+day|on \w+day|"
-    r"\d+\s*(?:minutes?|mins?|hours?|hrs?|days?)|o'?clock|am\b|pm\b)\b",
+    r"\d+\s*(?:minutes?|mins?|hours?|hrs?|days?|am|pm)|o'?clock|am\b|pm\b)\b",
     re.IGNORECASE,
 )
 

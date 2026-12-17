@@ -10,8 +10,19 @@ import threading
 import pytest
 
 from sc import apps
-from sc.apps import (APPS, AVAIL, CORTANA_STATE, STATE, App, Reporter, check,
-                     derive_cortana, discovery, http_probe, read_loops)
+from sc.apps import (
+    APPS,
+    AVAIL,
+    CORTANA_STATE,
+    STATE,
+    App,
+    Reporter,
+    check,
+    derive_cortana,
+    discovery,
+    http_probe,
+    read_loops,
+)
 
 WEB = App("web", "Web", "mdi:web", 1)
 SVC = App("svc", "Svc", "mdi:cog", unit="x.service")

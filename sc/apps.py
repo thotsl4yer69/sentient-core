@@ -268,7 +268,7 @@ def read_loops(db_path: str = DB_PATH, *, now: float | None = None) -> dict | No
                 loops["downloading"].append({
                     "title": _title(title, year), "kind": kind,
                     "state": _WATCH_WORDS.get(state, "in progress"),
-                    "progress_pct": int(round(100 * float(progress or 0)))})
+                    "progress_pct": round(100 * float(progress or 0))})
             for kind, title, year, state, notified in db.execute(
                     "SELECT kind, title, year, state, notified FROM request_watches "
                     "WHERE notified IS NOT NULL AND notified>=? "

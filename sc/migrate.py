@@ -215,7 +215,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
         if memory_db is not None and not conversations:
             report.conversations_not_imported = m.execute("SELECT count(*) FROM conversations").fetchone()[0]
         if memory_db is not None and conversations:
-            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, id"):
+            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, rowid"):
                 report.episodic_seen += 1
                 text = str(text or "").strip()
                 if _PROBE.search(text):
@@ -228,7 +228,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
                     store.remember(session, who[0], text, now=_when(ts), origin=IMPORT)
                 report.episodic_imported += 1
         if memory_db is not None:
-            for key, value, source, ts in m.execute("SELECT key, value, source, ts FROM facts ORDER BY ts, id"):
+            for key, value, source, ts in m.execute("SELECT key, value, source, ts FROM facts ORDER BY ts, rowid"):
                 report.core_seen += 1
                 if source not in ("explicit", "observed") or not key or value is None or str(value).strip() == "":
                     report.skipped += 1
@@ -242,7 +242,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
                 report.summaries_not_imported = m.execute("SELECT count(*) FROM summaries").fetchone()[0]
         if explicit_db is not None:
             for key, value, status, ts in e.execute(
-                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, id"):
+                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, rowid"):
                 report.explicit_seen += 1
                 if status != "active" or not key or value is None:
                     report.skipped += 1
