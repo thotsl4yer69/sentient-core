@@ -1,4 +1,4 @@
-# Home Assistant side of Cortana (Phases 1, 3, 4 and 6)
+# Home Assistant side of Cortana (Phases 1, 3, 4, 6 and 8)
 
 Paste-ready YAML for "speak through any speaker" (Phase 1), the generic
 task registry's first new tasks (Phase 3: shopping-list add, bins reminder,
@@ -8,7 +8,8 @@ the full presence/occupancy catalog contract). The Orin side is
 `sc/speak.py` / `sc/tasks.py` / `sc/agency.py` / `sc/home.py` / `sc/senses.py`
 (runbook `deploy/v3/README.md` sections 23, 25, 26 and 27); this
 folder is the Home Assistant side Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere
-(the "Ask KEEP" label on the Home view is a dashboard change, Phase 8).
+(Phase 8, `dashboard/` in this folder: the "Ask KEEP" label is retired
+there, along with the attention strip and the one Cortana state card).
 
 ## Install order
 
@@ -203,3 +204,35 @@ occupancy routing.
    last-known and the heartbeat won't act or route on it; ask "what does
    the camera see?" for full senses detail, and check an ordinary turn's
    prompt carries one quiet senses line (sc-core log prompt tokens).
+
+## Phase 8 install (dashboard surfacing: one Cortana state, Ask Cortana)
+
+Orin side is `sc/apps.py` (runbook section 29); the YAML lives in
+`dashboard/` in this folder. KEEP's dashboards and generator stay
+outside this repo — every fragment goes into the generator **inputs**,
+then regenerate; never paste into generated build output.
+
+1. Deploy the updated `sc/apps.py`, restart sc-apps, and confirm
+   `sensor.cortana_status` (ready/degraded/down + current task, open
+   loops, downloading titles) appears in HA. No new MQTT bridge topic:
+   `sc/state/#` already carries it (verify live). sc-apps needs read
+   access to `/var/lib/sc/sc.db`; `SC_CORTANA_HEALTH_URL` / `SC_DB_PATH`
+   override the defaults if `sc.toml` moved them.
+2. Install `dashboard/template-sensors.yaml` as an HA package after
+   pointing its fire and phone-battery placeholders at the real
+   entities (the ones behind the Today fire banner and Jack's phone).
+3. Put `dashboard/home-cards.yaml` (Ask Cortana button replacing
+   "Ask KEEP", attention strip, Tapline last-tap card),
+   `dashboard/movies-cards.yaml` (Downloading / Recently added) and
+   `dashboard/system-cards.yaml` (the one Cortana state card, replacing
+   the brain/model probe tiles and HTTP-code text) into the KEEP
+   generator inputs for Home / Movies / System; apply the labelled
+   nav, collapsed empty rooms and rename guidance in
+   `dashboard/keep-generator-inputs.yaml`. Regenerate.
+4. Tapline is card-only: verify live `sensor.tapline_last_tap` and its
+   result attribute; no Tapline changes.
+5. Verify live per `dashboard/README.md`: stop sc-core and the sensor
+   says down in plain words; a voice-requested film shows as
+   downloading then recently added; fire-ban and phone-low appear on
+   Home's attention strip; no household screen says KEEP or shows an
+   HTTP code.

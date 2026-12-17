@@ -31,6 +31,21 @@ every service's settings.
 - `tests/sc`, `tests/unit`, `tests/airi`: the test suites CI runs
 - `campaign/`: the rebuild's target, register and log
 
+## Dashboard (Phase 8)
+
+One truthful Cortana state for Home Assistant: sc-apps publishes
+`sensor.cortana_status` (ready / degraded / down, with her current task,
+open-loop count and downloading titles) on MQTT `sc/state/cortana`,
+derived in `sc/apps.py` from the app probes, sc-core health and her task
+tables — so the dashboard shows one Cortana line instead of contradictory
+probes, in plain words with no HTTP codes. Paste-ready HA YAML (Home
+attention strip, Movies downloading/recently added, System Cortana card,
+Tapline last-tap card, Ask Cortana naming, labelled nav, collapsed empty
+rooms) lives in `deploy/home-assistant/dashboard/`; it goes into the KEEP
+dashboard generator's inputs, never into generated build output. Install
+and verify-live steps: `deploy/home-assistant/dashboard/README.md` and
+runbook section 29.
+
 ## Develop
 
 ```sh

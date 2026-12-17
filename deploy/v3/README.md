@@ -1092,3 +1092,55 @@ the working-on answer, and that "remind me about the bins at 6pm" still
 sets a ringing timer instead; correct a heartbeat action and check the next
 morning's lesson cites the action id; watch a tight voice prompt trim the
 earlier-today block first (`prompt trimmed` in the turn log).
+
+## 29. Dashboard surfacing: one Cortana state (`sc-apps`, Phase 8)
+
+The house can see what she is doing. sc-apps now publishes ONE truthful
+Cortana sensor, `sensor.cortana_status` (ready / degraded / down),
+retained on MQTT `sc/state/cortana`, beside the per-app sensors. It
+lives in sc-apps, not sc-core, on purpose: sc-apps is independent of the
+brain, so it can still say "down" when sc-core cannot speak for itself.
+Derivation is one function (`sc/apps.py:derive_cortana`) over the app
+probes, sc-core's `/healthz` (model + memory health, active turn) and a
+read-only look at her task tables (download watches, open loops,
+pending confirmations, next timer) — so no dashboard probe can
+contradict another, and the Orin view's brain/model tiles and
+"16 of 17 up" roll-up stop being Cortana's state. Rules: not running
+and not answering health is **down**; running but not answering, model
+not answering, memory problem, or task tables unreadable is
+**degraded** with a plain reason; health answering ok is **ready** even
+if a unit probe disagrees (started by hand, model served elsewhere) —
+health is the stronger evidence she works. A failed download is a task
+outcome she already notices about, never "degraded". Attributes carry
+`current_task` (active turn first, then downloading title + progress,
+then waiting confirmation / open loops), `open_loops`, `downloading`,
+`recently_added` (ready, last 7 days), `ready_recent` (last day),
+`model` (named once) and `updated`. All published wording is plain
+household language: app `detail`/`state` attributes are now Running /
+Not answering / Stopped / Off on purpose, with no HTTP codes anywhere
+in either payload.
+
+**Setup (Jack, once).** Deploy the updated `sc/apps.py` and restart
+sc-apps. Defaults read health at `http://127.0.0.1:8770/healthz` and
+task tables at `/var/lib/sc/sc.db`; set `SC_CORTANA_HEALTH_URL` /
+`SC_DB_PATH` in the sc-apps unit environment if `sc.toml` moved them.
+sc-apps needs read access to the database file (check the unit's user).
+No new MQTT bridge topic: `sc/state/#` and `homeassistant/+/sc_orin/#`
+already cross. HA side — template sensors, Home attention strip
+(fire ban, download ready, phone low), Movies downloading/recently
+added, System Cortana card, Tapline last-tap card, Ask Cortana rename,
+labelled nav, collapsed empty rooms — is paste-ready YAML in
+`deploy/home-assistant/dashboard/`, for the KEEP generator **inputs**
+(KEEP and its dashboards live outside this repo; never paste into
+generated build output).
+
+**Verify live:** `sensor.cortana_status` appears and matches "what are
+you working on?"; stop sc-core and it says down within one poll
+(~30 s), stop only the model and it says degraded in plain words; a
+voice-requested film appears in Movies as downloading, then recently
+added, and on Home's attention strip for a day; the fire and
+phone-battery placeholder entities in `template-sensors.yaml` point at
+the real Today-banner and phone entities; `sensor.tapline_last_tap`
+exists with the result attribute the card reads; the KEEP generator
+inputs location is confirmed and HA serves regenerated output; no
+household screen says KEEP, ATHENA or Orin, or shows an HTTP code.
