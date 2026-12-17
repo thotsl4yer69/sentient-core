@@ -22,10 +22,12 @@ Guardrails live here, in code, before anything is sent:
   speech (her own notices). A message a person just dictated is auto-tier and speaks
   when asked; timers and genuine alerts (``priority="high"``) are exempt from the
   hours and the cap.
-* presence may not exist yet (Phase 6): unknown presence allows proactive speech
-  inside the hours and cap, known-away blocks it and the caller falls back to a
-  notification. Presence is read from the catalog when KEEP publishes it
-  (``person.*`` items or a top-level ``presence`` map), never guessed.
+* presence comes from the catalog when KEEP publishes it (``person.*`` items
+  or a top-level ``presence`` map, Phase 6), never guessed: unknown presence
+  allows proactive speech inside the hours and cap, known-away blocks it and
+  the caller falls back to a notification. Known room occupancy routes her
+  own notices to an occupied room (``choose_room``); a room a person named
+  is never rerouted.
 * a per-room volume cap, a maximum length (refused, never silently truncated) and a
   per-room rate limit so a looping job can't chant at the house.
 """
@@ -89,6 +91,29 @@ def room_for(text: str) -> str:
 
 def entity_for(room: str) -> str:
     return ENTITY_BY_ROOM.get(room_for(room) or room, "")
+
+
+# Where her own notices prefer to land when occupancy offers a choice:
+# shared rooms first, private rooms last.
+_ROOM_PREFERENCE = ("lounge", "home theatre", "upstairs", "echo pop", "bedroom", "bathroom")
+
+
+def choose_room(preferred: str, occupied_rooms) -> tuple[str, str]:
+    """(room, why) for a proactive notice: the preferred/default room when it
+    is occupied or occupancy is unknown, else an occupied room. Occupancy
+    keys that don't name a speak room are ignored — routing only ever lands
+    on a speaker she has. ``why`` is recorded on the notice, not spoken."""
+    preferred = room_for(preferred) or preferred or "lounge"
+    occupied = {room_for(str(r)) for r in occupied_rooms or ()}
+    occupied.discard("")
+    if not occupied:
+        return preferred, "occupancy unknown; default room"
+    if preferred in occupied:
+        return preferred, f"{preferred} is occupied"
+    for room in _ROOM_PREFERENCE:
+        if room in occupied:
+            return room, f"{room} is occupied ({preferred} is clear)"
+    return preferred, "occupancy unknown; default room"
 
 
 # ── parsing ──────────────────────────────────────────────────────────────

@@ -69,16 +69,28 @@ memory_min_score = 0.35
 # heartbeat_act_hours = "08:00-23:30"      # acting may run to 23:30; speech still stops 22:00
 # heartbeat_actions = ["pause:media_player.mami_minutes_tv", "light_off:light.lounge_lamp"]
 
-# House, senses and media (README sections 15 and 19). All off by default; the MQTT
-# bus to Home Assistant is only created when home_control or senses is on. The MQTT
-# password is never in this file: SC_MQTT_PASSWORD from /etc/sc/mqtt.env.
-# home_control = true              # KEEP's house through Home Assistant (sc/home.py)
-# senses = true                    # camera detections and radio in her context (sc/senses.py)
-# media_tools = true               # Spotify/TV apps through KEEP, Jellyfin, DLNA (sc/media.py)
+# House, senses and media (README sections 15, 19 and 27). All three are OFF by
+# default in code and stay that way: flipping a live house's behaviour is a
+# deliberate edit here, never a silent default change. The recommended values
+# for Jack's house are true/true/true — the screenshots show house/media
+# working, presence/speak/heartbeat all ride the catalog, and senses now cost
+# one quiet prompt line on ordinary turns (full detail only on a recent
+# detection or when asked, section 27). The MQTT bus to Home Assistant is only
+# created when home_control or senses is on. The MQTT password is never in
+# this file: SC_MQTT_PASSWORD from /etc/sc/mqtt.env.
+# home_control = true              # RECOMMENDED. KEEP's house + presence/occupancy catalog (sc/home.py)
+# senses = true                    # RECOMMENDED. Camera detections and radio, compacted (sc/senses.py)
+# media_tools = true               # RECOMMENDED. Spotify/TV apps through KEEP, Jellyfin, DLNA (sc/media.py)
 # jellyfin_url = "http://192.168.1.168:8096"   # as the TVs reach it; key in jellyfin_key_path
 # jellyfin_key_path = "/etc/sc/jellyfin.key"
 # dlna_renderer = "samsung"
 # media_router = true              # let the model pick a media tool when the rules don't
+# Presence (section 27): KEEP publishes person.jack (+ household) and, only if
+# sensors exist, room occupancy in the catalog (deploy/home-assistant/).
+# Presence is household data: owner + task_household see it in conversation,
+# guests don't. No switch — unpublished presence is honestly unknown.
+# presence_debounce_s = 120        # younger change = "just arrived/left" wording (flap guard)
+# presence_stale_s = 300           # older catalog = last-known wording; speech treats it as unknown
 
 # Speak through any speaker (README section 23, sc/speak.py). Needs home_control and
 # script.keep_cortana_speak in Home Assistant (deploy/home-assistant/); without the

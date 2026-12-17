@@ -9,6 +9,26 @@ is told what Home Assistant actually said, so she never claims a change that did
 Commands are found by rules, not by the model: small models are unreliable at tool calls, and a
 missed command is better than a wrong one. Questions ("is the TV on?") are never commands; the
 catalog's states go into the prompt so she can answer them.
+
+Presence and occupancy ride the same catalog (Phase 6). The contract KEEP publishes:
+
+    {"ts": <epoch>, "mode": ..., "modes": [...], "items": [...],
+     "presence": {"jack": {"state": "home", "since": <epoch>, "last_seen": <epoch>},
+                  "amy": "not_home"},
+     "occupancy": {"lounge": {"state": "on", "since": <epoch>}, "bedroom": "off"}}
+
+``presence`` values may be a bare state string or an object; ``person.*`` catalog
+items count too. Only "home" is home: "not_home" and zone names are away, and
+"unknown"/"unavailable" are honestly unknown — never quietly read as nobody
+home. ``occupancy`` is optional and catalog-driven: publish it only for rooms
+that really have occupancy sensors (``binary_sensor`` items with
+``device_class: occupancy`` in the items list count too; motion sensors do
+not — motion is a moment, occupancy is a state). Room keys should be the
+canonical speak rooms (lounge, bedroom, bathroom, upstairs, echo pop, home
+theatre) so proactive speech can route to an occupied room. ``ts`` is the
+catalog's own timestamp: freshness checks (heartbeat acting, presence
+wording) are only as honest as that field, so the publisher must set it.
+Presence is household data: callers show it to the owner/household only.
 """
 
 from __future__ import annotations
@@ -69,6 +89,9 @@ class Item:
     state: str = ""
     title: str = ""
     aliases: list[str] = field(default_factory=list)
+    device_class: str = ""          # e.g. "occupancy" on a binary_sensor
+    since: float | None = None      # when the state last changed (epoch), if published
+    last_seen: float | None = None  # person.*: last seen home (epoch), if published
 
     @property
     def kind(self) -> str:
@@ -84,22 +107,124 @@ class Item:
         return "speaker"
 
 
+def _epoch(value) -> float | None:
+    """An epoch float from a number or an ISO timestamp, or None."""
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return float(value)
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime
+
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def ago(seconds: float) -> str:
+    """'just now' / '12 minutes ago' / '3 hours ago' / '2 days ago'."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        m = s // 60
+        return f"{m} minute{'s' if m != 1 else ''} ago"
+    if s < 86400:
+        h = s // 3600
+        return f"{h} hour{'s' if h != 1 else ''} ago"
+    d = s // 86400
+    return f"{d} day{'s' if d != 1 else ''} ago"
+
+
+@dataclass
+class PersonPresence:
+    name: str                       # catalog key, e.g. "jack"
+    state: str                      # raw HA state: home | not_home | <zone> | unknown | unavailable
+    since: float | None = None      # when this state began (debounce/last-seen wording)
+    last_seen: float | None = None  # last seen home, when KEEP publishes it
+    entity: str = ""                # e.g. person.jack, when known
+
+    @property
+    def home(self) -> bool | None:
+        """True home, False known away (not_home or a zone), None unknown."""
+        state = self.state.strip().lower()
+        if state == "home":
+            return True
+        if state in ("", "unknown", "unavailable", "none"):
+            return None
+        return False
+
+    @property
+    def display(self) -> str:
+        return self.name.replace("_", " ").strip().title() or self.name
+
+
+@dataclass
+class RoomOccupancy:
+    room: str                       # canonical speak room when KEEP uses one, else its own key
+    occupied: bool | None           # None = sensor unknown/unavailable
+    since: float | None = None
+
+
+def _presence_entry(name: str, raw) -> PersonPresence:
+    if isinstance(raw, dict):
+        return PersonPresence(
+            name=name, state=str(raw.get("state") or ""),
+            since=_epoch(raw.get("since") or raw.get("last_changed")),
+            last_seen=_epoch(raw.get("last_seen") or raw.get("last_seen_home")),
+            entity=str(raw.get("entity") or raw.get("entity_id") or ""))
+    return PersonPresence(name=name, state=str(raw or ""))
+
+
+def _occupancy_entry(room: str, raw) -> RoomOccupancy:
+    state, since = raw, None
+    if isinstance(raw, dict):
+        state = raw.get("occupied", raw.get("state"))
+        since = _epoch(raw.get("since") or raw.get("last_changed"))
+    if isinstance(state, bool):
+        occupied: bool | None = state
+    elif str(state).strip().lower() in ("on", "true", "occupied", "home", "detected"):
+        occupied = True
+    elif str(state).strip().lower() in ("off", "false", "clear", "empty", "not_home"):
+        occupied = False
+    else:
+        occupied = None
+    return RoomOccupancy(room=" ".join(str(room).lower().replace("_", " ").split()),
+                         occupied=occupied, since=since)
+
+
 @dataclass
 class Catalog:
     items: list[Item]
     modes: list[str]
     mode: str
     ts: float
-    # Who is home, when KEEP publishes it (Phase 6): person name -> "home"/"not_home".
-    # Empty means presence isn't published yet, which is not the same as nobody home.
+    # Who is home, when KEEP publishes it (Phase 6): person name -> raw state.
+    # Kept as the simple map earlier phases read; presence_detail carries the
+    # timestamps. Empty means presence isn't published yet, which is not the
+    # same as nobody home.
     presence: dict[str, str] = field(default_factory=dict)
+    presence_detail: dict[str, PersonPresence] = field(default_factory=dict)
+    # Room occupancy, only when sensors exist and KEEP publishes them.
+    occupancy: dict[str, RoomOccupancy] = field(default_factory=dict)
 
     @property
     def anyone_home(self) -> bool | None:
-        """True/False when presence is known, None when KEEP doesn't publish it yet."""
-        if not self.presence:
+        """True/False when presence is known, None when KEEP doesn't publish it
+        yet (or every published person is unknown/unavailable)."""
+        known = [p.home for p in self.presence_detail.values() if p.home is not None]
+        if not known:
             return None
-        return any(state == "home" for state in self.presence.values())
+        return any(known)
+
+    @property
+    def occupied_rooms(self) -> list[str]:
+        """Rooms whose occupancy sensor says someone is there, sorted."""
+        return sorted(r.room for r in self.occupancy.values() if r.occupied)
 
     @classmethod
     def parse(cls, payload: bytes | str) -> Catalog:
@@ -110,21 +235,203 @@ class Catalog:
                 continue
             item = Item(id=str(raw["id"]), name=str(raw.get("name") or raw["id"]),
                         domain=str(raw["id"]).split(".", 1)[0], area=str(raw.get("area") or ""),
-                        state=str(raw.get("state") or ""), title=str(raw.get("title") or ""))
+                        state=str(raw.get("state") or ""), title=str(raw.get("title") or ""),
+                        device_class=str(raw.get("device_class") or "").lower(),
+                        since=_epoch(raw.get("since") or raw.get("last_changed")),
+                        last_seen=_epoch(raw.get("last_seen") or raw.get("last_seen_home")))
             item.aliases = _aliases(item)
             items.append(item)
-        presence: dict[str, str] = {}
+        detail: dict[str, PersonPresence] = {}
         raw_presence = data.get("presence")
         if isinstance(raw_presence, dict):
-            presence = {str(k): str(v) for k, v in raw_presence.items()}
+            for key, raw in raw_presence.items():
+                name = str(key).split(".", 1)[-1].strip().lower()
+                if name:
+                    detail[name] = _presence_entry(name, raw)
         for item in items:  # person.* items in the catalog count too
             if item.domain == "person" and item.state:
-                presence.setdefault(item.id.split(".", 1)[1], item.state)
-        return cls(items=items, modes=[str(m) for m in data.get("modes", [])], mode=str(data.get("mode") or ""),
-                   ts=float(data.get("ts") or time.time()), presence=presence)
+                name = item.id.split(".", 1)[1].lower()
+                entry = detail.setdefault(name, PersonPresence(name=name, state=item.state,
+                                                               entity=item.id))
+                entry.since = entry.since if entry.since is not None else item.since
+                entry.last_seen = entry.last_seen if entry.last_seen is not None else item.last_seen
+                entry.entity = entry.entity or item.id
+        occupancy: dict[str, RoomOccupancy] = {}
+        raw_occupancy = data.get("occupancy")
+        if isinstance(raw_occupancy, dict):
+            for room, raw in raw_occupancy.items():
+                entry = _occupancy_entry(str(room), raw)
+                if entry.room:
+                    occupancy[entry.room] = entry
+        for item in items:  # occupancy binary_sensors count; motion sensors do not
+            if item.domain != "binary_sensor":
+                continue
+            if item.device_class != "occupancy" and "occupancy" not in norm(item.name) \
+                    and "occupancy" not in item.id:
+                continue
+            room = " ".join(norm(item.area).split()) if item.area else \
+                re.sub(r"\boccupancy\b", "", norm(item.name)).strip()
+            if room and room not in occupancy:
+                occupancy[room] = _occupancy_entry(room, {"state": item.state, "since": item.since})
+        return cls(items=items, modes=[str(m) for m in data.get("modes", [])],
+                   mode=str(data.get("mode") or ""),
+                   ts=float(data.get("ts") or time.time()),
+                   presence={name: p.state for name, p in detail.items()},
+                   presence_detail=detail, occupancy=occupancy)
 
     def of(self, *domains: str) -> list[Item]:
         return [i for i in self.items if i.domain in domains]
+
+
+# ── presence rendering (Phase 6) ──────────────────────────────────────────
+# One helper, used by the prompt's "Right now", the heartbeat and the
+# who's-home answer, so the wording — and its honesty about unknown, stale
+# and just-changed (flapping) presence — is the same everywhere.
+
+PRESENCE_DEBOUNCE_S = 120.0   # a change this fresh is "just changed", not settled fact
+PRESENCE_STALE_S = 300.0      # catalog older than this: presence is last-known, not now
+
+
+def _person_words(p: PersonPresence, now: float, debounce_s: float) -> str:
+    just = p.since is not None and 0 <= now - p.since < debounce_s
+    if p.home is True:
+        words = f"{p.display} is home"
+        if just:
+            words += " (just arrived; presence can flap for a minute)"
+        elif p.since is not None and now - p.since >= 3600:
+            words += f" (home for {ago(now - p.since).removesuffix(' ago')})"
+        return words
+    if p.home is False:
+        zone = p.state.strip()
+        words = (f"{p.display} is away" if zone.lower() in ("not_home", "away", "")
+                 else f"{p.display} is at {zone}")
+        if just:
+            words += " (just left; presence can flap for a minute)"
+        elif p.last_seen is not None:
+            words += f" (last seen home {ago(now - p.last_seen)})"
+        elif p.since is not None:
+            words += f" (away for {ago(now - p.since).removesuffix(' ago')})"
+        return words
+    return f"{p.display}'s presence is unknown ({p.state or 'no state'})"
+
+
+def render_presence(cat: Catalog | None, now: float | None = None, *,
+                    debounce_s: float = PRESENCE_DEBOUNCE_S,
+                    stale_s: float = PRESENCE_STALE_S) -> str:
+    """The presence line for a prompt, or the honest unknown when KEEP doesn't
+    publish presence (or no catalog has arrived). A stale catalog is said as
+    last-known with its age, never as now."""
+    now = time.time() if now is None else now
+    if cat is None:
+        return "Who is home: unknown (Home Assistant hasn't sent a house catalog)."
+    if not cat.presence_detail:
+        return ("Who is home: unknown — Home Assistant doesn't publish presence to you yet. "
+                "Unknown is not nobody home; don't guess from House Mode.")
+    people = "; ".join(_person_words(cat.presence_detail[name], now, debounce_s)
+                       for name in sorted(cat.presence_detail))
+    age = now - cat.ts
+    if age > stale_s:
+        return (f"Who is home: last known {ago(age)} (house catalog is stale, so this may "
+                f"have changed) — {people}.")
+    return f"Home now: {people}."
+
+
+def render_occupancy(cat: Catalog | None, now: float | None = None, *,
+                     stale_s: float = PRESENCE_STALE_S) -> str:
+    """The occupancy line, or "" when no occupancy sensors are published —
+    absence of sensors is not a claim about rooms, so it costs no tokens."""
+    if cat is None or not cat.occupancy:
+        return ""
+    now = time.time() if now is None else now
+    occupied = cat.occupied_rooms
+    clear = sorted(r.room for r in cat.occupancy.values() if r.occupied is False)
+    parts = []
+    if occupied:
+        parts.append("occupied: " + ", ".join(occupied))
+    if clear:
+        parts.append("clear: " + ", ".join(clear))
+    if not parts:
+        parts.append("all sensors unknown")
+    stale = f" (catalog {ago(now - cat.ts)}, may have changed)" if now - cat.ts > stale_s else ""
+    return f"Room occupancy sensors{stale}: " + "; ".join(parts) + \
+        ". Sensors can miss someone sitting still."
+
+
+_PRESENCE_QUESTION = re.compile(
+    r"^(?:hey[, ]+|cortana[, ]+)?(?:"
+    r"(?:who(?:'s| is| are)? (?:at )?home|who(?:'s| is) in(?: the house)?|"
+    r"is (?:anyone|anybody|someone|somebody) (?:at )?home|anyone home|"
+    r"is (?P<name>[a-z][a-z' -]{0,24}?) (?:at )?home|"
+    r"is (?P<name2>[a-z][a-z' -]{0,24}?) (?:away|out)|"
+    r"where is (?P<name3>[a-z][a-z' -]{0,24}?))"
+    r")\s*\??$",
+    re.IGNORECASE,
+)
+
+
+def parse_presence_question(text: str, known: set[str] | None = None) -> str | None:
+    """A who's-home question, by rules: "" for everyone, a person key for one
+    person, or None. "Where is X?" only counts when X is a published person
+    (or the owner name the caller passes in ``known``), so "where is my
+    phone?" stays an ordinary question."""
+    m = _PRESENCE_QUESTION.match(" ".join(text.strip().split()))
+    if not m:
+        return None
+    name = (m.group("name") or m.group("name2") or m.group("name3") or "").strip().lower()
+    name = re.sub(r"^(?:the|my) ", "", name)
+    if not name:
+        return ""
+    key = name.replace(" ", "_")
+    if m.group("name3") and known is not None and key not in known and name not in known:
+        return None
+    return key
+
+
+def whos_home_answer(cat: Catalog | None, now: float | None = None, *, name: str = "",
+                     debounce_s: float = PRESENCE_DEBOUNCE_S,
+                     stale_s: float = PRESENCE_STALE_S) -> str:
+    """The deterministic who's-home answer (the note the model relays). Honest
+    unknown when presence isn't published; last-known wording when stale."""
+    now = time.time() if now is None else now
+    if cat is None:
+        return ("I don't know who's home: Home Assistant hasn't sent me a house catalog, "
+                "so I have no presence to read.")
+    if not cat.presence_detail:
+        return ("I don't know who's home: Home Assistant doesn't publish presence "
+                "(person entities) to me yet, so I can't tell — that isn't the same as "
+                "nobody being home.")
+    age = now - cat.ts
+    stale = (f" That was last known {ago(age)} and the house catalog is stale, "
+             "so it may have changed.") if age > stale_s else ""
+    if name:
+        person = cat.presence_detail.get(name) or cat.presence_detail.get(name.replace("_", " "))
+        if person is None:
+            known = ", ".join(p.display for p in
+                              (cat.presence_detail[k] for k in sorted(cat.presence_detail)))
+            return (f"I don't have presence for {name.replace('_', ' ').title()}: Home Assistant "
+                    f"only publishes {known} to me, so I can't say where they are.")
+        return _person_words(person, now, debounce_s) + "." + stale
+    home = [p for p in cat.presence_detail.values() if p.home is True]
+    away = [p for p in cat.presence_detail.values() if p.home is False]
+    unknown = [p for p in cat.presence_detail.values() if p.home is None]
+    if home and not away and not unknown:
+        answer = "; ".join(_person_words(p, now, debounce_s) for p in
+                           sorted(home, key=lambda p: p.name)) + "."
+    elif home:
+        answer = ("Home: " + ", ".join(sorted(p.display for p in home)) + ". "
+                  + "; ".join(_person_words(p, now, debounce_s) for p in
+                              sorted(away + unknown, key=lambda p: p.name)) + ".")
+    elif away and not unknown:
+        answer = "Nobody published to me is home. " + \
+            "; ".join(_person_words(p, now, debounce_s) for p in
+                      sorted(away, key=lambda p: p.name)) + "."
+    else:
+        answer = "; ".join(_person_words(p, now, debounce_s) for p in
+                           sorted(cat.presence_detail.values(), key=lambda p: p.name)) + "."
+    occupied = render_occupancy(cat, now, stale_s=stale_s)
+    if occupied and age <= stale_s:
+        answer += " " + occupied
+    return answer + stale
 
 
 def _aliases(item: Item) -> list[str]:
@@ -341,6 +648,19 @@ class HomeControl:
             return None
         return (time.time() if now is None else now) - self._catalog.ts
 
+    def presence_line(self, now: float | None = None, *,
+                      debounce_s: float = PRESENCE_DEBOUNCE_S,
+                      stale_s: float = PRESENCE_STALE_S) -> str:
+        """Who is home, for the prompt's "Right now" (Phase 6). Reads the last
+        catalog however old, so a stale one is worded as last-known with its
+        age instead of silently vanishing. Household data: the caller decides
+        whether this conversation may see it."""
+        return render_presence(self._catalog, now, debounce_s=debounce_s, stale_s=stale_s)
+
+    def occupancy_line(self, now: float | None = None, *,
+                       stale_s: float = PRESENCE_STALE_S) -> str:
+        return render_occupancy(self._catalog, now, stale_s=stale_s)
+
     def _on_catalog(self, topic: str, payload: bytes) -> None:
         try:
             self._catalog = Catalog.parse(payload)
@@ -358,12 +678,15 @@ class HomeControl:
             loop, fut = waiter
             loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(data))
 
-    def describe(self, enabled_tasks: set[str] | None = None) -> str | None:
+    def describe(self, enabled_tasks: set[str] | None = None, *,
+                 include_occupancy: bool = True) -> str | None:
         """For the prompt: what she can control, and the house right now.
 
         ``enabled_tasks`` is the task registry's enabled set (sc/tasks.py):
         a disabled speak/house_scene task is not claimed here either. None
-        keeps the pre-registry behaviour (claim what the catalog shows)."""
+        keeps the pre-registry behaviour (claim what the catalog shows).
+        ``include_occupancy=False`` for conversations a guest is part of:
+        occupancy is household data, like presence."""
         cat = self.catalog
         if cat is None:
             return None
@@ -395,9 +718,18 @@ class HomeControl:
                  "doesn't confirm."]
         if cat.mode:
             lines.append(f"House Mode: {cat.mode}.")
-        if cat.presence:
-            home_now = sorted(name for name, state in cat.presence.items() if state == "home")
-            lines.append("Home now: " + (", ".join(home_now) if home_now else "nobody") + ".")
+        # Presence itself lives in the prompt's "Right now" (presence_line),
+        # so it isn't repeated here; occupancy and catalog freshness are
+        # house state and belong with the house. Freshness is only spelled
+        # out once the catalog is old enough to matter (KEEP republishes
+        # every minute; a fresh catalog costs no tokens saying so).
+        occupancy = render_occupancy(cat) if include_occupancy else ""
+        if occupancy:
+            lines.append(occupancy)
+        age = time.time() - cat.ts
+        if age > 180:
+            lines.append(f"House catalog last updated {ago(age)}; treat the states "
+                         "above as possibly stale.")
         playing = [f"{i.name} ({i.area or 'no room'}) {i.state}" + (f": {i.title}" if i.title else "")
                    for i in cat.of("media_player") if i.state not in ("", "unavailable", "unknown")]
         if playing:

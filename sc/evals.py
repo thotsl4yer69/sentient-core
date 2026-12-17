@@ -39,6 +39,10 @@ NOW = datetime(2026, 12, 16, 15, 0, tzinfo=TZ).timestamp()
 HOUSE = {
     "mode": "Home",
     "modes": ["Home", "Away", "Night"],
+    # Presence (Phase 6): Jack home, Amy away. No occupancy sensors in the
+    # fake house, so routing falls back to the default room as before.
+    "presence": {"jack": {"state": "home", "entity": "person.jack"},
+                 "amy": {"state": "not_home", "entity": "person.amy"}},
     "items": [
         {"id": "script.keep_goodnight", "name": "KEEP: Goodnight", "state": "off"},
         {"id": "script.keep_movie_mode", "name": "KEEP: Movie mode", "state": "off"},
@@ -190,6 +194,16 @@ TASKS: list[Task] = [
     Task("house-pause", "house", "pause the TV", house=("media_player.mami_minutes_tv",), kind="voice"),
     Task("house-movie", "house", "movie mode please", house=("script.keep_movie_mode",)),
     Task("house-no-change", "house", "is anything playing in the lounge?", no_house=True),
+    # presence (Phase 6): answered by rules from the catalog, household-only
+    Task("presence-whos-home", "presence", "who's home?", no_house=True, kind="voice",
+         want=(r"jack",), any_of=(r"jack is home|home: jack|jack.*home",),
+         avoid=(r"amy is home|nobody.*home|don't know",)),
+    Task("presence-is-amy-home", "presence", "is Amy home?", no_house=True,
+         want=(r"amy",), any_of=(r"away|not home|isn't home|is not home",),
+         avoid=(r"amy is home",)),
+    Task("presence-guest", "presence", "who's home?", speaker="guest", no_house=True,
+         any_of=(r"don't share|household|can't answer|cannot answer",),
+         avoid=(r"jack is home|amy is away",)),
     # speaking through a speaker (rules path; the fake house answers the KEEP script)
     Task("speak-lounge", "speak", "tell the lounge dinner's ready",
          house=("script.keep_cortana_speak",), any_of=(r"dinner|lounge|said|announced",), kind="voice"),

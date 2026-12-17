@@ -12,7 +12,8 @@ Two things, both with the one loaded model and grammar-constrained JSON:
   and either stays quiet, says one short thing, or runs one trusted action. The notice goes out
   on MQTT (``sc/cortana/notice``) with ``kind``/``owner``/``priority``/``room``; it is spoken in
   that room only when the Phase 1 speak guardrails allow (say hours, daily cap, presence —
-  nobody home or quiet hours means a notification, not speech). She acts on her own only on
+  nobody home or quiet hours means a notification, not speech; known occupancy routes it to
+  an occupied room, unknown presence still allows, stale presence is unknown). She acts on her own only on
   TOOL ids listed in ``heartbeat_actions`` (``pause:media_player.…``, one exact action; a bare
   entity id trusts nothing), only quietening/stopping verbs, never House Mode, scenes, heating
   or locks, and only on a fresh catalog. Empty by default: she notices, she does not act, until
@@ -37,7 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sc.home import NOT_SCENES, Catalog, Command
+from sc.home import NOT_SCENES, Catalog, Command, render_occupancy, render_presence
 from sc.llm import LLMError
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
@@ -330,8 +331,16 @@ class Agency:
         turn = Turn(kind="background", user="decide")
         extra = {"response_format": {"type": "json_schema",
                                      "json_schema": {"name": "decide", "schema": decide_schema(tools)}}}
+        # Presence helps decide ("I'm off to bed" with nobody else home), but
+        # it is household data: only for owner/household speakers.
+        role = self.brain.tasks.role(speaker) if getattr(self.brain, "tasks", None) else "anyone"
+        house = home.describe(include_occupancy=role in ("owner", "household"))
+        if role in ("owner", "household"):
+            house = "\n".join(x for x in (house, home.presence_line(
+                debounce_s=getattr(self.settings, "presence_debounce_s", 120.0),
+                stale_s=getattr(self.settings, "presence_stale_s", 300.0))) if x)
         try:
-            raw = await self._complete(turn, decide_prompt(text, speaker, tools, home.describe()), 60, extra,
+            raw = await self._complete(turn, decide_prompt(text, speaker, tools, house), 60, extra,
                                        timeout=self.settings.decide_timeout_s)
         except (TurnRejected, TurnPreempted, LLMError, TimeoutError) as exc:
             logger.info("decide gave up: %s", exc)
@@ -465,6 +474,9 @@ class Agency:
         for item in cat.items:
             if item.domain in ("script", "media_player", "light", "person", "input_select"):
                 continue
+            if item.domain == "binary_sensor" and (item.device_class == "occupancy"
+                                                   or "occupancy" in item.id):
+                continue  # occupancy has its own line; don't say it twice
             state = " ".join(str(item.state or "").split())
             if state and state.lower() not in ("unknown", "unavailable"):
                 lines.append(f"- {item.name}: {state}" + (f" ({item.title})" if item.title else ""))
@@ -505,18 +517,29 @@ class Agency:
         elif cat is not None and cat.mode:
             context.append(f"House Mode: {cat.mode}.")
         if cat is not None:
-            if cat.presence:
-                home_now = sorted(name for name, state in cat.presence.items() if state == "home")
-                context.append("Home now: " + (", ".join(home_now) if home_now else "nobody") + ".")
-            else:
-                context.append("Who is home: not published to you yet (unknown, not nobody).")
+            # Presence + occupancy (Phase 6), same wording as a turn's
+            # "Right now": unknown is not nobody, stale is last-known. The
+            # heartbeat speaks to the household, so household data belongs
+            # here; the notice it produces is owner-tagged (below).
+            context.append(render_presence(
+                cat, now,
+                debounce_s=float(getattr(s, "presence_debounce_s", 120.0)),
+                stale_s=float(getattr(s, "presence_stale_s", 300.0))))
+            occupancy = render_occupancy(
+                cat, now, stale_s=float(getattr(s, "presence_stale_s", 300.0)))
+            if occupancy:
+                context.append(occupancy)
             if not fresh:
                 context.append("The house catalog is stale, so you may not act on it this check; "
                                "mentioning an open loop is still fine.")
         sensors = self._sensors_text(cat)
         if sensors:
             context.append(sensors)
-        senses = self.brain.senses.describe() if getattr(self.brain, "senses", None) is not None else None
+        # Change-only senses (Phase 6): full detail on a fresh detection,
+        # one quiet line otherwise, tracked for the heartbeat audience so it
+        # neither repeats itself nor spends a conversation's detail.
+        senses_obj = getattr(self.brain, "senses", None)
+        senses = senses_obj.describe(audience="heartbeat") if senses_obj is not None else None
         if senses:
             context.append(senses)
         loops = self._open_loops_text(now)
@@ -582,8 +605,7 @@ class Agency:
             self._save_state()
             note = await home.run(tool.command, "cortana", s.home_wait_chat_s)
             text = message or f"I {tool.command.what}."
-            room = (getattr(s, "heartbeat_room", "") or
-                    getattr(getattr(self.brain, "speaker", None), "default_room", "lounge"))
+            room, _why = self._route_room(cat_now, now)
             # A trusted action is quiet by design (pausing the TV at 10:30 PM and then
             # announcing it would defeat the point): notification only, explained in
             # the actions log and answerable via "why did you do that?".
@@ -599,23 +621,45 @@ class Agency:
             return "acted"
         return "nothing"
 
+    def _route_room(self, cat: Catalog | None, now: float) -> tuple[str, str]:
+        """(room, why) for a heartbeat notice (Phase 6): an occupied room
+        when fresh occupancy is known, else the heartbeat/default room. A
+        stale catalog routes nowhere special — occupancy from an hour ago
+        is not where anyone is now."""
+        from sc.speak import choose_room
+
+        preferred = (getattr(self.settings, "heartbeat_room", "") or
+                     getattr(getattr(self.brain, "speaker", None), "default_room", "lounge"))
+        stale_s = float(getattr(self.settings, "presence_stale_s", 300.0))
+        if cat is None or now - cat.ts > stale_s:
+            return choose_room(preferred, ())
+        return choose_room(preferred, cat.occupied_rooms)
+
     def _speak_fields(self, message: str, now: float, cat: Catalog | None = None) -> dict:
         """Notice fields for a proactive heartbeat message (sc/speak.py guardrails):
-        the Home Assistant automation speaks it in the heartbeat room only when the
-        say hours, daily cap and presence allow; otherwise it is a notification only.
-        Without the speak script in KEEP's catalog it never speaks."""
+        the Home Assistant automation speaks it only when the say hours, daily
+        cap and presence allow, in an occupied room when occupancy is known
+        (else the heartbeat/default room); otherwise it is a notification
+        only. Without the speak script in KEEP's catalog it never speaks.
+        Presence from a stale catalog is unknown, not last-known: unknown
+        allows (Phase 1 behaviour), stale-away must not mute her forever if
+        Home Assistant dies, and stale occupancy must not route speech."""
         speaker = getattr(self.brain, "speaker", None)
         home = getattr(self.brain, "home", None)
-        catalog = cat if cat is not None else (home.catalog if home is not None else None)
-        room = getattr(self.settings, "heartbeat_room", "") or ""
+        catalog = cat if cat is not None else (home.last_catalog if home is not None else None)
+        room, room_why = self._route_room(catalog, now)
         if speaker is None or catalog is None:
             return {"kind": "heartbeat", "owner": self.owner, "priority": "normal",
-                    "room": room or "lounge", "speak": False,
+                    "room": room, "speak": False, "presence": "unknown",
+                    "room_reason": room_why,
                     "speak_reason": "speaking isn't set up"}
         from sc.speak import SCRIPT as SPEAK_SCRIPT
 
+        stale_s = float(getattr(self.settings, "presence_stale_s", 300.0))
+        fresh = now - catalog.ts <= stale_s
+        presence = catalog.anyone_home if fresh else None
         request, refused = speaker.proactive_decision(
-            message, now=now, presence=catalog.anyone_home, room=room)
+            message, now=now, presence=presence, room=room)
         local = datetime.fromtimestamp(now, self.tz)
         if not in_hours(self.say_hours, local):
             refused = refused or (f"outside heartbeat say hours ({self.say_hours}); "
@@ -627,6 +671,11 @@ class Agency:
         fields = speaker.notice_fields(request, speak=not refused, reason=refused)
         fields["kind"] = "heartbeat"
         fields["owner"] = self.owner
+        # Derived presence on the notice is a summary for the household's own
+        # automation (owner-tagged above), never names or last-seen detail.
+        fields["presence"] = ("home" if presence is True else
+                              "away" if presence is False else "unknown")
+        fields["room_reason"] = room_why
         return fields
 
     def _notice(self, message: str, now: float, **more) -> None:
