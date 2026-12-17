@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
 from sc.memory_gate import as_told
+from sc.requests import MediaRequest
 from sc.speak import ROOMS, SCRIPT as SPEAK_SCRIPT, SpeakRequest
 
 logger = logging.getLogger("sc.tools")
@@ -465,6 +466,30 @@ async def t_speak(args: dict, ctx: ToolContext) -> ToolResult:
                             "speak_via": speaker.speak_via(request.room)})
 
 
+async def t_request_media(args: dict, ctx: ToolContext) -> ToolResult:
+    """Start a movie/TV download request (sc/requests.py). This never downloads by
+    itself: it checks Jellyfin, looks the title up in Radarr/Sonarr, ranks matches in
+    code and asks Jack to confirm the exact title/year. Only the owner may ask; the
+    confirmation and the watch live in the workspace, not in the model."""
+    requests = getattr(ctx.brain, "requests", None)
+    if requests is None:
+        return ToolResult(False, "Movie/TV requests aren't set up, so nothing was downloaded.")
+    title = " ".join(str(args.get("title", "")).split())[:120]
+    if len(title) < 2:
+        return ToolResult(False, "I need the title to download, so nothing was downloaded.")
+    kind = str(args.get("kind") or "either")
+    if kind not in ("movie", "series", "either"):
+        kind = "either"
+    year = args.get("year") or None
+    season = args.get("season") or None
+    req = MediaRequest(title=title, kind=kind,
+                       year=int(year) if str(year).isdigit() else None,
+                       season=int(season) if str(season).isdigit() else None,
+                       room=str(args.get("room") or ""))
+    outcome = await requests.start(req, ctx.speaker, now=ctx.now)
+    return ToolResult(outcome.ok, outcome.note, data={"title": title, "kind": kind})
+
+
 async def t_timer(args: dict, ctx: ToolContext) -> ToolResult:
     work = ctx.work
     if work is None:
@@ -625,6 +650,20 @@ def registry(ctx: ToolContext) -> list[Tool]:
                               _obj({"room": {"type": "string", "enum": ["", *ROOMS]},
                                     "message": {"type": "string", "maxLength": 240}},
                                    ["room", "message"]), t_speak, "house"))
+    requests = getattr(brain, "requests", None)
+    if (requests is not None and requests.configured_any()
+            and ctx.speaker.lower() == requests.owner):
+        tools.append(Tool("request_media",
+                          "request a movie or TV download through Radarr/Sonarr (download/get/grab "
+                          "a title Jack doesn't have yet); it confirms the exact title and year with "
+                          "Jack before anything downloads, and announces when ready; owner only, "
+                          "never for a question about downloading",
+                          _obj({"title": {"type": "string", "maxLength": 120},
+                                "kind": {"type": "string", "enum": ["movie", "series", "either"]},
+                                "year": {"type": "integer"}, "season": {"type": "integer"},
+                                "room": {"type": "string", "enum": ["", *ROOMS]}},
+                               ["title", "kind", "year", "season", "room"]),
+                          t_request_media, "task"))
     if ctx.work is not None and getattr(brain, "bus", None) is not None:
         tools.append(Tool("timer", "set, list or cancel a timer or reminder",
                           _obj({"op": {"type": "string", "enum": ["set", "list", "cancel"]},

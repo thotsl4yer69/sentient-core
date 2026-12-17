@@ -1,4 +1,5 @@
-"""What the harness keeps between turns: notes, timers, skills, background jobs and talk summaries.
+"""What the harness keeps between turns: notes, timers, skills, background jobs, talk summaries,
+pending confirmations and download watches (sc/requests.py).
 
 Shares MemoryStore's connection and lock, like sc/learn.py. Every table is CREATE ... IF NOT EXISTS
 and the schema version is unchanged, so an older build opens the same database (a code rollback
@@ -72,6 +73,42 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, id);
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id INTEGER PRIMARY KEY,
+    person TEXT NOT NULL,
+    task TEXT NOT NULL,             -- request_confirm | request_choice | request_play
+    args TEXT NOT NULL,             -- JSON
+    prompt TEXT NOT NULL,           -- what she asked, echoed back on a re-ask
+    created REAL NOT NULL,
+    expires REAL NOT NULL,
+    resolved REAL,
+    resolution TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS pending_person ON pending_actions(person, resolved, expires);
+CREATE TABLE IF NOT EXISTS request_watches (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL,
+    kind TEXT NOT NULL,             -- movie | series
+    arr_id INTEGER NOT NULL,        -- id in Radarr/Sonarr
+    title TEXT NOT NULL,
+    year INTEGER,
+    season INTEGER,                 -- series: the season watched; NULL = any
+    room TEXT NOT NULL DEFAULT 'lounge',
+    state TEXT NOT NULL DEFAULT 'searching',  -- searching|downloading|verifying|ready|failed|...
+    progress REAL NOT NULL DEFAULT 0,
+    size_bytes INTEGER,
+    created REAL NOT NULL,
+    deadline REAL NOT NULL,
+    next_check REAL NOT NULL,
+    last_check REAL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    warn_polls INTEGER NOT NULL DEFAULT 0,
+    stall_since REAL,
+    verify_since REAL,
+    notified REAL,                  -- set when the one terminal notice is claimed
+    result TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS watches_due ON request_watches(notified, next_check);
 CREATE TABLE IF NOT EXISTS talk_summaries (
     session_id TEXT PRIMARY KEY,
     upto INTEGER NOT NULL,          -- last message id folded into the summary
@@ -120,6 +157,46 @@ class Skill:
     uses: int
     wins: int
     score: float = 0.0
+
+
+@dataclass(frozen=True)
+class PendingAction:
+    id: int
+    person: str
+    task: str
+    args: dict
+    prompt: str
+    created: float
+    expires: float
+
+
+@dataclass(frozen=True)
+class Watch:
+    id: int
+    owner: str
+    kind: str
+    arr_id: int
+    title: str
+    year: int | None
+    season: int | None
+    room: str
+    state: str
+    progress: float
+    size_bytes: int | None
+    created: float
+    deadline: float
+    next_check: float
+    failures: int
+    warn_polls: int
+    stall_since: float | None
+    verify_since: float | None
+
+    def label(self) -> str:
+        return f"{self.title} ({self.year})" if self.year else self.title
+
+
+_WATCH_COLS = ("id, owner, kind, arr_id, title, year, season, room, state, progress, size_bytes, "
+               "created, deadline, next_check, failures, warn_polls, stall_since, verify_since")
 
 
 @dataclass(frozen=True)
@@ -370,6 +447,100 @@ class WorkStore:
                        "ON CONFLICT(session_id) DO UPDATE SET upto=excluded.upto, text=excluded.text, ts=excluded.ts",
                        (session_id, upto, " ".join(text.split())[:700], now))
 
+    # ── pending actions (confirm-first tasks, sc/requests.py) ─────────────
+    def add_pending(self, person: str, task: str, args: dict, prompt: str, *, expires: float,
+                    now: float | None = None) -> int:
+        """One live pending action per person: a new ask replaces the old one."""
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            db.execute("UPDATE pending_actions SET resolved=?, resolution='replaced' "
+                       "WHERE person=? AND resolved IS NULL", (now, person))
+            return int(db.execute(
+                "INSERT INTO pending_actions(person, task, args, prompt, created, expires) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (person, task, json.dumps(args), prompt[:600], now, expires)).lastrowid)
+
+    def live_pending(self, person: str, *, now: float | None = None) -> PendingAction | None:
+        now = time.time() if now is None else now
+        with self.store._lock:
+            r = self.store._db.execute(
+                "SELECT id, person, task, args, prompt, created, expires FROM pending_actions "
+                "WHERE person=? AND resolved IS NULL AND expires>? ORDER BY id DESC LIMIT 1",
+                (person, now)).fetchone()
+        return None if r is None else PendingAction(r[0], r[1], r[2], json.loads(r[3]), r[4], r[5], r[6])
+
+    def recently_expired_pending(self, person: str, *, now: float | None = None,
+                                 within_s: float = 3600.0) -> PendingAction | None:
+        """A confirmation that expired unresolved, so a late 'yes' gets an honest
+        'that expired' instead of being treated as small talk."""
+        now = time.time() if now is None else now
+        with self.store._lock:
+            r = self.store._db.execute(
+                "SELECT id, person, task, args, prompt, created, expires FROM pending_actions "
+                "WHERE person=? AND resolved IS NULL AND expires<=? AND expires>? "
+                "ORDER BY id DESC LIMIT 1", (person, now, now - within_s)).fetchone()
+        return None if r is None else PendingAction(r[0], r[1], r[2], json.loads(r[3]), r[4], r[5], r[6])
+
+    def resolve_pending(self, pending_id: int, resolution: str, *, now: float | None = None) -> bool:
+        """Claim a pending action exactly once; False if it was already resolved."""
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            cur = db.execute("UPDATE pending_actions SET resolved=?, resolution=? "
+                             "WHERE id=? AND resolved IS NULL", (now, resolution[:120], pending_id))
+            return bool(cur.rowcount)
+
+    # ── download watches (sc/requests.py) ─────────────────────────────────
+    def add_watch(self, *, owner: str, kind: str, arr_id: int, title: str, year: int | None,
+                  season: int | None, room: str, now: float, deadline: float,
+                  next_check: float) -> int:
+        with self.store._tx() as db:
+            return int(db.execute(
+                "INSERT INTO request_watches(owner, kind, arr_id, title, year, season, room, "
+                "created, deadline, next_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (owner, kind, arr_id, title, year, season, room, now, deadline, next_check)).lastrowid)
+
+    def due_watches(self, *, now: float) -> list[Watch]:
+        with self.store._lock:
+            rows = self.store._db.execute(
+                f"SELECT {_WATCH_COLS} FROM request_watches WHERE notified IS NULL AND next_check<=? "
+                "ORDER BY next_check", (now,)).fetchall()
+        return [Watch(*r) for r in rows]
+
+    def live_watches(self, owner: str) -> list[Watch]:
+        with self.store._lock:
+            rows = self.store._db.execute(
+                f"SELECT {_WATCH_COLS} FROM request_watches WHERE notified IS NULL AND owner=? "
+                "ORDER BY created", (owner,)).fetchall()
+        return [Watch(*r) for r in rows]
+
+    def update_watch(self, watch_id: int, *, state: str, progress: float | None = None,
+                     size_bytes: int | None = None, failures: int | None = None,
+                     warn_polls: int | None = None, stall_since: float | None = None,
+                     verify_since: float | None = None, next_check: float,
+                     last_check: float) -> None:
+        sets = ["state=?", "next_check=?", "last_check=?"]
+        values: list = [state, next_check, last_check]
+        for column, value in (("progress", progress), ("size_bytes", size_bytes),
+                              ("failures", failures), ("warn_polls", warn_polls),
+                              ("stall_since", stall_since), ("verify_since", verify_since)):
+            if value is not None:
+                sets.append(f"{column}=?")
+                values.append(value)
+        with self.store._tx() as db:
+            db.execute(f"UPDATE request_watches SET {', '.join(sets)} WHERE id=? AND notified IS NULL",
+                       (*values, watch_id))
+
+    def claim_watch_notice(self, watch_id: int, *, state: str, result: str, now: float) -> bool:
+        """Claim the one terminal notice for a watch. The claim is the UPDATE: only
+        the caller that flips notified from NULL may publish, so restarts and racing
+        polls cannot announce twice."""
+        with self.store._tx() as db:
+            cur = db.execute("UPDATE request_watches SET state=?, result=?, notified=?, last_check=? "
+                             "WHERE id=? AND notified IS NULL",
+                             (state, result[:600], now, now, watch_id))
+            return bool(cur.rowcount)
+
+
     def stats(self) -> dict[str, int]:
         with self.store._lock:
             db = self.store._db
@@ -379,4 +550,8 @@ class WorkStore:
                 .fetchone()[0],
                 "skills": db.execute("SELECT COUNT(*) FROM skills WHERE retired IS NULL").fetchone()[0],
                 "jobs_queued": db.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0],
+                "pending_actions": db.execute(
+                    "SELECT COUNT(*) FROM pending_actions WHERE resolved IS NULL").fetchone()[0],
+                "download_watches": db.execute(
+                    "SELECT COUNT(*) FROM request_watches WHERE notified IS NULL").fetchone()[0],
             }

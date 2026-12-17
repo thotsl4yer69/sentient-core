@@ -685,3 +685,80 @@ entity; for any `tts`/`announce` room, Piper playback, ducking and the volume ca
 Acceptance: from voice and Assist, announce to two rooms; music ducks and resumes;
 at 23:00 a proactive notice does not speak; an unplugged speaker is reported as
 not answering.
+
+## 24. Movie/TV requests (`requests`)
+
+"Download Dune Part Two" works by rules first (`sc/requests.py`), like media and
+speak: download/get/grab/request plus a title, optional year ("Heat from 1995"),
+"the new one", a season for TV ("Severance season 2", "the latest season of
+Severance"), and a room for the ready announcement ("...and tell the bathroom
+when it's ready"). Questions never download ("can you download movies?" is a
+question about ability), and only the owner (`requests_owner`, default
+`mind_owner`) may ask. The typed `request_media` tool and the media router's
+`request` tool cover phrasing the rules miss; both land in the same flow.
+
+The flow, all in code: Jellyfin is searched first and an already-owned title is
+offered for playback instead of downloaded again. Otherwise Radarr
+(`radarr_url`, default `http://127.0.0.1:7878`) and/or Sonarr (`sonarr_url`,
+default `http://127.0.0.1:8989`) lookup candidates are ranked in code (exact
+title, the year asked for, popularity) — the model never picks from raw JSON.
+Every download is confirmed first: one clear match is echoed back with title,
+year, quality profile, root folder and the size cap; close matches (same title,
+different years) are offered as a list to pick from by year or number. The
+confirmation is a pending action in SQLite (`pending_actions`): the next
+yes/no/choice from the same person within `requests_confirm_expiry_s` (300 s)
+resolves it, any other turn from that person cancels it, and a late yes after
+expiry is told it expired. Nothing is added without that yes.
+
+On yes, the title is added with the quality profile and root folder pinned in
+`sc.toml` (`radarr_quality_profile_id` / `radarr_root_folder`, Sonarr
+equivalents), `monitored` and search-on-add; series monitor the latest season
+(or the season asked for) and announce on the first episode ready. Left unpinned
+(profile `0`, root `""`), the first profile/root folder Radarr/Sonarr reports is
+used and logged loudly (`journalctl -u sc-core | grep "not pinned"`) so it can
+be pinned — pin them; that log line is the discovery step, not the steady
+state. A hard cap (`requests_max_size_gb`, 25) refuses a title whose known size
+is over it before adding, a free-space check via the Arr diskspace API refuses
+when under 2 GB is free where the root folder lives, and a download that turns
+out over the cap once grabbed is reported plainly. She never deletes media and
+never silently retries with a different quality or title; failures say what
+happened and what Jack can do.
+
+A watch record (`request_watches`) is then polled by a dedicated watcher beside
+the timer Clock — queue plus item/episode state every `requests_poll_s` (45 s,
+backing off per watch), no model calls while waiting, `requests_deadline_h`
+(24) deadline, stall detection (`requests_stall_h`, 6). Watches and pending
+actions survive sc-core restarts. Exactly one terminal notice is sent per watch
+(claimed in SQLite before publishing): ready, failed, stalled, too big, or
+deadline. The notice (`sc/cortana/notice`, `kind: download_ready` /
+`download_failed`, with `owner` and `room`) is spoken in the requested room
+(`requests_room`, default `speak_default_room`) only when the section 23 speak
+guardrails allow (active hours, daily cap, presence, script in KEEP's catalog);
+otherwise it is a persistent notification only. No new Home Assistant YAML is
+needed beyond section 23. Optional later (Phase 8): a dashboard "Downloading"
+sensor fed from Radarr/Jellyfin state; nothing here depends on it.
+
+**Setup (Jack, once):** in Radarr and Sonarr, Settings → General → API Key;
+save each key as the only line of `/etc/sc/radarr.key` and `/etc/sc/sonarr.key`,
+mode `0600`, owned by the user sc-core runs as. Confirm the quality profile ids
+and root folders in each UI and pin them in `sc.toml` (see `sc.toml.example`).
+Until the key files exist she says requests aren't set up and downloads nothing.
+
+**Verify live — the big unknown:** whether Radarr's library, Jellyfin-on-ATHENA's
+library and KEEP's Orin movie archive (`script.keep_play_movie`) are the same
+files. Until that is confirmed, `requests_jellyfin_refresh = true` (default)
+keeps "ready" honest: on `hasFile` she asks Jellyfin to rescan
+(`POST /Library/Refresh`) and verifies the title is findable before announcing
+"say play it"; if Jellyfin still can't see it after 30 minutes she says exactly
+that instead. If the libraries turn out to be separate, either point
+Radarr/Sonarr root folders at the library Jellyfin serves, or set
+`requests_jellyfin_refresh = false` and accept "downloaded" as ready. Also
+verify live: Radarr/Sonarr versions and v3 API shape (lookup/add/queue fields,
+Sonarr `monitor: latestSeason` / explicit-season `seasons[].monitored` with
+`monitor: skip`), free disk space where root folders live, LAN binding of
+Radarr/Sonarr, and that Assist/avatar identity collapse to Jack is acceptable
+before downloads go live — "Jack confirmed it" has to mean Jack (capability
+plan section 7.7). Acceptance: request a real film by voice, confirm, watch it
+appear in Radarr, get the spoken ready announcement, say "play it"; request a
+film already owned and be offered playback; "download Heat" then "the 1995 one"
+adds the 1995 film.

@@ -30,7 +30,7 @@ from sc.auth import AuthError, Principal, TokenStore, authenticate
 from sc.brain import Brain, TurnRequest
 from sc.config import Settings
 from sc.llm import LLMCancelled, LLMError, LLMTimeout, LLMUnavailable
-from sc.memory_gate import clean_origin
+from sc.memory_gate import OWNER, clean_origin
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.api")
@@ -134,7 +134,11 @@ def to_turn_request(body: ChatRequest, who: Principal, known_users: frozenset[st
         participants=tuple(sorted(everyone)),
         text=convo[-1]["content"],
         client_history=prior if (prior or (body.sc_history or meta.get("sc_history")) == "client") else None,
-        origin=clean_origin(body.sc_origin or meta.get("sc_origin")),
+        # No origin supplied: the bearer token proved who this is, so it is the owner
+        # talking. An origin that was supplied but isn't recognised fails closed to
+        # "unknown" (sc/memory_gate.py) and is never logged or remembered.
+        origin=(clean_origin(body.sc_origin or meta.get("sc_origin"))
+                if (body.sc_origin or meta.get("sc_origin")) else OWNER),
     )
 
 
