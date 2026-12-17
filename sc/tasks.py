@@ -417,9 +417,7 @@ class Registry:
         # The Phase 1/2 feature flags still gate their tasks, as before.
         if task.name == "speak" and not bool(getattr(self.settings, "speak", True)):
             return False
-        if task.name == "request_media" and not bool(getattr(self.settings, "requests", True)):
-            return False
-        return True
+        return not (task.name == "request_media" and not bool(getattr(self.settings, "requests", True)))
 
     def role(self, person: str) -> str:
         """owner | household | anyone. An unlisted speaker is anyone (a guest
