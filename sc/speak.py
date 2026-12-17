@@ -191,6 +191,8 @@ def parse(text: str, default_room: str = "lounge") -> SpeakRequest | None:
     trailing room/volume phrase, and surrounding quotes. A dictated question ("tell
     the lounge is dinner ready?") still speaks; a question *to Cortana* never does.
     """
+    polite = bool(re.match(r"(?:(?:hey|ok|okay|yo)[, ]+)?(?:cortana[, ]+)?(?:can|could|would|will) you\b",
+                           text.strip(), re.IGNORECASE))
     t = _POLITE.sub("", text.strip(), count=1).strip()
     if not t or _QUESTION.match(t) or _NOT_SPEAK.match(t):
         return None
@@ -211,6 +213,10 @@ def parse(text: str, default_room: str = "lounge") -> SpeakRequest | None:
         if trailing and len(trailing.group("msg").split()) >= 2:
             room = room_for(trailing.group("room"))
             message = trailing.group("msg")
+    if polite and message.rstrip().endswith("?"):
+        # "can you tell everyone dinner's ready?" — the ? belongs to the ask,
+        # not the dictated message (a dictated question keeps its own ?).
+        message = message.rstrip()[:-1]
     message, volume = _tidy(message)
     if len(message) < 2 or message.lower() in ("something", "anything", "it", "that"):
         return None

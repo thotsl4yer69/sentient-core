@@ -45,7 +45,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
@@ -95,7 +95,7 @@ _NOT_TITLE = re.compile(
     re.IGNORECASE,
 )
 _ROOM_CLAUSE = re.compile(
-    r"\b(?:and\s+)?(?:tell|announce|say)(?:\s+(?:me|us))?\s+(?:in|to)\s+(?:the\s+)?"
+    r"\b(?:and\s+)?(?:tell|announce|say)(?:\s+(?:me|us))?\s+(?:(?:in|to)\s+)?(?:the\s+)?"
     r"(?P<room>[a-z ]{3,20}?)(?:\s+when\b.*)?$",
     re.IGNORECASE,
 )
@@ -215,6 +215,10 @@ def wants_request(text: str) -> bool:
     t = _POLITE.sub("", text.strip(), count=1)
     if _QUESTION.match(t):
         return False
+    if re.match(r"(?:can|could|would) you\b", text.strip(), re.IGNORECASE):
+        # "can you download Dune?" is a polite ask (parse found it above);
+        # "can you download movies?" is a capability question, not a request.
+        return False
     return bool(re.search(r"\b(?:download|grab|fetch)\b\s+\S", t, re.IGNORECASE))
 
 
@@ -302,7 +306,7 @@ class Candidate:
                 "score": self.score}
 
     @classmethod
-    def from_args(cls, args: dict) -> "Candidate":
+    def from_args(cls, args: dict) -> Candidate:
         return cls(kind=args["kind"], title=args["title"], year=args.get("year"),
                    raw=args.get("raw") or {}, score=float(args.get("score") or 0))
 
@@ -393,23 +397,23 @@ class ArrClient:
                                 "so nothing was downloaded.")
         headers = {"X-Api-Key": self.key()}
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
-                async with http.request(method, self.url + path, params=params, json=body,
-                                        headers=headers) as r:
-                    text = await r.text()
-                    if r.status >= 400:
-                        detail = ""
-                        try:
-                            data = json.loads(text)
-                            if isinstance(data, list) and data and isinstance(data[0], dict):
-                                detail = str(data[0].get("errorMessage") or "")
-                            elif isinstance(data, dict):
-                                detail = str(data.get("message") or "")
-                        except ValueError:
-                            pass
-                        raise ArrError(f"{self.name} refused that (HTTP {r.status})"
-                                       + (f": {detail[:160]}" if detail else "") + ".")
-                    return json.loads(text) if text.strip() else {}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http, \
+                    http.request(method, self.url + path, params=params, json=body,
+                                 headers=headers) as r:
+                text = await r.text()
+                if r.status >= 400:
+                    detail = ""
+                    try:
+                        data = json.loads(text)
+                        if isinstance(data, list) and data and isinstance(data[0], dict):
+                            detail = str(data[0].get("errorMessage") or "")
+                        elif isinstance(data, dict):
+                            detail = str(data.get("message") or "")
+                    except ValueError:
+                        pass
+                    raise ArrError(f"{self.name} refused that (HTTP {r.status})"
+                                   + (f": {detail[:160]}" if detail else "") + ".")
+                return json.loads(text) if text.strip() else {}
         except aiohttp.ClientError as exc:
             raise ArrError(f"{self.name} didn't answer at {self.url} ({type(exc).__name__}). "
                            "Is it running on the Orin?") from None
@@ -481,7 +485,7 @@ class _Profile:
                 "discovered": self.discovered}
 
     @classmethod
-    def from_args(cls, args: dict) -> "_Profile":
+    def from_args(cls, args: dict) -> _Profile:
         return cls(int(args["profile_id"]), str(args.get("name") or ""), str(args["root"]),
                    bool(args.get("discovered")))
 
@@ -625,9 +629,9 @@ class RequestService:
                 free = int(row.get("freeSpace"))
             except (TypeError, ValueError):
                 continue
-            if path and (root == path or root.startswith(path.rstrip("/") + "/")):
-                if best is None or len(path) > best[0]:
-                    best = (len(path), free)
+            if (path and (root == path or root.startswith(path.rstrip("/") + "/"))
+                    and (best is None or len(path) > best[0])):
+                best = (len(path), free)
         return best[1] if best else None
 
     # -- Jellyfin already-have / verify --------------------------------------
@@ -645,14 +649,14 @@ class RequestService:
             return "", "I couldn't check Jellyfin first (it isn't set up for me)"
         try:
             found = await self.jellyfin.find(await self._jellyfin_http(), req.title)
-        except Exception as exc:            # Jellyfin down must not block the request
+        except Exception as exc:  # noqa: BLE001 - Jellyfin down must not block the request
             log.info("jellyfin already-have check failed: %s", exc)
             return "", "I couldn't check Jellyfin first (it didn't answer)"
         if found is None:
             return "", ""
         name = _norm(found.name)
         want = _norm(req.title)
-        if name == want or name.startswith(want + " s") or name.startswith(want + " "):
+        if name == want or name.startswith((want + " s", want + " ")):
             return found.name, ""
         return "", ""
 
@@ -975,9 +979,7 @@ class RequestService:
                                   f"Say 'download {watch.title}' to try again, or check {client.name}.",
                                   now=now)
         stall_since = watch.stall_since
-        if record and progress > (watch.progress or 0) + 0.001:
-            stall_since = now
-        elif record and stall_since is None:
+        if record and progress > (watch.progress or 0) + 0.001 or record and stall_since is None:
             stall_since = now
         stall_h = float(getattr(self.settings, "requests_stall_h", 6))
         if record and stall_since and now - stall_since > stall_h * 3600 and progress < 1:
@@ -1067,7 +1069,7 @@ class RequestService:
         try:
             await self.jellyfin.refresh(await self._jellyfin_http())
             found = await self.jellyfin.find(await self._jellyfin_http(), watch.title)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Jellyfin down must not block verification
             log.info("jellyfin refresh/verify for watch %s failed: %s", watch.id, exc)
             found = None
         if found is not None and _norm(found.name).startswith(_norm(watch.title)):
