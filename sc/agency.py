@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 
 from sc.home import NOT_SCENES, Catalog, Command, render_occupancy, render_presence
 from sc.llm import LLMError
+from sc.selfmodel import log_action as _selfmodel_log
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.agency")
@@ -261,11 +262,15 @@ def explain_actions(work, person: str, *, owner: str, tz: ZoneInfo, now: float,
     for row in rows:
         when = datetime.fromtimestamp(row.ts, tz).strftime("%-I:%M %p")
         who = {"heartbeat": "on your own heartbeat check",
-               "decide": "deciding from what was said"}.get(row.actor, f"via {row.actor}")
+               "decide": "deciding from what was said",
+               "rule": "asked directly", "task": "running a task",
+               "tool": "using a tool", "job": "in a background job",
+               "watcher": "watching a download", "clock": "a timer ringing",
+               }.get(row.actor, f"via {row.actor}")
         line = f"- {when}, {who}: {row.result or row.task}"
         if row.why:
             line += f" Your recorded reason: {row.why}."
-        if row.intent and row.actor == "decide":
+        if row.intent and row.actor in ("decide", "rule", "task"):
             line += f" (Prompted by: \"{row.intent}\")"
         lines.append(line)
     return ("From your actions log (newest first) — answer from this record only, in your "
@@ -308,13 +313,7 @@ class Agency:
             logger.warning(message, *args)
 
     def _log_action(self, **fields) -> None:
-        work = self.work
-        if work is None:
-            return
-        try:
-            work.log_action(**fields)
-        except Exception:  # recording must never break the action itself
-            logger.exception("actions log write failed")
+        _selfmodel_log(self.work, settings=self.settings, **fields)
 
     # ── decide (inside a live turn) ───────────────────────────────────────
     def wants_decision(self, text: str) -> bool:
@@ -453,6 +452,15 @@ class Agency:
                 pct = int(round(100 * float(download.get("progress") or 0)))
                 lines.append(f"- Download running for {download['owner'].capitalize()}: {title}, "
                              f"{download['state']}, {pct}% there.")
+        for confirm in loops.get("confirms", []):
+            lines.append(f"- Waiting on a confirmation from {confirm['person'].capitalize()}: "
+                         f"{confirm['prompt']}")
+        for promise in loops.get("promises", []):
+            due = (f", due {datetime.fromtimestamp(promise['due'], self.tz).strftime('%A %-I:%M %p')}"
+                   if promise.get("due") else "")
+            overdue = " (overdue)" if promise.get("due") and promise["due"] <= now else ""
+            lines.append(f"- Follow-up promised to {promise['person'].capitalize()}: "
+                         f"{promise['text']}{due}{overdue}.")
         for research in loops.get("research", []):
             if research["status"] == "queued":
                 lines.append(f"- Research still running for {research['owner'].capitalize()}: "

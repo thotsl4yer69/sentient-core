@@ -11,6 +11,10 @@ the one loaded model does the work with grammar-constrained JSON.
 * Self block: once a night, from the owner-alone conversations of the last day, the model may
   change at most a few lines of her own notes on working with the owner. Every version is kept.
 * "Forget that ..." from a person retires the closest matching fact they can see.
+* Phase 7: reflection also sees a compact summary of the day's recorded action
+  outcomes (sc/selfmodel.py), and lesson extraction sees the action record a
+  correction is about, cited on the lesson. The guards do not move: at most
+  ``mind_self_max_changed`` self-note lines a night, whatever the actions say.
 
 Provenance (Phase 5): consolidation and learning only ever see owner-origin lines
 (sc/facts.py:pending, sc/learn.py), and every fact/lesson/episode they write carries
@@ -44,6 +48,7 @@ from sc.learn import (
 from sc.llm import LLMError
 from sc.memory import Session, asks_about_self, is_small_talk
 from sc.memory_gate import OWNER, grounded
+from sc.selfmodel import action_summary, correction_evidence
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.mind")
@@ -346,6 +351,18 @@ class Mind:
         self.last_run["consolidate"] = time.time()
         return applied
 
+    def _action_rows(self, *, since: float | None = None, limit: int = 25) -> list:
+        work = getattr(self.brain, "work", None)
+        if work is None:
+            return []
+        try:
+            return work.recent_actions(person=self.settings.mind_owner,
+                                       owner=self.settings.mind_owner,
+                                       limit=limit, since=since)
+        except Exception:
+            logger.exception("actions read for reflection failed")
+            return []
+
     async def reflect_once(self, now: float | None = None) -> str:
         """Nightly: maybe revise the self block. Returns what happened (for logs and tests)."""
         s = self.settings
@@ -360,8 +377,10 @@ class Mind:
                           for role, text in lines)
         rules = SELF_RULES.format(name=s.assistant_name, owner=s.mind_owner.capitalize(),
                                   max_chars=s.mind_self_max_chars, max_changed=s.mind_self_max_changed)
+        summary = action_summary(self._action_rows(since=now - 86400.0), tz=self.tz)
+        day = convo + (f"\n\n{summary}" if summary else "")
         messages = [{"role": "system", "content": rules},
-                    {"role": "user", "content": f"Your notes now:\n{old or '(none yet)'}\n\nThe day:\n{convo}"}]
+                    {"role": "user", "content": f"Your notes now:\n{old or '(none yet)'}\n\nThe day:\n{day}"}]
         turn = Turn(kind="background", user="mind-reflect")
         extra = {"response_format": {"type": "json_schema", "json_schema": {"name": "notes", "schema": SELF_SCHEMA}}}
         try:
@@ -392,9 +411,11 @@ class Mind:
             turn = Turn(kind="background", user="mind-lesson")
             extra = {"response_format": {"type": "json_schema",
                                          "json_schema": {"name": "lesson", "schema": LESSON_SCHEMA}}}
+            evidence = correction_evidence(self._action_rows(), c.text, c.before) or ""
             try:
                 raw = await self.brain.engine.complete(
-                    turn, lesson_prompt(s.assistant_name, s.mind_owner, c.before, c.text),
+                    turn, lesson_prompt(s.assistant_name, s.mind_owner, c.before, c.text,
+                                        evidence=evidence),
                     max_tokens=min(160, s.background_max_tokens), temperature=0.0, extra=extra)
             except (TurnRejected, TurnPreempted, LLMError) as exc:
                 logger.info("lesson from %s deferred: %s", c.session_id, exc)
@@ -402,7 +423,11 @@ class Mind:
                 return done
             got = parse_lesson(raw)
             if got:
-                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], got[1],
+                applies = got[1]
+                cited = re.search(r"\(#(\d+),", evidence)
+                if cited:  # the lesson cites the action record it came from
+                    applies = f"{applies[:56]} (action #{cited.group(1)})".strip()
+                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], applies,
                                               source=c.message_id, origin=c.origin)
                 logger.info("lesson %d: %s", lid, got[0])
                 done["lessons"] += 1

@@ -47,6 +47,7 @@ import time
 from dataclasses import dataclass, field
 
 from sc.home import NOT_SCENES, Command
+from sc.selfmodel import log_action
 from sc.requests import MediaRequest, answer_kind
 from sc.speak import ROOMS, SCRIPT as SPEAK_SCRIPT, SpeakRequest, room_for
 
@@ -359,6 +360,8 @@ class TaskContext:
     source: str = "dictated"        # dictated | tool | proactive (speak guardrails)
     volume: float | None = None     # speak: requested volume from the rules parser
     media_request: object = None    # request_media: the rules parser's MediaRequest
+    origin: str = "owner"           # turn origin; test/unknown write no actions row
+    intent: str = ""                # what was asked, in the person's words (actions log)
 
 
 @dataclass
@@ -470,7 +473,20 @@ class Registry:
     async def run(self, name: str, args: dict, ctx: TaskContext, *,
                   confirmed: bool = False) -> TaskOutcome:
         """The uniform execution path. Every refusal is a plain note saying
-        nothing happened; the executor's own note says what did."""
+        nothing happened; the executor's own note says what did. Every outcome
+        — refusal, confirmation asked, executor result — is one actions row
+        (actor ``task``, Phase 7), whoever fronted it (rules, tool, pending
+        yes), so no caller logs it again."""
+        outcome = await self._run(name, args, ctx, confirmed=confirmed)
+        log_action(ctx.work, actor="task", person=ctx.person,
+                   intent=ctx.intent or f"{name} {args}", task=name,
+                   entity=str(outcome.data.get("entity") or outcome.data.get("target") or ""),
+                   result=outcome.note, now=ctx.now, origin=ctx.origin,
+                   settings=self.settings)
+        return outcome
+
+    async def _run(self, name: str, args: dict, ctx: TaskContext, *,
+                   confirmed: bool = False) -> TaskOutcome:
         task = self.get(name)
         if task is None:
             return TaskOutcome(False, f"I don't have a task called '{name}', so nothing was done.")
@@ -529,8 +545,12 @@ class Registry:
             if expired is not None and expired.task.startswith(PENDING_PREFIX) \
                     and answer_kind(text):
                 ctx.work.resolve_pending(expired.id, "expired-acknowledged", now=now)
-                return TaskOutcome(False, "That confirmation had expired, so nothing was "
-                                          "done. Ask me again if you still want it.")
+                note = ("That confirmation had expired, so nothing was "
+                        "done. Ask me again if you still want it.")
+                log_action(ctx.work, actor="task", person=ctx.person, intent=text,
+                           task=expired.task[len(PENDING_PREFIX):], result=note,
+                           now=now, origin=ctx.origin, settings=self.settings)
+                return TaskOutcome(False, note)
             return None
         if not pending.task.startswith(PENDING_PREFIX):
             return None
@@ -541,12 +561,21 @@ class Registry:
                                   ctx, confirmed=True)
         if kind == "no":
             ctx.work.resolve_pending(pending.id, "no", now=now)
-            return TaskOutcome(True, "Okay, cancelled. Nothing was done.")
+            note = "Okay, cancelled. Nothing was done."
+            log_action(ctx.work, actor="task", person=ctx.person, intent=text,
+                       task=pending.task[len(PENDING_PREFIX):], result=note,
+                       now=now, origin=ctx.origin, settings=self.settings)
+            return TaskOutcome(True, note)
         if kind == "choice":
             return TaskOutcome(True, "That's the one thing I asked about: " + pending.prompt
                                      + " Say yes to go ahead, or no to cancel.",
                                pending=True)
         ctx.work.resolve_pending(pending.id, "cancelled", now=now)
+        log_action(ctx.work, actor="task", person=ctx.person, intent=text,
+                   task=pending.task[len(PENDING_PREFIX):],
+                   result="Pending confirmation cancelled by a different ask; "
+                          "nothing was done.", now=now, origin=ctx.origin,
+                   settings=self.settings)
         return None
 
 

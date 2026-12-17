@@ -1018,3 +1018,77 @@ routes to the occupied room; quiet-turn prompt log shows senses near-zero;
 a camera detection appears in context within one turn, in full once, then
 compact; publisher stopped 10 minutes → presence worded last-known,
 heartbeat neither acts nor routes on it.
+
+## 28. Self-model loop: act, record, learn (`actions_retention_days`)
+
+Her actions are part of her continuity now. Every path that does something —
+or refuses to — writes one row to the `actions` table in the same SQLite
+database (`sc/workspace.py`, plumbing in `sc/selfmodel.py`), so "what have
+you done today?", "why did you do that?" and "what are you working on?" are
+answered from the record, never from the model's memory of itself. No HA
+changes, no new scripts, topics or services; the table is additive
+(`CREATE TABLE IF NOT EXISTS`), so an older build opens the same database
+and ignores it. Back up the DB before deploying anyway, as with sections
+24–27.
+
+**Who writes what.** One execution, one row; failures and refusals are rows
+too. `actor` says which path acted:
+
+| actor | path |
+|---|---|
+| `rule` | rules-parser command turns in `sc/brain.py`: house and media commands incl. misses ("nothing was changed"), download confirm resolutions and cancellations, explicit follow-up promises, parser/task failures |
+| `decide` / `heartbeat` | `sc/agency.py` (section 26, unchanged) |
+| `tool` | typed tool executions (`sc/tools.py:run_tool`), read-only tools included, timeouts and crashes included |
+| `task` | registry task outcomes (`sc/tasks.py`): speak, request_media, scenes, shopping, bins, Tapline — refusal, confirmation asked, pending yes/no/expired, executor result. A task run through a tool or a rules turn is logged here once, not again by the caller |
+| `job` | background job outcomes (`sc/jobs.py`): research/skill/summary done, failed, put back, unknown kind |
+| `watcher` | a download watch reaching its terminal state (`sc/requests.py`), exactly once because the notice claim is the gate |
+| `clock` | a timer ringing (the one extension past the plan's list; a ring is something she did) |
+
+Test/unknown-origin turns write nothing (section 26's sealing, applied to
+the log too). Rows are kept `actions_retention_days` (default 90), pruned on
+insert. **Privacy:** the owner sees every action; anyone else only actions
+that were for them — in the why/what answers, the open-loops answer and the
+prompt block alike. There is no off switch: recording is part of acting.
+
+**Open loops.** `open_loops_store` holds promises: a download to announce
+(written when the watch is created, closed when its terminal notice is
+claimed), research to report back (the `later` tool; closed when the job
+finishes), and explicit untimed promises — "remind me about the plumber
+quote", "follow up on the quote" — due tomorrow. Timed reminders stay with
+the timer tool, which actually rings; questions promise nothing. Pending
+confirmations and live timers/downloads/research join them in
+`WorkStore.open_loops()`, which now feeds both the heartbeat prompt
+(confirmations and promises due within a day included) and the rules answer
+to "what are you working on?" — running download with progress, timers due,
+pending confirmations, promises, queued research, privacy-scoped per
+person. Nothing open is said plainly, not padded.
+
+**Earlier today.** Owner-alone turns carry a compact "Earlier today you did
+these things" block (latest five consequential actions; read-only lookups
+and housekeeping jobs are recorded but not shown). Anyone else in the talk
+means no block at all, and it is the first block trimmed under prompt
+pressure (`sc/context.py`), so it costs a voice turn nothing when the
+prompt is tight.
+
+**Learning from outcomes.** Nightly reflection sees a compact summary of
+the day's recorded actions alongside the conversation (counts by actor,
+failures first, bounded lines); the guard does not move — at most
+`mind_self_max_changed` (3) self-note lines a night, whatever the actions
+say. Lesson extraction sees the recorded action a correction is about
+(matched in code, cited as `(action #id)` on the lesson's applies line), so
+"pause, don't turn off" after a heartbeat turn-off becomes a lesson grounded
+in that record. A weak match cites nothing rather than the wrong action.
+
+**Setup (Jack, once).** None required. Optional: `actions_retention_days`
+in `/etc/sc/sc.toml` if 90 days of action history is too much or too little.
+
+**Verify live:** ask "what have you done today?" after a house command, a
+speak announcement and a refused guest task — all three should be there,
+worded from the record; ask Amy the same and she should see only her own;
+start a download and ask "what are you working on?" mid-download (progress
+shown), then again after the ready announcement (loop closed); say "remind
+me about the bins" and check it appears in the heartbeat's open loops and
+the working-on answer, and that "remind me about the bins at 6pm" still
+sets a ringing timer instead; correct a heartbeat action and check the next
+morning's lesson cites the action id; watch a tight voice prompt trim the
+earlier-today block first (`prompt trimmed` in the turn log).

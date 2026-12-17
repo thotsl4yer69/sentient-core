@@ -133,9 +133,15 @@ LESSON_RULES = (
 )
 
 
-def lesson_prompt(name: str, owner: str, before: str, correction: str) -> list[dict[str, str]]:
+def lesson_prompt(name: str, owner: str, before: str, correction: str,
+                  evidence: str = "") -> list[dict[str, str]]:
+    """``evidence`` is the recorded action the correction is about (Phase 7,
+    sc/selfmodel.py:correction_evidence), so the lesson is grounded in what
+    she actually did — pause vs turn-off — not only in what she said."""
     rules = LESSON_RULES.format(name=name, owner=owner.capitalize(), chars=LESSON_MAX_CHARS)
     convo = f"You said: {before[:400] or '(nothing)'}\n{owner.capitalize()} said: {correction[:400]}"
+    if evidence:
+        convo += f"\n{evidence[:400]}"
     return [{"role": "system", "content": rules}, {"role": "user", "content": convo}]
 
 
