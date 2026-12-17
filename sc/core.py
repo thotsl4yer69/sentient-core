@@ -64,6 +64,10 @@ async def serve(argv: list[str] | None = None) -> int:
             asyncio.get_running_loop().run_in_executor(None, _refresh_when_connected, bus, home)
     media_tools = _media_tools(settings) if (settings.media_tools and home is not None) else None
     brain = Brain(settings, store, llm, voice_enabled=args.voice, home=home, senses=senses, media_tools=media_tools)
+    if media_tools is None and settings.requests:
+        # Downloads still want Jellyfin for the already-have check and ready verify,
+        # even when the media playback tools are off.
+        brain.requests.attach(jellyfin=_jellyfin(settings))
     start = os.environ.get("SC_TEST_CLOCK_START")
     if start:  # tests only: a real-model test's prompt carries the time, so pin where her clock starts
         t0 = time.time()
@@ -71,7 +75,7 @@ async def serve(argv: list[str] | None = None) -> int:
         logger.warning("test clock: starts at %s", start)
     brain.bus = bus
     mind_task = _start_mind(settings, store, brain, bus)
-    harness_tasks = _start_harness(settings, store, brain, bus)
+    harness_tasks = _start_harness(settings, store, brain, bus, home=home)
     app = create_app(settings, brain, tokens)
 
     tls = {}
@@ -102,6 +106,7 @@ async def serve(argv: list[str] | None = None) -> int:
             task.cancel()
         if bus is not None:
             bus.stop()
+        await brain.requests.close()
         await llm.close()
         store.close()
         logger.info("sc-core stopped")
@@ -140,8 +145,9 @@ def _start_mind(settings, store, brain, bus):
     return asyncio.get_running_loop().create_task(mind.run(), name="sc-mind")
 
 
-def _start_harness(settings, store, brain, bus):
-    """The agent loop's workspace, offline library, timers and idle-lane jobs (sc/harness.py, sc/jobs.py).
+def _start_harness(settings, store, brain, bus, home=None):
+    """The agent loop's workspace, offline library, timers, idle-lane jobs and the
+    download watcher (sc/harness.py, sc/jobs.py, sc/requests.py).
     Returns (stop, task) pairs. Any part that fails to start is left off; she still talks."""
     log = logging.getLogger("sc.core")
     tasks = []
@@ -170,24 +176,38 @@ def _start_harness(settings, store, brain, bus):
         tasks.append((jobs.stop, loop.create_task(jobs.run(), name="sc-jobs")))
         clock = Clock(work, bus, tz=settings.timezone)
         tasks.append((clock.stop, loop.create_task(clock.run(), name="sc-clock")))
+        if settings.requests:
+            # Beside the timer Clock, not in the idle-lane jobs: a download watch must
+            # keep polling (plain code, ~45 s) and announce exactly once, across restarts.
+            from sc.requests import RequestWatcher
+
+            brain.requests.attach(work=work, bus=bus, home=home)
+            watcher = RequestWatcher(brain.requests)
+            tasks.append((watcher.stop, loop.create_task(watcher.run(), name="sc-requests")))
     log.info("harness %s: work=%s library=%s", "on" if harness else "off", work.stats() if work else None,
              knowledge.describe() if knowledge else None)
     return tasks
 
 
-def _media_tools(settings):
+def _jellyfin(settings):
     from pathlib import Path
 
-    from sc.media import Jellyfin, MediaTools
+    from sc.media import Jellyfin
 
-    jellyfin = None
     key_file = Path(settings.jellyfin_key_path)
-    if settings.jellyfin_url:
-        try:
-            jellyfin = Jellyfin(settings.jellyfin_url, key_file.read_text(encoding="utf-8").strip())
-        except OSError as exc:
-            logging.getLogger("sc.core").warning("Jellyfin off: can't read %s (%s)", key_file, exc)
-    return MediaTools(jellyfin, settings.dlna_renderer)
+    if not settings.jellyfin_url:
+        return None
+    try:
+        return Jellyfin(settings.jellyfin_url, key_file.read_text(encoding="utf-8").strip())
+    except OSError as exc:
+        logging.getLogger("sc.core").warning("Jellyfin off: can't read %s (%s)", key_file, exc)
+        return None
+
+
+def _media_tools(settings):
+    from sc.media import MediaTools
+
+    return MediaTools(_jellyfin(settings), settings.dlna_renderer)
 
 
 def _refresh_when_connected(bus: Bus, home: HomeControl) -> None:

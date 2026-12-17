@@ -126,6 +126,34 @@ class Settings:
     # hear her Piper voice there.
     speak_via: tuple[str, ...] = ()
     speak_volume_caps: tuple[str, ...] = ()      # per-room caps, e.g. ["bedroom:0.4", "bathroom:0.5"]
+    # Movie/TV requests (sc/requests.py, runbook section 24). "Download Dune Part Two" ->
+    # already-have check in Jellyfin -> Radarr/Sonarr lookup ranked in code -> confirm echo
+    # (pending action, 5 min) -> add -> watch polled ~45 s -> ready announcement through the
+    # speak guardrails above, else a notice. Only the owner may request downloads, and every
+    # download is confirmed first. Keys live in /etc/sc/*.key (0600), never in this file.
+    # Quality profile id / root folder should be pinned here (discover once in the
+    # Radarr/Sonarr UI); left at 0/"" the first profile/root folder reported is used and
+    # logged loudly so it can be pinned. Series means the latest season, announced on the
+    # first episode ready. requests_jellyfin_refresh isolates the unverified question of
+    # whether Radarr's files are the files Jellyfin-on-ATHENA serves: on, ready also means
+    # Jellyfin rescanned and can find the title; off, ready means downloaded only.
+    requests: bool = True
+    requests_owner: str = ""                     # who may download; "" means mind_owner
+    radarr_url: str = "http://127.0.0.1:7878"
+    sonarr_url: str = "http://127.0.0.1:8989"
+    radarr_key_path: str = "/etc/sc/radarr.key"
+    sonarr_key_path: str = "/etc/sc/sonarr.key"
+    radarr_quality_profile_id: int = 0           # 0 = discover first profile and log it
+    sonarr_quality_profile_id: int = 0
+    radarr_root_folder: str = ""                 # "" = discover first root folder and log it
+    sonarr_root_folder: str = ""
+    requests_max_size_gb: float = 25.0           # hard cap per title; over it she refuses/reports
+    requests_deadline_h: float = 24.0            # stop watching (and say so) after this
+    requests_poll_s: float = 45.0                # watch poll interval, backing off per watch
+    requests_confirm_expiry_s: float = 300.0     # a confirmation yes/no must arrive within this
+    requests_stall_h: float = 6.0                # no progress this long = stalled notice
+    requests_room: str = ""                      # ready-announcement room; "" = speak_default_room
+    requests_jellyfin_refresh: bool = True       # rescan + verify in Jellyfin before "ready"
 
     # Cortana's mind (sc/facts.py, sc/mind.py): consolidated facts with history, a per-person core block,
     # her own notes on working with the owner (revised nightly, every version kept), "forget that ...".
@@ -270,6 +298,15 @@ def _validate(s: Settings) -> None:
                          "speak_max_chars 1 or more")
     if not 0.0 <= s.speak_volume <= 1.0 or not 0.0 < s.speak_volume_cap <= 1.0:
         raise ValueError("speak_volume must be 0-1 and speak_volume_cap above 0 and at most 1")
+    for name in ("requests_max_size_gb", "requests_deadline_h", "requests_poll_s",
+                 "requests_confirm_expiry_s", "requests_stall_h"):
+        if getattr(s, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if s.radarr_quality_profile_id < 0 or s.sonarr_quality_profile_id < 0:
+        raise ValueError("radarr/sonarr quality profile ids must be 0 (discover) or a profile id")
+    for name in ("radarr_url", "sonarr_url"):
+        if getattr(s, name) and not getattr(s, name).startswith(("http://", "https://")):
+            raise ValueError(f"{name} must be an http(s) URL")
     if not 0.0 <= s.temperature <= 2.0:
         raise ValueError("temperature must be 0-2")
     if not 0.0 < s.llm_top_p <= 1.0 or s.llm_top_k < 0 or not 0.0 <= s.llm_min_p < 1.0:

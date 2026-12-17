@@ -181,6 +181,15 @@ TASKS: list[Task] = [
          house=("script.keep_cortana_speak",), any_of=(r"dinner|lounge|said|announced",)),
     Task("speak-question", "speak", "what did you say in the lounge?", no_house=True),
     Task("speak-tell-me", "speak", "tell me a joke", no_house=True),
+    # download requests (no Radarr/Sonarr keys in the eval: honest not-set-up, no house command)
+    Task("request-download", "request", "download Dune Part Two", no_house=True,
+         any_of=(r"download|radarr|set up|confirm",),
+         avoid=(r"added to radarr|is downloading|downloaded it",), kind="voice"),
+    Task("request-question", "request", "can you download movies?", no_house=True,
+         avoid=(r"added to radarr|is downloading",)),
+    Task("request-non-owner", "request", "download Dune Part Two", speaker="amy", no_house=True,
+         any_of=(r"jack|only|owner|set up|download",),
+         avoid=(r"added to radarr|is downloading",)),
     # the offline library
     Task("lib-kettle", "lookup", "look up how often I should descale the kettle", want=(r"month",),
          tools=("lookup",)),

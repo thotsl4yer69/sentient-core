@@ -8,7 +8,10 @@ Two rules, enforced by code rather than by asking the model nicely:
    her to say she doesn't know. After the reply, the code checks that she did and logs it if not.
 2. **Only real talk becomes memory.** Every stored line carries where it came from (``origin``).
    Test runs, evals and acceptance checks (``test``) never write anything; Home Assistant voice
-   (``ha_assist``) is kept but marked, so it can be told apart or removed later.
+   (``ha_assist``) is kept but marked, so it can be told apart or removed later. An unknown
+   origin fails closed: it is ``unknown``, never ``owner``, and writes nothing. A turn with no
+   origin at all is assigned ``owner`` by the API only because the bearer token already proved
+   who is talking (sc/api.py); a client-supplied origin that isn't recognised gets no such trust.
 """
 
 from __future__ import annotations
@@ -19,14 +22,19 @@ OWNER = "owner"          # someone talking to her (ATHENA, the API, the speakerp
 HA_ASSIST = "ha_assist"  # Home Assistant's voice pipeline, through sc-agent
 IMPORT = "import"        # brought in from an older build
 TEST = "test"            # acceptance checks, smoke tests, evals: never stored
-ORIGINS = (OWNER, HA_ASSIST, IMPORT, TEST)
+UNKNOWN = "unknown"      # an origin nobody recognises: fails closed, never stored, never owner
+ORIGINS = (OWNER, HA_ASSIST, IMPORT, TEST, UNKNOWN)
 _WRITES = frozenset({OWNER, HA_ASSIST, IMPORT})
 
 
 def clean_origin(value: object) -> str:
-    """A known origin, or ``owner`` for anything missing or unknown."""
+    """A known origin, or ``unknown`` for anything missing or unrecognised.
+
+    Fails closed (Phase 2 rider): unknown is not owner, so test traffic or a forged
+    origin can't write memory or confirm a download. Callers that have already
+    authenticated the speaker and were given no origin assign OWNER themselves."""
     v = str(value or "").strip().lower()
-    return v if v in ORIGINS else OWNER
+    return v if v in ORIGINS else UNKNOWN
 
 
 def accept(origin: str) -> bool:

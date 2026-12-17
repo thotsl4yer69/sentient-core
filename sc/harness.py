@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 
 from sc.llm import LLMError
 from sc.memory_gate import personal_question
+from sc.requests import parse as parse_request
+from sc.requests import wants_request
 from sc.speak import wants_speak
 from sc.tools import (
     Tool,
@@ -94,6 +96,8 @@ def route(text: str) -> list[str]:
     kinds = [name for name, pat in _ROUTES if pat.search(t)]
     if wants_speak(t):  # "tell the lounge ...": the speak tool, not a lookup about telling
         kinds = ["speak", *[k for k in kinds if k != "lookup"]]
+    elif wants_request(t):  # "download Dune": the request tool, not a lookup about downloading
+        kinds = ["request", *[k for k in kinds if k not in ("lookup", "task")]]
     # "who's my GP?", "do you know my mum's birthday?": only memory can answer the speaker's own details.
     if "memory" not in kinds and personal_question(t):
         kinds.insert(0, "memory")
@@ -149,6 +153,12 @@ def direct(text: str, kinds: list[str], local) -> list[Call]:
             or re.match(r"^(?:note|jot) (?:that|down|this)[: ]\s*(.{3,})$", t)
         if m:
             return [Call("note", {"op": "save", "text": text.strip().rstrip("?")[-len(m.group(1)):]})]
+    if "request" in kinds:
+        download = parse_request(text)
+        if download is not None:
+            return [Call("request_media", {"title": download.title, "kind": download.kind,
+                                           "year": download.year or 0, "season": download.season or 0,
+                                           "room": download.room})]
     if "task" in kinds:
         m = re.match(r"^(?:when you (?:get|have) a (?:chance|minute|sec(?:ond)?)[, ]+)?(?:can you |could you |please )?"
                      r"(?:look into|research|find out(?: about)?|dig into)\s+(.{6,}?)"
@@ -455,6 +465,7 @@ _NEEDS = {
     "math": ("calc", "convert"),
     "house": ("house_state", "house_do"),
     "speak": ("speak",),
+    "request": ("request_media",),
     "memory": ("recall", "note"),
     "lookup": ("lookup",),
     "task": ("timer", "note", "later"),
@@ -464,6 +475,8 @@ _COULDNT = {
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
     "house": "You couldn't read or change the house for this. Say so plainly; never claim a change happened.",
     "speak": "You couldn't speak that through a house speaker. Say so plainly; never claim it was said.",
+    "request": ("That download couldn't be started. Say plainly that nothing was downloaded and why; "
+                "never claim a title was added or is downloading."),
     "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
                "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
                "weren't told; don't guess, and don't invent a name, number, date or detail."),
@@ -513,6 +526,10 @@ def found_block(run: AgentRun) -> str | None:
                 lines.append(f"The count is {days} days. Say {days}, and no other count.")
     if any(st.tool == "timer" and st.result.ok and st.result.text.startswith("Set ") for st in run.steps):
         lines.append("Confirm it in a few words: say what it's for and when, as the timer line gives them.")
+    if any(st.tool == "request_media" and st.result.ok for st in run.steps):
+        lines.append("That download request is waiting on Jack's confirmation (or was already in the "
+                     "library): relay the exact title/year and the question as given, and don't claim "
+                     "anything is downloading yet.")
     if any(st.tool == "later" and st.result.ok for st in run.steps):
         lines.append("You've started on it in the background: say you're on it and will get back to them, and "
                      "don't answer it now.")

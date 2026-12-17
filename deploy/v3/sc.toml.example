@@ -79,3 +79,29 @@ memory_min_score = 0.35
 # Per speaker: alexa = Alexa announce (Echoes, Alexa's voice), tts = Piper tts.speak,
 # announce = Piper media source with announce:true. Unlisted rooms use alexa.
 # speak_via = ["lounge:tts"]
+
+# Movie/TV requests (README section 24, sc/requests.py). "Download Dune Part Two" ->
+# Jellyfin already-have check -> Radarr/Sonarr lookup -> she echoes title/year/profile
+# and waits for a yes (5 minutes) -> add -> watch -> ready announcement in the room
+# (speak guardrails) or a notice. Only the owner may download; every download is
+# confirmed first; 25 GB hard cap per title; series = latest season, announced on the
+# first episode ready. API keys are files, never in this file: create them in the
+# Radarr/Sonarr UI (Settings -> General -> API Key) and save mode 0600.
+# requests = true
+# requests_owner = "jack"          # "" means mind_owner
+# radarr_url = "http://127.0.0.1:7878"
+# sonarr_url = "http://127.0.0.1:8989"
+# radarr_key_path = "/etc/sc/radarr.key"
+# sonarr_key_path = "/etc/sc/sonarr.key"
+# Pin these once (ids/paths from the Radarr/Sonarr UI); left unset, the first profile
+# and root folder reported are used and logged so they can be pinned here.
+# radarr_quality_profile_id = 4
+# sonarr_quality_profile_id = 4
+# radarr_root_folder = "/movies"
+# sonarr_root_folder = "/tv"
+# requests_max_size_gb = 25
+# requests_deadline_h = 24
+# requests_room = "lounge"         # "" means speak_default_room
+# Ready also means Jellyfin rescanned and can find the title. Turn off only if
+# Radarr's files are known not to be Jellyfin's library (see README section 24).
+# requests_jellyfin_refresh = true

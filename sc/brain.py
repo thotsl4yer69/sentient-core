@@ -18,6 +18,9 @@ from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, is_small_talk, people
 from sc.memory_gate import abstained, accept, mentions, personal_question, subject_words, unknown_block
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
+from sc.requests import RequestService
+from sc.requests import parse as parse_request
+from sc.requests import parse_status as parse_request_status
 from sc.speak import SCRIPT as SPEAK_SCRIPT
 from sc.speak import Speaker
 from sc.speak import parse as parse_speak
@@ -70,6 +73,9 @@ class Brain:
         self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
         self.media = media_tools  # sc.media.MediaTools: Spotify, TV apps, Jellyfin, the Samsung
         self.speaker = Speaker(settings)  # sc.speak: speak through any speaker, with guardrails
+        # sc.requests: download movie/TV with confirm + watch. sc.core attaches the
+        # workspace, bus and home catalog once they exist; until then it says so.
+        self.requests = RequestService(settings, speaker=self.speaker, media_tools=media_tools)
         self._db_check: tuple[float, bool] = (0.0, True)
         # Set by sc.core after construction (both optional): sc.mind.Mind and sc.agency.Agency.
         self.mind = None
@@ -123,8 +129,33 @@ class Brain:
         user_line = f"{speaker.capitalize()}: {text}" if len(participants) > 1 else text
         house = self.home.describe() if self.home is not None else None
         seen = self.senses.describe() if self.senses is not None else None
-        forgot = await self._forget(session, speaker, text)
-        note = await self._house_command(text, speaker, req.kind) if forgot is None else None
+        # A live pending confirmation (sc/requests.py) resolves before any other
+        # parsing: "yes" after "Add Dune: Part Two (2024)?" is that yes, not small
+        # talk, and any other turn from the same person cancels it first. Test and
+        # unknown origins never resolve or start a download (origin fails closed).
+        pending_note = None
+        play_query = ""
+        if accept(req.origin):
+            try:
+                outcome = await self.requests.handle_turn(text, speaker, now=now)
+            except Exception:  # a request bug must never cost the reply
+                logger.exception("pending-action resolution failed")
+                outcome = None
+            if outcome is not None:
+                pending_note = outcome.note
+                play_query = outcome.play_query
+        forgot = await self._forget(session, speaker, text) if pending_note is None else None
+        note = pending_note
+        if note is None and forgot is None:
+            note = await self._house_command(text, speaker, req.kind, origin=req.origin)
+        if play_query and self.media is None:
+            note = (f"You already have {play_query} in Jellyfin, but media playback isn't "
+                    "set up for me, so I can't put it on the TV.")
+        elif play_query:
+            wait = self.settings.home_wait_voice_s if req.kind == "voice" else self.settings.home_wait_chat_s
+            note = await self._media(media.ToolCall("jellyfin", play_query,
+                                                    "media_player.mami_minutes_tv",
+                                                    f"play {play_query} from Jellyfin"), speaker, wait)
         just_now = None
         if note:
             just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
@@ -182,7 +213,8 @@ class Brain:
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
             capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None,
-                                      speak=self._can_speak(), tools=tools),
+                                      speak=self._can_speak(), requests=self.requests.configured_any(),
+                                      tools=tools),
             session=session,
             speaker=speaker,
             kind=req.kind,
@@ -258,11 +290,13 @@ class Brain:
         return bool(self.speaker.enabled and catalog is not None
                     and any(i.id == SPEAK_SCRIPT for i in catalog.of("script")))
 
-    async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
-        """Run a house, speak or media command found in the message; the note tells the model
-        what really happened. Speak rules go first ("tell the lounge play music" is a message,
-        not a music request), then media, then the house rules, then (for requests that clearly
-        want media but matched nothing) the model picks a media tool."""
+    async def _house_command(self, text: str, speaker: str, kind: str, *, origin: str = "owner") -> str | None:
+        """Run a house, speak, download or media command found in the message; the note
+        tells the model what really happened. Speak rules go first ("tell the lounge play
+        music" is a message, not a music request), then download requests ("download
+        Dune" must never reach the play rules), then media, then the house rules, then
+        (for requests that clearly want media but matched nothing) the model picks a
+        media tool, which may hand back a download request."""
         wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
         try:
             request = parse_speak(text, self.speaker.default_room)
@@ -274,6 +308,23 @@ class Brain:
             presence = catalog.anyone_home if catalog is not None else None
             return await self.speaker.speak(self.home, request, speaker, wait,
                                             now=self.clock(), presence=presence)
+        try:
+            download = parse_request(text)
+            status_ask = parse_request_status(text) if download is None else None
+        except Exception:  # a parser bug must never cost the reply
+            logger.exception("request parser failed")
+            download = status_ask = None
+        if download is not None or status_ask is not None:
+            if not accept(origin):
+                return ("Test and unrecognised-origin turns can't start or check downloads, "
+                        "so nothing was downloaded.")
+            try:
+                if download is not None:
+                    return (await self.requests.start(download, speaker, now=self.clock())).note
+                return self.requests.status(speaker, now=self.clock()).note
+            except Exception:  # a request bug must never cost the reply
+                logger.exception("download request failed")
+                return "Something went wrong checking that download, so nothing was downloaded."
         call = None
         if self.media is not None:
             try:
@@ -343,6 +394,17 @@ class Brain:
         return call
 
     async def _media(self, call: media.ToolCall, speaker: str, wait: float) -> str:
+        if call.tool == "request":
+            # The model router picked a download; the title still goes through the
+            # rules parser and the same confirm-first flow as a spoken request.
+            download = parse_request(f"download {call.query}")
+            if download is None:
+                return f"I couldn't tell what to download from '{call.query}', so nothing was downloaded."
+            if call.target:
+                from sc.speak import room_for
+
+                download.room = room_for(call.target) or download.room
+            return (await self.requests.start(download, speaker, now=self.clock())).note
         if call.tool == "movie":
             cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
                           {"title": call.query, "action": "play", **({"where": call.target} if call.target else {})})
