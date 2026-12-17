@@ -245,6 +245,12 @@ class Settings:
     agent_step_timeout_s: float = 20.0
     agent_step_tokens: int = 120
     agent_tool_timeout_s: float = 10.0
+    # Self-model loop (sc/selfmodel.py, runbook section 28): every command, tool,
+    # task, job, watcher and heartbeat outcome is written to the actions log, so
+    # "what have you done today / why did you do that / what are you working on?"
+    # answer from the record. The owner sees every action; anyone else only
+    # actions that were for them. No switch: recording is part of acting.
+    actions_retention_days: float = 90.0  # actions older than this are pruned on insert
     # Notes, timers, skills, background jobs and talk summaries (sc/workspace.py, sc/jobs.py)
     work: bool = True
     summaries: bool = True              # fold talk older than history_turns into a summary on the idle lane
@@ -352,6 +358,8 @@ def _validate(s: Settings) -> None:
                          "speak_max_chars 1 or more")
     if not 0.0 <= s.speak_volume <= 1.0 or not 0.0 < s.speak_volume_cap <= 1.0:
         raise ValueError("speak_volume must be 0-1 and speak_volume_cap above 0 and at most 1")
+    if s.actions_retention_days < 1:
+        raise ValueError("actions_retention_days must be 1 or more")
     if s.tasks_confirm_expiry_s <= 0:
         raise ValueError("tasks_confirm_expiry_s must be positive")
     if s.presence_debounce_s < 0 or s.presence_stale_s <= 0:

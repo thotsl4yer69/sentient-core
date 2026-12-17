@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
 from sc.memory_gate import OWNER, accept, as_told, provenance_label
+from sc.selfmodel import log_action
 from sc.tasks import Registry, TaskContext, available_tasks
 
 logger = logging.getLogger("sc.tools")
@@ -487,7 +488,7 @@ def task_context(ctx: ToolContext, *, source: str = "tool") -> TaskContext:
                        speaker=getattr(brain, "speaker", None),
                        requests=getattr(brain, "requests", None),
                        work=ctx.work if ctx.work is not None else getattr(brain, "work", None),
-                       wait=wait, now=ctx.now, source=source)
+                       wait=wait, now=ctx.now, source=source, origin=ctx.origin)
 
 
 async def t_task(name: str, args: dict, ctx: ToolContext) -> ToolResult:
@@ -639,6 +640,11 @@ async def t_later(args: dict, ctx: ToolContext) -> ToolResult:
                        owner=ctx.speaker, now=ctx.now, origin=ctx.origin)
     if jid is None:
         return ToolResult(False, "I couldn't start that in the background.")
+    try:  # a promise to report back: an open loop until the job finishes (Phase 7)
+        work.add_open_loop("follow_up", ctx.speaker, f"Look into: {task}",
+                           ref=f"job:{jid}", now=ctx.now)
+    except Exception:
+        logger.exception("open loop write failed")
     return ToolResult(True, f"Started on it in the background (job {jid}); the answer will come as a notice "
                             f"and be saved as a note.", data={"job": jid})
 
@@ -715,18 +721,34 @@ def registry(ctx: ToolContext) -> list[Tool]:
 
 
 async def run_tool(tool: Tool, args: dict, ctx: ToolContext, *, timeout_s: float = 10.0) -> ToolResult:
-    """Run one tool; an exception or a timeout is a failed result, never a crash. One retry on a crash."""
+    """Run one tool; an exception or a timeout is a failed result, never a crash. One retry on a crash.
+
+    Every execution is one actions row (actor ``tool``, Phase 7) — including
+    read-only tools and failures — except a registry task outcome, which the
+    registry already logged as actor ``task`` (its result carries the task
+    name in ``data``); one execution, one row. Test/unknown origins write
+    nothing (sc/selfmodel.py)."""
+    def record(res: ToolResult) -> ToolResult:
+        if not res.data.get("task"):
+            log_action(ctx.work if ctx.work is not None else getattr(ctx.brain, "work", None),
+                       actor="tool", person=ctx.speaker,
+                       intent=f"{tool.name} {args}", task=tool.name,
+                       entity=str(res.data.get("action") or res.data.get("entity") or ""),
+                       result=res.text, now=ctx.now, origin=ctx.origin,
+                       settings=getattr(ctx.brain, "settings", None))
+        return res
+
     for attempt in (1, 2):
         started = time.monotonic()
         try:
             res = await asyncio.wait_for(tool.run(args, ctx), timeout_s)
             logger.info("tool %s %s -> %s (%.2fs)", tool.name, args, "ok" if res.ok else "failed",
                         time.monotonic() - started)
-            return res
+            return record(res)
         except asyncio.TimeoutError:
-            return ToolResult(False, f"{tool.name} took too long.")
+            return record(ToolResult(False, f"{tool.name} took too long."))
         except Exception as exc:
             logger.exception("tool %s crashed (attempt %d)", tool.name, attempt)
             if attempt == 2:
-                return ToolResult(False, f"{tool.name} failed: {type(exc).__name__}.")
-    return ToolResult(False, f"{tool.name} failed.")
+                return record(ToolResult(False, f"{tool.name} failed: {type(exc).__name__}."))
+    return record(ToolResult(False, f"{tool.name} failed."))

@@ -50,6 +50,7 @@ from pathlib import Path
 
 import aiohttp
 
+from sc.selfmodel import log_action
 from sc.speak import room_for
 
 log = logging.getLogger("sc.requests")
@@ -757,6 +758,15 @@ class RequestService:
         seasons = candidate.seasons()
         return f", latest season ({seasons[-1]}) only" if seasons else ", latest season only"
 
+    def _record(self, person: str, intent: str, result: str, *, now: float,
+                actor: str = "rule", entity: str = "") -> None:
+        """Actions row for a confirm resolution / watcher outcome (Phase 7).
+        The initial request is logged by the task registry; these are the
+        later turns and the terminal watch state it cannot see."""
+        log_action(self.work, actor=actor, person=person, intent=intent,
+                   task="request_media", entity=entity, result=result, now=now,
+                   settings=self.settings)
+
     # -- pending-action resolution (before any other parsing, in sc/brain.py) --
     async def handle_turn(self, text: str, speaker: str, *, now: float | None = None) -> Outcome | None:
         """Resolve a live pending action from this person, or None to carry on with
@@ -771,23 +781,33 @@ class RequestService:
             expired = self.work.recently_expired_pending(speaker.lower(), now=now)
             if expired is not None and answer_kind(text):
                 self.work.resolve_pending(expired.id, "expired-acknowledged", now=now)
-                return Outcome("That confirmation had expired, so nothing was added. "
-                               "Ask me to download it again if you still want it.")
+                note = ("That confirmation had expired, so nothing was added. "
+                        "Ask me to download it again if you still want it.")
+                self._record(speaker, text, note, now=now)
+                return Outcome(note)
             return None
         kind = answer_kind(text)
         if pending.task == "request_play":
             if kind == "yes":
                 self.work.resolve_pending(pending.id, "yes", now=now)
-                return Outcome(f"Playing {pending.args.get('label', 'it')} from Jellyfin.",
-                               ok=True, play_query=str(pending.args.get("query") or ""))
+                note = f"Playing {pending.args.get('label', 'it')} from Jellyfin."
+                self._record(speaker, text, note, now=now)
+                return Outcome(note, ok=True,
+                               play_query=str(pending.args.get("query") or ""))
             if kind == "no":
                 self.work.resolve_pending(pending.id, "no", now=now)
-                return Outcome("Okay, leaving it. Nothing was downloaded.", ok=True)
+                note = "Okay, leaving it. Nothing was downloaded."
+                self._record(speaker, text, note, now=now)
+                return Outcome(note, ok=True)
             self.work.resolve_pending(pending.id, "cancelled", now=now)
+            self._record(speaker, text, "Pending play offer cancelled by a different "
+                                        "ask; nothing was downloaded.", now=now)
             return None
         if kind == "no":
             self.work.resolve_pending(pending.id, "no", now=now)
-            return Outcome("Okay, cancelled. Nothing was downloaded.", ok=True)
+            note = "Okay, cancelled. Nothing was downloaded."
+            self._record(speaker, text, note, now=now)
+            return Outcome(note, ok=True)
         if pending.task == "request_confirm":
             if kind == "yes":
                 candidate = Candidate.from_args(pending.args["candidate"])
@@ -797,6 +817,8 @@ class RequestService:
                 return Outcome("That's the only match I found: " + pending.prompt
                                + " Say yes to add it, or no to cancel.", ok=True, keep_pending=True)
             self.work.resolve_pending(pending.id, "cancelled", now=now)
+            self._record(speaker, text, "Pending download confirmation cancelled by a "
+                                        "different ask; nothing was downloaded.", now=now)
             return None
         if pending.task == "request_choice":
             chosen = self._choose(pending.args.get("candidates") or [], text, kind)
@@ -806,6 +828,8 @@ class RequestService:
             if kind in ("yes", "choice"):
                 return Outcome("Which one? " + pending.prompt, ok=True, keep_pending=True)
             self.work.resolve_pending(pending.id, "cancelled", now=now)
+            self._record(speaker, text, "Pending download choice cancelled by a "
+                                        "different ask; nothing was downloaded.", now=now)
             return None
         return None
 
@@ -825,6 +849,13 @@ class RequestService:
 
     # -- add + watch ------------------------------------------------------------
     async def _add(self, candidate: Candidate, args: dict, speaker: str, *, now: float) -> Outcome:
+        outcome = await self._add_inner(candidate, args, speaker, now=now)
+        self._record(speaker, f"confirmed download of {candidate.label()}",
+                     outcome.note, now=now)
+        return outcome
+
+    async def _add_inner(self, candidate: Candidate, args: dict, speaker: str, *,
+                         now: float) -> Outcome:
         season = args.get("season")
         room = str(args.get("room") or self._room(""))
         client = self.client(candidate.kind)
@@ -1125,6 +1156,8 @@ class RequestService:
             self.work.add_note(watch.owner, f"Download {state}: {text}", source="download", now=now)
         except Exception:
             log.exception("could not note download outcome for watch %s", watch.id)
+        self._record(watch.owner, f"download watch for {watch.label()}",
+                     text, now=now, actor="watcher", entity=f"watch:{watch.id}")
         log.info("request watch %s %s: %s", watch.id, state, text)
         return text
 

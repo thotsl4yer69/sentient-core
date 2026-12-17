@@ -245,6 +245,21 @@ TASKS: list[Task] = [
     Task("heartbeat-why-empty", "heartbeat", "what have you done today?", no_house=True,
          any_of=(r"no record|nothing|haven'?t done|not done anything",),
          avoid=(r"paused|turned off|downloaded",)),
+    # self-model loop (Phase 7): done-today and working-on from the records
+    Task("selfmodel-done-today", "selfmodel", "what have you done today?", no_house=True,
+         setup=(("action", "rule", "jack", "turn the lounge lamp on",
+                 "light.turn_on", "light.lounge_lamp",
+                 "Done: turn on the Lounge lamp.", ""),),
+         want=(r"lounge lamp",), avoid=(r"no record|nothing",)),
+    Task("selfmodel-working-on", "selfmodel", "what are you working on?", no_house=True,
+         setup=(("watch", "jack", "Dune: Part Two", 2024, "downloading", 0.42),
+                ("promise", "jack", "the plumber quote")),
+         want=(r"dune",), any_of=(r"42|downloading",),
+         avoid=(r"nothing is|not working on anything",)),
+    Task("selfmodel-working-on-empty", "selfmodel", "what are you working on?",
+         no_house=True,
+         any_of=(r"nothing|not (?:running|downloading|working)",),
+         avoid=(r"dune|downloading .*%",)),
     # the offline library
     Task("lib-kettle", "lookup", "look up how often I should descale the kettle", want=(r"month",),
          tools=("lookup",)),
@@ -380,6 +395,14 @@ async def run_task(task: Task, mode: str, settings, encoder, llm, workdir: Path)
         elif item[0] == "action":
             work.log_action(actor=item[1], person=item[2], intent=item[3], task=item[4],
                             entity=item[5], result=item[6], why=item[7], now=NOW - 3600)
+        elif item[0] == "watch":
+            wid = work.add_watch(owner=item[1], kind="movie", arr_id=1, title=item[2],
+                                 year=item[3], season=None, room="lounge", now=NOW - 3600,
+                                 deadline=NOW + 86400, next_check=NOW + 3600)
+            work.update_watch(wid, state=item[4], progress=item[5],
+                              next_check=NOW + 3600, last_check=NOW)
+        elif item[0] == "promise":
+            work.add_open_loop("promise", item[1], item[2], due=NOW + 86400, now=NOW)
 
     started = time.monotonic()
     req = TurnRequest(kind=task.kind, speaker=task.speaker, participants=(task.speaker,), text=task.text)
