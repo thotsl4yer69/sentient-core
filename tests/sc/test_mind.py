@@ -363,7 +363,7 @@ async def test_heartbeat_says_little_and_acts_only_when_allowed(tmp_path):
         next(t for t in engine.calls[0]["extra"]["response_format"]["json_schema"]["schema"]["properties"]
              ["choice"]["enum"] if t.startswith("pause:"))
     assert await agency.heartbeat_if_due(noon + 1900) == "nothing"
-    assert "already said today" in engine.calls[1]["messages"][1]["content"]
+    assert "already said or did today" in engine.calls[1]["messages"][1]["content"]
     assert await agency.heartbeat_if_due(noon + 3800) == "nothing"
     night = datetime(2026, 12, 15, 23, 30, tzinfo=TZ).timestamp()
     assert await agency.heartbeat_if_due(night) == "not due"  # outside active hours

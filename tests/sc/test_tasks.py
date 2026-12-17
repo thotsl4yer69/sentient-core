@@ -25,7 +25,8 @@ from sc.home import Catalog
 from sc.persona import Capabilities
 from sc.speak import Speaker
 from sc.tasks import Executor, Monitor, Registry, Task, TaskContext
-from sc.tools import ToolContext, registry as tool_registry
+from sc.tools import ToolContext
+from sc.tools import registry as tool_registry
 
 TZ = ZoneInfo("Australia/Melbourne")
 NOON = datetime(2026, 12, 17, 12, 0, tzinfo=TZ).timestamp()
@@ -132,10 +133,10 @@ def reg(**over):
 # ── registry validation ──────────────────────────────────────────────────
 
 def _task(**over):
-    base = dict(name="test_task", description="do a test thing", capability="do test things",
-                args={"type": "object", "properties": {"thing": {"type": "string"}},
+    base = {"name": "test_task", "description": "do a test thing", "capability": "do test things",
+                "args": {"type": "object", "properties": {"thing": {"type": "string"}},
                       "required": ["thing"], "additionalProperties": False},
-                executor=Executor("keep_script", "script.keep_test"))
+                "executor": Executor("keep_script", "script.keep_test")}
     return Task(**{**base, **over})
 
 

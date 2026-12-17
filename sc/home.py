@@ -541,7 +541,18 @@ def parse(text: str, cat: Catalog | None) -> Command | Miss | None:
         dim = re.search(r"\bdim\b", t) is not None
         if not lights:
             return Miss("KEEP has no lights connected to Home Assistant, so nothing was switched.")
-        hits = _find(t, lights) or (lights if len(lights) == 1 else [])
+        hits = _find(t, lights)
+        if not hits and len(lights) == 1:
+            # The only light is a safe guess for "turn the light on", never for
+            # a named room it isn't in ("kitchen light" with only a lounge lamp
+            # must miss, not switch the lounge).
+            m = re.search(r"\b([a-z]+(?: [a-z]+)?) lights?\b", t)
+            qualifier = m.group(1) if m else ""
+            qualifier = re.sub(r"^(?:the|a|an|my|all) ", "", qualifier)
+            light = lights[0]
+            if qualifier in ("", "the", "all") or _has(f" {qualifier} ", norm(light.area)) \
+                    or qualifier in norm(light.name):
+                hits = lights
         if not hits:
             names = ", ".join(i.name for i in lights[:8])
             return Miss(f"No KEEP light matched that, so nothing was switched. Lights: {names}.")
