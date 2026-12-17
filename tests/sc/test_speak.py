@@ -18,7 +18,8 @@ import pytest
 
 from sc import speak
 from sc.config import Settings
-from sc.home import RESULT, HomeControl, parse as parse_house
+from sc.home import RESULT, HomeControl
+from sc.home import parse as parse_house
 from sc.speak import Speaker, SpeakRequest, parse, wants_speak
 from sc.tools import ToolContext, registry, t_speak
 
@@ -156,7 +157,7 @@ def test_volume_cap_and_speak_via_config():
 
 def test_proactive_quiet_hours_presence_and_cap():
     speaker = Speaker(settings())
-    request, refused = speaker.proactive_decision("The bins go out tonight.", now=LATE)
+    _request, refused = speaker.proactive_decision("The bins go out tonight.", now=LATE)
     assert "outside the hours" in refused
     # A dictated message at the same hour is auto-tier and speaks when asked.
     assert speaker.refusal(SpeakRequest("lounge", "dinner's ready"), now=LATE) == ""
