@@ -17,6 +17,14 @@ subset of the people who heard what it came from.
 
 The tables are added with CREATE ... IF NOT EXISTS and the schema version is not bumped, so a
 build without this module opens the same database unchanged (rollback keeps working).
+
+Provenance (Phase 5): facts and core blocks carry ``origin``, derived from the source
+messages. Only ``owner`` lines consolidate — ``ha_assist``/``import``/``test``/``unknown``
+lines are excluded in ``pending()`` and refused in ``add()`` — so Assist talk (anyone in
+the house, collapsed to Jack) can be recalled in session but never becomes a fact about
+Jack. The column is additive; rows from before it read ``unknown`` (honest: their source
+wasn't recorded), stay visible, and are labelled as such in recall. Back up the DB
+before deploying anyway.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sc.memory import MemoryStore, Session
+from sc.memory_gate import OWNER, UNKNOWN, clean_origin, consolidatable, derived_origin
 
 logger = logging.getLogger("sc.facts")
 
@@ -74,13 +83,20 @@ class Fact:
     text: str
     ts: float
     score: float = 0.0
+    origin: str = UNKNOWN   # derived from source messages; pre-Phase-5 rows: unknown
 
 
 @dataclass(frozen=True)
 class Pending:
-    """A session with user lines not yet consolidated."""
+    """A session with owner-origin user lines not yet consolidated."""
     session: Session
-    lines: list[tuple[int, str, str]]   # (message id, speaker, text)
+    lines: list[tuple[int, str, str]]   # (message id, speaker, text), owner origin only
+    origins: tuple[str, ...] = ()       # origin of each line, parallel to lines
+    scanned_upto: int = 0               # last message id looked at, incl. excluded lines
+
+    @property
+    def origin(self) -> str:
+        return derived_origin(self.origins)
 
 
 @dataclass(frozen=True)
@@ -90,6 +106,7 @@ class Block:
     text: str
     ts: float
     reason: str
+    origin: str = UNKNOWN
 
 
 class FactStore:
@@ -101,6 +118,11 @@ class FactStore:
         self.dedupe_threshold = dedupe_threshold
         with store._lock:
             store._db.executescript(_SCHEMA)
+            for table in ("facts", "core_blocks"):   # additive only; old builds ignore it
+                cols = {r[1] for r in store._db.execute(f"PRAGMA table_info({table})")}
+                if "origin" not in cols:
+                    store._db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
         self._ids: list[int] = []
         self._who: list[frozenset[str]] = []
         self._subject: list[str] = []
@@ -165,10 +187,11 @@ class FactStore:
         marks = ",".join("?" * len(ids))
         with self.store._lock:
             rows = self.store._db.execute(
-                f"SELECT id, subject, participants, text, ts FROM facts WHERE id IN ({marks}) ORDER BY {order}",
+                f"SELECT id, subject, participants, text, ts, origin FROM facts WHERE id IN ({marks}) ORDER BY {order}",
                 ids,
             ).fetchall()
-        return [Fact(r[0], r[1], tuple(json.loads(r[2])), r[3], r[4], score.get(r[0], 0.0)) for r in rows]
+        return [Fact(r[0], r[1], tuple(json.loads(r[2])), r[3], r[4], score.get(r[0], 0.0),
+                     clean_origin(r[5])) for r in rows]
 
     def history(self, fact_id: int) -> list[dict]:
         """A fact and everything it replaced, oldest first (for the API and for undoing)."""
@@ -179,22 +202,28 @@ class FactStore:
             while cur is not None and cur not in seen:
                 seen.add(cur)
                 row = self.store._db.execute(
-                    "SELECT id, subject, text, ts, valid_until, superseded_by FROM facts WHERE id=?", (cur,)
+                    "SELECT id, subject, text, ts, valid_until, superseded_by, origin FROM facts WHERE id=?", (cur,)
                 ).fetchone()
                 if row is None:
                     break
                 chain.append({"id": row[0], "subject": row[1], "text": row[2], "ts": row[3],
-                              "valid_until": row[4], "superseded_by": row[5]})
+                              "valid_until": row[4], "superseded_by": row[5],
+                              "origin": clean_origin(row[6])})
                 prev = self.store._db.execute("SELECT id FROM facts WHERE superseded_by=?", (cur,)).fetchone()
                 cur = prev[0] if prev else None
         return list(reversed(chain))
 
     # ── writing ───────────────────────────────────────────────────────────
     def add(self, subject: str, participants: Sequence[str], text: str, *, sources: Sequence[int] = (),
-            importance: float = 0.5, now: float | None = None, replaces: int | None = None) -> int | None:
+            importance: float = 0.5, now: float | None = None, replaces: int | None = None,
+            origin: str = OWNER) -> int | None:
         """Add a fact; with ``replaces`` the old one is superseded in the same transaction.
         A near-duplicate of a current fact with the same audience and subject is a no-op
-        (returns that fact's id)."""
+        (returns that fact's id). Non-owner origins are refused (returns None): facts
+        about a person only ever come from that person's own talk (Phase 5)."""
+        if not consolidatable(origin):
+            logger.warning("refused fact from non-owner origin %r: %r", origin, text[:80])
+            return None
         now = time.time() if now is None else now
         text = " ".join(text.split())[:FACT_MAX_CHARS]
         if len(text) < 4:
@@ -215,9 +244,10 @@ class FactStore:
                             self._drop(replaces)
                         return self._ids[idx]
             cur = db.execute(
-                "INSERT INTO facts(subject, participants, text, ts, sources, importance, embedding) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (subject, json.dumps(sorted(who)), text, now, json.dumps(list(sources)), importance, vec.tobytes()),
+                "INSERT INTO facts(subject, participants, text, ts, sources, importance, embedding, origin) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (subject, json.dumps(sorted(who)), text, now, json.dumps(list(sources)), importance,
+                 vec.tobytes(), clean_origin(origin)),
             )
             fid = int(cur.lastrowid)
             if replaces is not None:
@@ -267,7 +297,10 @@ class FactStore:
     # ── consolidation bookkeeping ─────────────────────────────────────────
     def pending(self, *, idle_s: float, now: float | None = None, max_lines: int = 12) -> list[Pending]:
         """Sessions quiet for ``idle_s`` with user lines after their consolidation mark.
-        At most ``max_lines`` lines each (oldest first); the rest wait for the next pass."""
+        At most ``max_lines`` lines each (oldest first); the rest wait for the next pass.
+        Only owner-origin lines are returned for consolidation; non-owner lines in the
+        batch are skipped but counted in ``scanned_upto`` so the mark still advances
+        past them (they stay in the log/memory, labelled, just never become facts)."""
         now = time.time() if now is None else now
         with self.store._lock:
             rows = self.store._db.execute(
@@ -280,12 +313,20 @@ class FactStore:
             ).fetchall()
             out = []
             for sid, who, started, last, upto in rows:
-                lines = self.store._db.execute(
-                    "SELECT id, speaker, content FROM messages WHERE session_id=? AND role='user' AND id>? "
+                rows = self.store._db.execute(
+                    "SELECT id, speaker, content, origin FROM messages WHERE session_id=? AND role='user' AND id>? "
                     "ORDER BY id LIMIT ?", (sid, upto, max_lines),
                 ).fetchall()
-                out.append(Pending(Session(sid, tuple(json.loads(who)), started, last),
-                                   [(r[0], r[1], r[2]) for r in lines]))
+                kept = [r for r in rows if consolidatable(r[3])]
+                if kept:
+                    out.append(Pending(Session(sid, tuple(json.loads(who)), started, last),
+                                       [(r[0], r[1], r[2]) for r in kept],
+                                       tuple(clean_origin(r[3]) for r in kept),
+                                       scanned_upto=rows[-1][0] if rows else upto))
+                elif rows:
+                    # Nothing consolidatable in this batch: advance past it here, or
+                    # an Assist-only session would be rescanned forever.
+                    self.mark(sid, rows[-1][0])
         return out
 
     def mark(self, session_id: str, upto: int, *, failed: bool = False) -> None:
@@ -301,11 +342,12 @@ class FactStore:
 
     def owner_lines_since(self, owner: str, since: float, *, limit: int = 40) -> list[tuple[str, str]]:
         """(role, text) from sessions where the owner was alone, newest ``limit`` lines, oldest first.
-        Only these feed the self block, which is shown only when the owner is alone."""
+        Only these feed the self block, which is shown only when the owner is alone.
+        Owner origin only: Assist talk collapsed to the owner must not shape her notes."""
         with self.store._lock:
             rows = self.store._db.execute(
                 "SELECT m.role, m.content FROM messages m JOIN sessions s ON s.id = m.session_id "
-                "WHERE s.participants = ? AND m.ts >= ? ORDER BY m.id DESC LIMIT ?",
+                "WHERE s.participants = ? AND m.ts >= ? AND m.origin = 'owner' ORDER BY m.id DESC LIMIT ?",
                 (json.dumps([owner]), since, limit),
             ).fetchall()
         return list(reversed(rows))
@@ -314,35 +356,49 @@ class FactStore:
     def block(self, name: str) -> Block | None:
         with self.store._lock:
             row = self.store._db.execute(
-                "SELECT name, version, text, ts, reason FROM core_blocks WHERE name=? ORDER BY version DESC LIMIT 1",
+                "SELECT name, version, text, ts, reason, origin FROM core_blocks WHERE name=? "
+                "ORDER BY version DESC LIMIT 1",
                 (name,),
             ).fetchone()
-        return Block(*row) if row else None
+        return Block(row[0], row[1], row[2], row[3], row[4], clean_origin(row[5])) if row else None
 
     def block_versions(self, name: str, limit: int = 20) -> list[Block]:
         with self.store._lock:
             rows = self.store._db.execute(
-                "SELECT name, version, text, ts, reason FROM core_blocks WHERE name=? ORDER BY version DESC LIMIT ?",
+                "SELECT name, version, text, ts, reason, origin FROM core_blocks WHERE name=? "
+                "ORDER BY version DESC LIMIT ?",
                 (name, limit),
             ).fetchall()
-        return [Block(*r) for r in rows]
+        return [Block(r[0], r[1], r[2], r[3], r[4], clean_origin(r[5])) for r in rows]
 
-    def set_block(self, name: str, text: str, *, reason: str = "", now: float | None = None) -> int:
+    def set_block(self, name: str, text: str, *, reason: str = "", now: float | None = None,
+                  origin: str = OWNER) -> int:
         now = time.time() if now is None else now
         with self.store._tx() as db:
             row = db.execute("SELECT COALESCE(MAX(version), 0) FROM core_blocks WHERE name=?", (name,)).fetchone()
             version = int(row[0]) + 1
-            db.execute("INSERT INTO core_blocks VALUES (?,?,?,?,?)", (name, version, text.strip(), now, reason))
+            db.execute("INSERT INTO core_blocks(name, version, text, ts, reason, origin) VALUES (?,?,?,?,?,?)",
+                       (name, version, text.strip(), now, reason, clean_origin(origin)))
         return version
 
     def rollback_block(self, name: str, version: int) -> int | None:
         """Make ``version`` current again by copying it as a new version (history stays linear)."""
         with self.store._lock:
-            row = self.store._db.execute("SELECT text FROM core_blocks WHERE name=? AND version=?",
+            row = self.store._db.execute("SELECT text, origin FROM core_blocks WHERE name=? AND version=?",
                                          (name, version)).fetchone()
         if row is None:
             return None
-        return self.set_block(name, row[0], reason=f"rollback to v{version}")
+        return self.set_block(name, row[0], reason=f"rollback to v{version}", origin=row[1])
+
+    def origin_counts(self) -> dict[str, dict[str, int]]:
+        with self.store._lock:
+            db = self.store._db
+            return {
+                "facts": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM facts WHERE valid_until IS NULL GROUP BY origin")},
+                "core_blocks": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM core_blocks GROUP BY origin")},
+            }
 
     def stats(self) -> dict[str, int]:
         with self.store._lock:

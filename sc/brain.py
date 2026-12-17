@@ -189,7 +189,8 @@ class Brain:
             kinds = self.harness.wanted(text)
             if kinds:
                 try:
-                    run = await self.harness.run(text, speaker, session, req.kind, history, kinds)
+                    run = await self.harness.run(text, speaker, session, req.kind, history, kinds,
+                                                 origin=req.origin)
                     from sc.harness import found_block
 
                     found = found_block(run)
@@ -555,7 +556,7 @@ class Brain:
 
                     if reply_matches(turn.agent, reply) is False:
                         logger.warning("turn %s: the reply doesn't carry the calculated figure", turn.id)
-                    self.harness.after(req.text, turn.agent, turn.user)
+                    self.harness.after(req.text, turn.agent, turn.user, origin=req.origin)
                 except Exception:
                     logger.exception("agent follow-up failed")
             logger.info(
@@ -599,6 +600,17 @@ class Brain:
             db_ok = await asyncio.to_thread(self.store.check)
             self._db_check = (time.monotonic(), db_ok)
         active = self.engine.active
+        origins: dict = {}
+        for name, store in (("memory", self.store),
+                            ("mind", getattr(self.mind, "facts", None)),
+                            ("learn", getattr(self.mind, "learn", None) if self.mind else None),
+                            ("work", self.work)):
+            counts = getattr(store, "origin_counts", None)
+            if counts is not None:
+                try:
+                    origins[name] = await asyncio.to_thread(counts)
+                except Exception:   # health must answer even if a count fails
+                    logger.exception("origin counts failed for %s", name)
         return {
             "status": "ok" if (llm["ok"] and db_ok) else "degraded",
             "llm": llm,
@@ -606,6 +618,7 @@ class Brain:
             "active_turn": None if active is None else {"id": active.id, "kind": active.kind},
             "queued": self.engine.queued,
             "memory": await asyncio.to_thread(self.store.stats),
+            "origins": origins,
             "ungrounded_replies": self.ungrounded,
             **({"mind": await asyncio.to_thread(getattr(self.mind, "stats", self.mind.facts.stats))}
                if self.mind is not None else {}),

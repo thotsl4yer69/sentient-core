@@ -10,7 +10,12 @@ Token file (``/etc/sc/tokens``, root-owned, not group/world writable), one per l
 ``chat`` may talk as the token's own user. ``speaker`` may additionally name the
 speaking user(s) per request (only sc-voice should hold it). ``background``
 may run low-priority completions with no persona or memory (only sc-feed
-should hold it)::
+should hold it). ``assist`` marks the Home Assistant bridge: combined as
+``chat+speaker+assist`` on a dedicated ``assist`` line it may assert who is
+speaking, but its turns' memory origin is capped at ``ha_assist`` whatever it
+claims (sc/memory_gate.py:bind_origin, Phase 5)::
+
+    assist   chat+speaker+assist  <...>   # sc-agent, optional; see memory_gate
 
     feed     background    <...>   # sc-feed Tokens are compared
 by SHA-256 digest with ``hmac.compare_digest`` across every entry, and the raw
@@ -29,8 +34,8 @@ from pathlib import Path
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{32,256}")
 _USER = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-SCOPES = frozenset({"chat", "speaker", "admin", "background"})
-SERVICE_SCOPES = frozenset({"speaker", "background"})
+SCOPES = frozenset({"chat", "speaker", "admin", "background", "assist"})
+SERVICE_SCOPES = frozenset({"speaker", "background", "assist"})
 
 
 class AuthError(Exception):

@@ -14,7 +14,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from sc.memory import Memory, Message, Session
-from sc.memory_gate import as_told
+from sc.memory_gate import OWNER, as_told, provenance_label
 
 VOICE_RULES = (
     "This is a spoken conversation. Reply in one to three short sentences that sound "
@@ -146,9 +146,14 @@ def build_messages(
             lines.append(block)
     if memories:
         lines.append("")
-        lines.append("## Things you remember (what people told you; may be out of date)")
+        lines.append("## Things you remember (with where each came from; may be out of date)")
         for m in sorted(memories, key=lambda m: m.ts):
-            lines.append(f"- {_when(m.ts, tz, now)}, {m.speaker.capitalize()} said: \"{as_told(m.text)}\"")
+            origin = getattr(m, "origin", OWNER)
+            if origin == OWNER:
+                lines.append(f"- {_when(m.ts, tz, now)}, {m.speaker.capitalize()} said: \"{as_told(m.text)}\"")
+            else:
+                label = provenance_label(origin, speaker=m.speaker, viewer=speaker)
+                lines.append(f"- {_when(m.ts, tz, now)}, {label}: \"{as_told(m.text)}\"")
         lines.append("Use these only if they're relevant. Don't recite them unprompted.")
     messages = [{"role": "system", "content": "\n".join(lines)}]
     for item in history:

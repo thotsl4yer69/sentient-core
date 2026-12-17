@@ -11,6 +11,11 @@ the one loaded model does the work with grammar-constrained JSON.
 * Self block: once a night, from the owner-alone conversations of the last day, the model may
   change at most a few lines of her own notes on working with the owner. Every version is kept.
 * "Forget that ..." from a person retires the closest matching fact they can see.
+
+Provenance (Phase 5): consolidation and learning only ever see owner-origin lines
+(sc/facts.py:pending, sc/learn.py), and every fact/lesson/episode they write carries
+that origin. Assist talk stays recallable in session, labelled, but never becomes a
+fact or lesson about Jack — the accepted cost of Assist identity collapse.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ from sc.learn import (
 )
 from sc.llm import LLMError
 from sc.memory import Session, asks_about_self, is_small_talk
-from sc.memory_gate import grounded
+from sc.memory_gate import OWNER, grounded
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.mind")
@@ -246,7 +251,13 @@ class Mind:
                            + "\n".join(episode_line(e, self.tz) for e in eps))
         related = self.facts.recall(session, text, k=top_k, min_score=s.mind_facts_min_score)
         shown = {ln for block in out for ln in block.splitlines()}
-        extra = [f"- {f.text}" for f in related if f"- {f.text}" not in shown]
+        extra = []
+        for f in related:
+            if f"- {f.text}" in shown:
+                continue
+            when = datetime.fromtimestamp(f.ts, self.tz).strftime("%-d %b %Y")
+            src = "from what they told you" if f.origin == OWNER else "source not recorded"
+            extra.append(f"- {f.text} (saved {when}, {src})")
         if extra:
             out.append("## Facts that may be relevant (may be out of date)\n" + "\n".join(extra))
         return out
@@ -318,17 +329,19 @@ class Mind:
                 try:
                     if op["op"] == "add":
                         fid = await asyncio.to_thread(self.facts.add, op["subject"], subjects, op["text"],
-                                                      sources=sources)
+                                                      sources=sources, origin=p.origin)
                     elif op["op"] == "update":
                         fid = await asyncio.to_thread(self.facts.add, op["subject"], subjects, op["text"],
-                                                      sources=sources, replaces=candidates[op["ref"] - 1].id)
+                                                      sources=sources, replaces=candidates[op["ref"] - 1].id,
+                                                      origin=p.origin)
                     else:
                         fid = await asyncio.to_thread(self.facts.retire, [candidates[op["ref"] - 1].id])
                     if fid:
                         applied += 1
                 except Exception:  # one bad op must not lose the rest
                     logger.exception("consolidation op failed: %s", op)
-            await asyncio.to_thread(self.facts.mark, p.session.id, max(sources))
+            await asyncio.to_thread(self.facts.mark, p.session.id,
+                                    max([*sources, p.scanned_upto]))
             logger.info("consolidated %s: %d line(s) -> %d op(s)", p.session.id, len(p.lines), len(ops))
         self.last_run["consolidate"] = time.time()
         return applied
@@ -363,7 +376,8 @@ class Mind:
             logger.info("self block kept: %s", reason)
             return f"kept: {reason}"
         why = " ".join(str(data.get("why", "")).split())[:120]
-        version = await asyncio.to_thread(self.facts.set_block, SELF_BLOCK, accepted, reason=f"{reason}; {why}")
+        version = await asyncio.to_thread(self.facts.set_block, SELF_BLOCK, accepted,
+                                          reason=f"{reason}; {why}", origin=OWNER)
         logger.info("self block v%d: %s", version, reason)
         return f"updated v{version}: {reason}"
 
@@ -388,7 +402,8 @@ class Mind:
                 return done
             got = parse_lesson(raw)
             if got:
-                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], got[1], source=c.message_id)
+                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], got[1],
+                                              source=c.message_id, origin=c.origin)
                 logger.info("lesson %d: %s", lid, got[0])
                 done["lessons"] += 1
             await asyncio.to_thread(self.learn.mark_lessons, c.session_id, c.message_id)
@@ -411,7 +426,7 @@ class Mind:
             elif summary == "":
                 await asyncio.to_thread(self.learn.mark_episode, q.session.id)
             else:
-                await asyncio.to_thread(self.learn.add_episode, q.session, summary)
+                await asyncio.to_thread(self.learn.add_episode, q.session, summary, origin=OWNER)
                 done["episodes"] += 1
         self.last_run["learn"] = time.time()
         return done

@@ -9,9 +9,18 @@ Two rules, enforced by code rather than by asking the model nicely:
 2. **Only real talk becomes memory.** Every stored line carries where it came from (``origin``).
    Test runs, evals and acceptance checks (``test``) never write anything; Home Assistant voice
    (``ha_assist``) is kept but marked, so it can be told apart or removed later. An unknown
-   origin fails closed: it is ``unknown``, never ``owner``, and writes nothing. A turn with no
-   origin at all is assigned ``owner`` by the API only because the bearer token already proved
-   who is talking (sc/api.py); a client-supplied origin that isn't recognised gets no such trust.
+   origin fails closed: it is ``unknown``, never ``owner``, and writes nothing.
+
+   Phase 5 binds origin to the credential's principal (``bind_origin``): the credential
+   sets a ceiling (a person's ``chat`` scope and sc-voice's ``speaker`` scope may reach
+   ``owner``; the ``assist`` scope may reach only ``ha_assist``; anything else is
+   ``unknown``). A client-supplied origin can only *downgrade* from that ceiling --
+   marking a turn ``test`` or ``ha_assist`` -- never upgrade past it, and ``import``
+   is not client-suppliable at all (only sc/migrate.py mints it, in code). Derived
+   stores (facts, lessons, episodes, notes, jobs) carry the origin of the lines they
+   came from; consolidation and learning exclude every non-``owner`` origin, so
+   Assist/import/test noise can be recalled in session, labelled as what it is, but
+   never becomes a "fact about Jack".
 """
 
 from __future__ import annotations
@@ -40,6 +49,87 @@ def clean_origin(value: object) -> str:
 def accept(origin: str) -> bool:
     """May a line with this origin be logged and remembered?"""
     return clean_origin(origin) in _WRITES
+
+
+# Trust order for downgrade checks. ``test``/``unknown`` write nothing, so they sit
+# below every origin that does; ``ha_assist`` and ``import`` are kept but never
+# consolidated, so they sit below ``owner``.
+_RANK = {UNKNOWN: 0, TEST: 1, HA_ASSIST: 2, IMPORT: 2, OWNER: 3}
+
+
+def principal_ceiling(scopes) -> str:
+    """The most-trusted origin a token with these scopes may claim (sc/auth.py).
+
+    ``assist`` wins over ``chat``/``speaker``: a dedicated Home Assistant token
+    (``assist chat+speaker+assist``) may assert the speaker is Jack, but its turns
+    are still ``ha_assist`` — identity collapse is accepted, provenance is not faked.
+    Until such a token exists sc-agent uses Jack's token and downgrades itself to
+    ``ha_assist`` per request, which ``bind_origin`` still allows."""
+    have = frozenset(scopes or ())
+    if "assist" in have:
+        return HA_ASSIST
+    if have & {"chat", "speaker"}:
+        return OWNER
+    return UNKNOWN
+
+
+def bind_origin(supplied: object, scopes) -> str:
+    """The origin for a turn: bound to the token principal, downgrade-only.
+
+    No supplied origin -> the principal's ceiling (the token proved who this is).
+    A supplied origin at or below the ceiling is honoured (``test`` marking, the
+    Assist bridge marking itself ``ha_assist``). Anything above the ceiling is
+    clamped to it — a client cannot upgrade itself to ``owner``. Garbage and
+    client-supplied ``import`` fail closed to ``unknown`` (Phase 2 behaviour)."""
+    ceiling = principal_ceiling(scopes)
+    if supplied is None or (isinstance(supplied, str) and not supplied.strip()):
+        return ceiling
+    want = clean_origin(supplied)
+    if want in (UNKNOWN, IMPORT):
+        return UNKNOWN
+    return want if _RANK[want] <= _RANK[ceiling] else ceiling
+
+
+def derived_origin(origins) -> str:
+    """Origin of something distilled from lines with ``origins``: the least trusted
+    source wins, so one Assist/import line in the batch taints the result. No
+    sources at all is ``unknown``, never ``owner``."""
+    cleaned = [clean_origin(o) for o in origins or ()]
+    if not cleaned:
+        return UNKNOWN
+    return min(cleaned, key=lambda o: _RANK[o])
+
+
+def consolidatable(origin: str) -> bool:
+    """May lines with this origin become facts/lessons about a person? Owner only:
+    ``ha_assist`` (anyone in the house, collapsed to Jack), ``import``, ``test``
+    and ``unknown`` are excluded from consolidation and learning (plan Phase 5)."""
+    return clean_origin(origin) == OWNER
+
+
+def provenance_label(origin: str, *, speaker: str = "", viewer: str = "",
+                     source: str = "") -> str:
+    """How she says where a recalled item came from ("how do you know that?").
+
+    ``source`` is a note's kind (asked|research|download); ``speaker``/``viewer``
+    decide "you told me" vs "Jack told me". Assist lines are never attributed to
+    Jack personally — anyone in the house could have said them."""
+    if source == "research":
+        return "I researched this"
+    if source == "download":
+        return "from a download update"
+    who = speaker.strip().lower()
+    mine = bool(who) and who == viewer.strip().lower()
+    o = clean_origin(origin)
+    if source == "asked":
+        return "from your notes" if mine or not who else f"from {who.capitalize()}'s notes"
+    if o == OWNER:
+        return "you told me" if mine else (f"{who.capitalize()} told me" if who else "you told me")
+    if o == HA_ASSIST:
+        return "someone said this through Home Assistant"
+    if o == IMPORT:
+        return "from an older imported memory"
+    return "I have this saved, but its source wasn't recorded"
 
 
 # ── questions about the speaker's own life ───────────────────────────────

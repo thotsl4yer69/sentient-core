@@ -6,7 +6,8 @@ synthesised on the Orin. Run as the sc user with v3's venv:
 1. a Piper voice (not the assistant's) says "Hey Jarvis" + a question
 2. the wake word model must fire on "Hey Jarvis" and stay quiet on silence
 3. whisper-server (sc-stt) transcribes the question
-4. sc-core answers it as a voice turn for jack
+4. sc-core answers it as a voice turn for jack, marked sc_origin="test" so the
+   turn is never logged or remembered (Phase 5 test sealing)
 5. the assistant's Piper voice speaks the answer (audio length checked)
 Only the microphone and speaker hardware are not exercised.
 """
@@ -67,7 +68,7 @@ async def main() -> int:
     await stt.close()
 
     token = Path(s.token_file).read_text().strip()
-    core = CoreClient(s.core_url, token, s.speaker, s.participants)
+    core = CoreClient(s.core_url, token, s.speaker, s.participants, origin="test")
     t0 = time.monotonic()
     first, parts = None, []
     async for chunk in core.stream(text or QUESTION):
