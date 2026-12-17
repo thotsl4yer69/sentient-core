@@ -31,7 +31,8 @@ COMMAND = "sc/home/cmd"
 RESULT = "sc/home/result"
 REFRESH = "sc/home/refresh"
 # KEEP scripts that are tools, not scenes someone runs by name.
-NOT_SCENES = ("script.keep_play_movie", "script.keep_find_radio_sensors", "script.keep_cortana_media")
+NOT_SCENES = ("script.keep_play_movie", "script.keep_find_radio_sensors", "script.keep_cortana_media",
+              "script.keep_cortana_speak")
 STALE_S = 900.0  # a catalog older than this is not trusted (Home Assistant republishes every minute)
 
 _SYNONYMS = [(r"\b(telly|television)\b", "tv"), (r"\blamps?\b", "light"), (r"\bspeakers\b", "speaker"),
@@ -87,6 +88,16 @@ class Catalog:
     modes: list[str]
     mode: str
     ts: float
+    # Who is home, when KEEP publishes it (Phase 6): person name -> "home"/"not_home".
+    # Empty means presence isn't published yet, which is not the same as nobody home.
+    presence: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def anyone_home(self) -> bool | None:
+        """True/False when presence is known, None when KEEP doesn't publish it yet."""
+        if not self.presence:
+            return None
+        return any(state == "home" for state in self.presence.values())
 
     @classmethod
     def parse(cls, payload: bytes | str) -> Catalog:
@@ -100,8 +111,15 @@ class Catalog:
                         state=str(raw.get("state") or ""), title=str(raw.get("title") or ""))
             item.aliases = _aliases(item)
             items.append(item)
+        presence: dict[str, str] = {}
+        raw_presence = data.get("presence")
+        if isinstance(raw_presence, dict):
+            presence = {str(k): str(v) for k, v in raw_presence.items()}
+        for item in items:  # person.* items in the catalog count too
+            if item.domain == "person" and item.state:
+                presence.setdefault(item.id.split(".", 1)[1], item.state)
         return cls(items=items, modes=[str(m) for m in data.get("modes", [])], mode=str(data.get("mode") or ""),
-                   ts=float(data.get("ts") or time.time()))
+                   ts=float(data.get("ts") or time.time()), presence=presence)
 
     def of(self, *domains: str) -> list[Item]:
         return [i for i in self.items if i.domain in domains]
@@ -320,15 +338,22 @@ class HomeControl:
         if cat is None:
             return None
         scenes = [re.sub(r"^KEEP:\s*", "", i.name) for i in cat.of("script") if i.id not in NOT_SCENES]
+        can_speak = any(i.id == "script.keep_cortana_speak" for i in cat.of("script"))
         lines = ["## The house (KEEP, through Home Assistant)",
                  "You can run these when someone asks: " + ", ".join(scenes) + "; set House Mode ("
                  + "/".join(cat.modes) + "); pause, resume, stop, mute and change the volume of the media "
                  "players; turn lights on and off; play films from the movie archive; play music on Spotify (through the "
-                 "Echo speakers); open TV apps; play shows and films from Jellyfin on the TV, Kodi or the Samsung. You only change something when the latest message asks for it; "
+                 "Echo speakers); open TV apps; play shows and films from Jellyfin on the TV, Kodi or the Samsung"
+                 + ("; speak a message through the house speakers by room when someone asks "
+                    "(\"tell the lounge dinner's ready\"; Echo rooms hear Alexa's voice)" if can_speak else "")
+                 + ". You only change something when the latest message asks for it; "
                  "what Home Assistant actually did is under 'Just now in the house'. Never claim a change it "
                  "doesn't confirm."]
         if cat.mode:
             lines.append(f"House Mode: {cat.mode}.")
+        if cat.presence:
+            home_now = sorted(name for name, state in cat.presence.items() if state == "home")
+            lines.append("Home now: " + (", ".join(home_now) if home_now else "nobody") + ".")
         playing = [f"{i.name} ({i.area or 'no room'}) {i.state}" + (f": {i.title}" if i.title else "")
                    for i in cat.of("media_player") if i.state not in ("", "unavailable", "unknown")]
         if playing:
