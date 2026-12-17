@@ -527,7 +527,7 @@ is talking, any voice or chat turn pre-empts it, and it adds no model, service o
 * **Heartbeat**: every 30 minutes from 8 AM to 10 PM, while idle, she looks at the time, the house
   and the senses plus `personality/heartbeat.md`, and usually says nothing. At most 4 notices a day,
   published on MQTT `sc/cortana/notice` (`{"text": ..., "ts": ...}`). She acts by herself only on
-  entity ids listed in `heartbeat_actions` (empty by default). No private facts go into it.
+  tool ids listed in `heartbeat_actions` (empty by default; section 26). No private facts go into it.
 
 Learning from use (`sc/learn.py`, `learn = true`, since 2026-12-16), the parts of Hermes Agent that
 fit a 4B model with a 4096-token context. No tool calls (small models claim saves they never make):
@@ -665,8 +665,9 @@ dictated speaks when asked, at any hour; timers and genuine alerts
 (`speak_volume_cap`, per-room `speak_volume_caps`), messages over
 `speak_max_chars` (240) are refused rather than truncated, and a per-room rate
 limit (`speak_min_interval_s`) stops a looping job chanting at the house. The
-daily count and rate limit are RAM-only, like the heartbeat's: a restart resets
-them.
+speak daily count and rate limit are RAM-only: a restart resets them. (The
+heartbeat's own cap and don't-repeat list persist in SQLite since section 26,
+and heartbeat speech must pass both caps.)
 
 Notices (`sc/cortana/notice`) now carry `kind`, `room`, `priority`, `speak`,
 `target`, `speak_via` and `volume` alongside `text`/`ts`/`by`. The HA automation
@@ -835,3 +836,84 @@ already knows bin night, and its state wording. Acceptance: add one new
 task end-to-end by registry entry + KEEP script only; disable a task in
 config and she honestly says she can't do it; a guest asking for a household
 task is refused; "unlock the front door" is refused and nothing is sent.
+
+## 26. Heartbeat initiative with trusted actions (`heartbeat`)
+
+The heartbeat (`sc/agency.py`) is her initiative within limits: every
+`heartbeat_interval_s` (30 min) while idle, one grammar-constrained model call
+chooses nothing, one short spoken-or-notified message, or one trusted action.
+Silence is the normal answer; `personality/heartbeat.md` is the policy Jack
+edits (download-ready, fire-ban tomorrow, bins night, Away-but-playing,
+late-evening TV, forgotten morning lights, camera/radio alerts). What she sees:
+time, the house, who is home (presence, below), fact sensors KEEP publishes
+(bins/fire), senses, her open loops (timers due within a day, downloads running
+or finished in the last day, research queued or finished — from SQLite, no
+memories or facts), and what she already said or did today.
+
+**Hours and cap.** Saying and acting have separate hours. Proactive speech is
+08:00–22:00 (`heartbeat_say_hours`, defaulting to `speak_active_hours`), at most
+4 says + trusted actions a day together (`heartbeat_max_per_day`), and
+presence-gated: nobody home, or outside say hours, means the notice is a
+persistent notification only, never speech. Acting runs inside
+`heartbeat_act_hours` (default `heartbeat_active_hours`, 08:00–22:00); the tick
+window is the union, so extending active + act hours to 23:30 lets a trusted
+late-night pause fire at 22:30 while speech still stops at 22:00. The cap, the
+said-today list and the acted-today list persist in SQLite (`heartbeat_state`),
+so a restart neither resets the cap nor makes her repeat a notice or re-run the
+same trusted action that day. (With `work = false` there is no workspace and
+the state is RAM-only; she logs that loudly once.)
+
+**Trusted actions are tool ids, and ship empty.** `heartbeat_actions` lists
+exact tool ids — `pause:media_player.mami_minutes_tv`,
+`light_off:light.lounge_lamp` — one action each. Trusting a TV entity used to
+allow pause, quieter, resume and turn-off alike; a bare entity id from an
+older config now trusts nothing and is logged with the fix. Only
+quietening/stopping verbs can be trusted (`pause`, `quieter`, `off`,
+`light_off`, `light_dim`); House Mode, scenes, heating and locks are never
+heartbeat actions, whatever is listed, and KEEP's command re-check remains the
+second allowlist gate. Before acting she refuses a catalog older than
+`heartbeat_catalog_max_age_s` (300 s; KEEP republishes every minute) — acting
+on stale state is how a pause lands on a TV someone just turned back on. A
+trusted action is quiet: notification only (`kind: heartbeat_action`,
+`speak: false`), never announced. Notices carry `kind`/`owner`/`priority`/
+`room` (`heartbeat_owner` default `mind_owner`, `heartbeat_room` default
+`speak_default_room`); the HA notice automation routes on them (section 23).
+
+**Why the default is empty.** Acting unprompted on a fresh install — before
+presence is published, before entity ids are checked against the live catalog,
+before a week of notices has shown her judgement is welcome — is consequential
+in a way noticing is not. So the recommended first list (pause the lounge TV
+late-night, turn off forgotten lights in the morning; download-ready and
+fire-ban are spoken notices, not actions) is ready to paste in
+`sc.toml.example`, commented out, with the hours extension it needs. Paste it
+only after checking every entity id against the live catalog: a wrong id is
+inert (the tool is only offered when that entity is in the catalog in the right
+state), but a right id for the wrong room is a surprise at 10:30 PM.
+
+**The actions log, and "why did you do that?"** Every heartbeat say/action/
+refusal and every `decide` choice is written to the `actions` table in the
+workspace (ts, actor, person, intent, task/entity, result, why; kept 90 days).
+"Why did you pause the TV?", "why did you say that?" and "what have you done
+today?" are answered by rules from that record — the owner sees every action,
+anyone else only actions that were for them — never from the model's memory of
+itself. Full action writers (rules, tools, jobs) and the self-model loop are
+Phase 7; this is the minimal writer heartbeat + decide share with it.
+
+**Setup (Jack, once).** HA side is catalog data only (`deploy/home-assistant/`
+Phase 4): publish `person.jack` presence (the "Jack is home" chip's entity)
+and bins/fire fact sensors in KEEP's catalog; confirm the notice automation is
+the live one. Then, when ready, paste the trusted list into `/etc/sc/sc.toml`
+and restart sc-core. No new scripts, topics or HA branches: trusted actions
+ride `sc/home/cmd` as ordinary catalog commands.
+
+**Verify live:** the entity behind "Jack is home" and that `person.jack`
+reports `home`/`not_home` (zone names are mapped in the catalog snippet);
+which entities know bin night and tomorrow's fire danger/total fire ban; the
+lounge TV and light entity ids before pasting the trusted list; catalog
+republish cadence (must be well under the 5-minute freshness limit).
+Acceptance: TV left playing in Away mode is mentioned once, not every 30
+minutes; with the trusted list pasted, the late-evening pause fires quietly and
+is logged; "why did you pause the TV?" is answered from the record; nobody home
+means notification, not speech; restarting sc-core mid-day does not reset the
+4/day cap or repeat a notice. Review a week of notices with Jack — annoyance
+is checklist/config tuning, not code.

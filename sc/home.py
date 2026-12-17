@@ -317,6 +317,19 @@ class HomeControl:
             return None
         return cat
 
+    @property
+    def last_catalog(self) -> Catalog | None:
+        """The newest catalog received, however old. Callers that act unprompted
+        (the heartbeat) check its age themselves against their own, stricter limit
+        and refuse on stale state; everyone else should use ``catalog``."""
+        return self._catalog
+
+    def catalog_age_s(self, now: float | None = None) -> float | None:
+        """Seconds since the catalog's own timestamp, or None if none arrived."""
+        if self._catalog is None:
+            return None
+        return (time.time() if now is None else now) - self._catalog.ts
+
     def _on_catalog(self, topic: str, payload: bytes) -> None:
         try:
             self._catalog = Catalog.parse(payload)

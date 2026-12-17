@@ -49,10 +49,25 @@ memory_min_score = 0.35
 # mind_consolidate_idle_s = 300.0  # a conversation must be this quiet before facts are updated
 # mind_reflect_hour = 3            # nightly revision of her notes (at most 3 lines change)
 # decide = true                    # "it's too dark in here" -> she picks one KEEP action, or nothing
-# heartbeat = true                 # looks at the house every 30 min, 8 AM-10 PM; speaks rarely
-# heartbeat_active_hours = "08:00-22:00"
-# heartbeat_max_per_day = 4
-# heartbeat_actions = []           # entity ids she may act on by herself, e.g. ["media_player.mami_minutes_tv"]
+# heartbeat = true                 # checks the house every 30 min; silence is the normal answer
+# heartbeat_active_hours = "08:00-22:00"   # tick window (see act hours below)
+# heartbeat_say_hours = ""         # "" = speak_active_hours: proactive speech 08:00-22:00,
+#                                  # presence-gated, max 4/day; outside it, notification only
+# heartbeat_act_hours = ""         # "" = heartbeat_active_hours
+# heartbeat_max_per_day = 4        # says + trusted actions together; persists across restarts
+# heartbeat_catalog_max_age_s = 300  # refuse to act on a house catalog older than 5 minutes
+# heartbeat_room = "lounge"        # "" = speak_default_room
+# Trusted heartbeat actions (README section 26): TOOL ids, one exact action each —
+# never a bare entity id (trusting a TV must not also trust turning it off; a bare
+# entity id from an older config is ignored and logged). Only quietening/stopping
+# verbs can be trusted; House Mode, scenes, heating and locks never. Ships EMPTY:
+# she notices but does not act until this is pasted in deliberately. Recommended
+# first list — CHECK every entity id against the live catalog first (the lounge TV
+# and light ids below are the catalog fixture's, verify live), and add one
+# light_off entry per light she may turn off when forgotten:
+# heartbeat_active_hours = "08:00-23:30"   # tick late enough for the late-night pause
+# heartbeat_act_hours = "08:00-23:30"      # acting may run to 23:30; speech still stops 22:00
+# heartbeat_actions = ["pause:media_player.mami_minutes_tv", "light_off:light.lounge_lamp"]
 
 # House, senses and media (README sections 15 and 19). All off by default; the MQTT
 # bus to Home Assistant is only created when home_control or senses is on. The MQTT

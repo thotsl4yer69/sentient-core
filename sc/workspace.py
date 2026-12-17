@@ -1,5 +1,6 @@
 """What the harness keeps between turns: notes, timers, skills, background jobs, talk summaries,
-pending confirmations and download watches (sc/requests.py).
+pending confirmations, download watches (sc/requests.py), the actions log and the
+heartbeat's persisted state (sc/agency.py, Phase 4; full action writers are Phase 7).
 
 Shares MemoryStore's connection and lock, like sc/learn.py. Every table is CREATE ... IF NOT EXISTS
 and the schema version is unchanged, so an older build opens the same database (a code rollback
@@ -115,6 +116,28 @@ CREATE TABLE IF NOT EXISTS talk_summaries (
     text TEXT NOT NULL,
     ts REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    actor TEXT NOT NULL,            -- heartbeat | decide | rule | tool | job (Phase 7 fills the rest)
+    person TEXT NOT NULL DEFAULT '',-- who it was for / who asked; heartbeat rows belong to the owner
+    intent TEXT NOT NULL DEFAULT '',-- what prompted it, in plain words
+    task TEXT NOT NULL DEFAULT '',  -- tool/task id, e.g. pause:media_player.mami_minutes_tv, or say
+    entity TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',-- what actually happened, incl. refusals and unconfirmed sends
+    why TEXT NOT NULL DEFAULT '',   -- the chooser's one-line reason, when there was one
+    notice_id TEXT                  -- sc/cortana/notice correlation, when a notice was published
+);
+CREATE INDEX IF NOT EXISTS actions_ts ON actions(ts);
+CREATE INDEX IF NOT EXISTS actions_person ON actions(person, ts);
+CREATE TABLE IF NOT EXISTS heartbeat_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    day TEXT NOT NULL DEFAULT '',   -- local YYYY-MM-DD the count/said/acted belong to
+    count INTEGER NOT NULL DEFAULT 0,
+    said TEXT NOT NULL DEFAULT '[]',   -- JSON list: messages + "(did) ..." lines, for dedupe
+    acted TEXT NOT NULL DEFAULT '[]',  -- JSON list: tool ids already run today, for dedupe
+    last_ts REAL NOT NULL DEFAULT 0
+);
 """
 
 _FTS = "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(text, tokenize='porter unicode61')"
@@ -197,6 +220,28 @@ class Watch:
 
 _WATCH_COLS = ("id, owner, kind, arr_id, title, year, season, room, state, progress, size_bytes, "
                "created, deadline, next_check, failures, warn_polls, stall_since, verify_since")
+
+
+@dataclass(frozen=True)
+class ActionRecord:
+    id: int
+    ts: float
+    actor: str
+    person: str
+    intent: str
+    task: str
+    entity: str
+    result: str
+    why: str
+
+
+@dataclass(frozen=True)
+class HeartbeatRecord:
+    day: str
+    count: int
+    said: tuple[str, ...]
+    acted: tuple[str, ...]
+    last_ts: float
 
 
 @dataclass(frozen=True)
@@ -541,6 +586,109 @@ class WorkStore:
             return bool(cur.rowcount)
 
 
+    # ── actions log (Phase 4 minimal writers: heartbeat + decide; Phase 7 the rest) ──
+    def log_action(self, *, actor: str, person: str = "", intent: str = "", task: str = "",
+                   entity: str = "", result: str = "", why: str = "",
+                   notice_id: str | None = None, now: float | None = None) -> int:
+        """Record one thing she did (or refused), so "why did you do that?" has an
+        answer grounded in a record, not the model's memory of itself. Kept 90 days
+        (capability plan section 7.10); pruning rides along with each insert."""
+        now = time.time() if now is None else now
+        clean = lambda text, cap: " ".join(str(text).split())[:cap]
+        with self.store._tx() as db:
+            aid = db.execute(
+                "INSERT INTO actions(ts, actor, person, intent, task, entity, result, why, notice_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, clean(actor, 40), clean(person, 60).lower(), clean(intent, 300),
+                 clean(task, 160), clean(entity, 160), clean(result, 600), clean(why, 200),
+                 notice_id)).lastrowid
+            db.execute("DELETE FROM actions WHERE ts<?", (now - 90 * 86400,))
+            return int(aid)
+
+    def recent_actions(self, *, person: str, owner: str = "", limit: int = 8,
+                       since: float | None = None) -> list[ActionRecord]:
+        """Newest first. The owner sees every action; anyone else sees only actions
+        that were for them (a decide they prompted), never another person's."""
+        person, owner = person.lower(), owner.lower()
+        where, args = [], []
+        if not owner or person != owner:
+            where.append("person=?")
+            args.append(person)
+        if since is not None:
+            where.append("ts>=?")
+            args.append(since)
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        with self.store._lock:
+            rows = self.store._db.execute(
+                f"SELECT id, ts, actor, person, intent, task, entity, result, why FROM actions "
+                f"{clause} ORDER BY ts DESC, id DESC LIMIT ?", (*args, max(1, limit))).fetchall()
+        return [ActionRecord(*r) for r in rows]
+
+    # ── heartbeat state (cap + dedupe survive a restart) ──────────────────
+    def heartbeat_state(self) -> HeartbeatRecord:
+        with self.store._lock:
+            r = self.store._db.execute(
+                "SELECT day, count, said, acted, last_ts FROM heartbeat_state WHERE id=1").fetchone()
+        if r is None:
+            return HeartbeatRecord("", 0, (), (), 0.0)
+        try:
+            said = tuple(str(x) for x in json.loads(r[2]))
+            acted = tuple(str(x) for x in json.loads(r[3]))
+        except (TypeError, ValueError):
+            said, acted = (), ()
+        return HeartbeatRecord(r[0], int(r[1]), said, acted, float(r[4]))
+
+    def save_heartbeat_state(self, *, day: str, count: int, said: list[str], acted: list[str],
+                             last_ts: float) -> None:
+        with self.store._tx() as db:
+            db.execute(
+                "INSERT INTO heartbeat_state(id, day, count, said, acted, last_ts) VALUES (1, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET day=excluded.day, count=excluded.count, "
+                "said=excluded.said, acted=excluded.acted, last_ts=excluded.last_ts",
+                (day, int(count), json.dumps(list(said)[-12:]), json.dumps(list(acted)[-12:]),
+                 float(last_ts)))
+
+    # ── open loops for the heartbeat prompt ───────────────────────────────
+    def open_loops(self, *, now: float) -> dict[str, list[dict]]:
+        """What is still in flight, in plain dicts for sc/agency.py to render:
+        timers due within a day (or overdue), downloads running or finished in the
+        last day, research queued or finished in the last day. No memories/facts:
+        the heartbeat speaks to whoever is in the room."""
+        with self.store._lock:
+            db = self.store._db
+            timers = db.execute(
+                "SELECT owner, label, due FROM timers WHERE fired IS NULL AND cancelled IS NULL "
+                "AND due<=? ORDER BY due LIMIT 5", (now + 86400,)).fetchall()
+            live = db.execute(
+                "SELECT owner, kind, title, year, state, progress, room FROM request_watches "
+                "WHERE notified IS NULL ORDER BY created LIMIT 5").fetchall()
+            finished = db.execute(
+                "SELECT owner, kind, title, year, state, result, notified, room FROM request_watches "
+                "WHERE notified IS NOT NULL AND notified>=? ORDER BY notified DESC LIMIT 3",
+                (now - 86400,)).fetchall()
+            research = db.execute(
+                "SELECT owner, payload, status, result, updated FROM jobs WHERE kind='research' "
+                "AND (status='queued' OR (status='done' AND updated>=?)) "
+                "ORDER BY updated DESC LIMIT 4", (now - 86400,)).fetchall()
+        loops: dict[str, list[dict]] = {
+            "timers": [{"owner": r[0], "label": r[1], "due": r[2]} for r in timers],
+            "downloads": [{"owner": r[0], "kind": r[1], "title": r[2], "year": r[3],
+                           "state": r[4], "progress": r[5], "room": r[6], "finished": None}
+                          for r in live]
+            + [{"owner": r[0], "kind": r[1], "title": r[2], "year": r[3], "state": r[4],
+                "result": r[5], "finished": r[6], "room": r[7]} for r in finished],
+            "research": [],
+        }
+        for owner, payload, status, result, updated in research:
+            try:
+                task = str(json.loads(payload).get("task", ""))
+            except (TypeError, ValueError, AttributeError):
+                task = ""
+            loops["research"].append({"owner": owner, "task": task[:120], "status": status,
+                                       "result": " ".join(str(result).split())[:200],
+                                       "updated": updated})
+        return loops
+
     def stats(self) -> dict[str, int]:
         with self.store._lock:
             db = self.store._db
@@ -554,4 +702,5 @@ class WorkStore:
                     "SELECT COUNT(*) FROM pending_actions WHERE resolved IS NULL").fetchone()[0],
                 "download_watches": db.execute(
                     "SELECT COUNT(*) FROM request_watches WHERE notified IS NULL").fetchone()[0],
+                "actions": db.execute("SELECT COUNT(*) FROM actions").fetchone()[0],
             }

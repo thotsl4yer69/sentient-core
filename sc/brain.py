@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo
 
 from sc import media
 from sc.config import Settings
@@ -174,7 +175,10 @@ class Brain:
                                                     "media_player.mami_minutes_tv",
                                                     f"play {play_query} from Jellyfin"), speaker, wait)
         just_now = None
-        if note:
+        if note and note.startswith(("From your actions log", "Your actions log")):
+            just_now = ("## Why you did that\n" + note + "\nAnswer their question from that record, "
+                        "plainly and briefly. Don't quote this note.")
+        elif note:
             just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
                         "as a fact. Don't offer to try, don't promise anything else, and don't quote this note.")
         elif forgot:
@@ -332,6 +336,21 @@ class Brain:
         (for requests that clearly want media but matched nothing) the model picks a
         media tool, which may hand back a download request."""
         wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+        # "Why did you do that?" / "what have you done today?" — answered by rules
+        # from the actions log (sc/agency.py, sc/workspace.py), never invented.
+        try:
+            from sc.agency import explain_actions, wants_why
+
+            if accept(origin) and wants_why(text):
+                owner = (getattr(self.settings, "heartbeat_owner", "") or
+                         self.settings.mind_owner).lower()
+                note = explain_actions(self.work, speaker.lower(), owner=owner,
+                                       tz=ZoneInfo(self.settings.timezone), now=self.clock(),
+                                       today_only="today" in text.lower())
+                if note is not None:
+                    return note
+        except Exception:  # the log must never cost the reply
+            logger.exception("why-answer failed")
         try:
             request = parse_speak(text, self.speaker.default_room)
         except Exception:  # a parser bug must never cost the reply
