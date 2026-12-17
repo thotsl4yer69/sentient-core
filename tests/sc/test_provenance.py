@@ -221,7 +221,7 @@ def test_memory_dedupe_does_not_merge_across_origins(stores):
 
 def test_legacy_rows_read_unknown(tmp_path):
     store = MemoryStore(tmp_path / "sc.db", BagEncoder())
-    facts, learn, work = FactStore(store), LearnStore(store), WorkStore(store)
+    facts, _learn, work = FactStore(store), LearnStore(store), WorkStore(store)
     facts.add("jack", ["jack"], "Jack's sister is called Mia.")
     work.add_note("jack", "old note about the shed")
     store.close()
