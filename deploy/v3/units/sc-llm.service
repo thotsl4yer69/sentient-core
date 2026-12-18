@@ -11,6 +11,8 @@ After=docker.service network-online.target
 # right after the install's multi-GB downloads llama-server failed with
 # "cudaMalloc out of memory" / NvMap error 12 until the cache was dropped
 # (nano-desktop, 2026-12-12). Dropping it before each start costs a little I/O.
+# SC_LLM_MMPROJ_ARGS (llm.env, written by sc-model): "--mmproj /models/<file>" for a
+# vision model (Phase 9), empty otherwise. Split on spaces like SC_LLM_EXTRA.
 # SC_LLM_EXTRA (llm.env, optional): more llama-server flags, split on spaces. The Orin uses
 # "--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0": half the KV-cache memory. Even so,
 # Qwen3 8B (4.8 GB) did not fit (README section 11); the default is Qwen3 4B Instruct 2507.
@@ -27,7 +29,7 @@ ExecStart=/usr/bin/docker run --rm --name sc-llm --runtime nvidia --network host
     ${SC_LLM_IMAGE} llama-server \
     -m /models/${SC_LLM_MODEL_FILE} \
     --host 127.0.0.1 --port 18080 --ctx-size ${SC_LLM_CTX} \
-    --parallel 1 --n-gpu-layers 999 --jinja --cache-ram 0 $SC_LLM_EXTRA
+    --parallel 1 --n-gpu-layers 999 --jinja --cache-ram 0 $SC_LLM_MMPROJ_ARGS $SC_LLM_EXTRA
 ExecStop=/usr/bin/docker stop -t 20 sc-llm
 Restart=always
 RestartSec=5

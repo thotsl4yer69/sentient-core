@@ -182,6 +182,25 @@ class Settings:
     tasks_enabled: tuple[str, ...] = ()          # allowlist when non-empty; disabled still wins
     tasks_who: tuple[str, ...] = ()              # e.g. ["speak:household"]
     tasks_confirm_expiry_s: float = 300.0        # generic confirm-tier pending action expiry
+    # Multi-model swapping (sc/modelswap.py, runbook section 30). Chat is the resident
+    # model; a task whose registry record declares model_role vision/decision borrows
+    # the Orin by swapping through the model picker (sc-model test answer + rollback),
+    # then swaps back after model_swap_idle_s with an empty queue. Never mid-turn.
+    # model_roles maps role -> models.conf id; a role with no entry refuses honestly.
+    # vision_cameras is the camera allowlist and ships EMPTY: Cortana can look at no
+    # camera until Jack lists one ("front door:camera.front_door", optional extra
+    # :trigger_entity fields for selective-inference gating, off unless listed).
+    # decision_triage is off: rules stay the heartbeat triage until the benchmark
+    # (tools/decision_bench.py) shows the small model beating them.
+    model_swap: bool = True
+    model_chat_id: str = "huihui-qwen3-4b"       # resident chat model (models.conf id)
+    model_roles: tuple[str, ...] = ("vision:qwen3-vl-2b", "decision:qwen3-0.6b")
+    model_picker_url: str = "http://127.0.0.1:8773"  # sc-model-picker loopback API
+    model_swap_idle_s: float = 120.0             # swap back to chat after this idle
+    vision_cameras: tuple[str, ...] = ()         # EMPTY = she may look at nothing
+    vision_snapshot_dir: str = "/var/lib/sc/snapshots"  # HA writes snapshots here (verify live)
+    decision_triage: bool = False                # experiment flag; rules remain default
+    decision_threshold: float = 0.85             # score gate, enforced in code
 
     # Cortana's mind (sc/facts.py, sc/mind.py): consolidated facts with history, a per-person core block,
     # her own notes on working with the owner (revised nightly, every version kept), "forget that ...".
@@ -362,6 +381,15 @@ def _validate(s: Settings) -> None:
         raise ValueError("actions_retention_days must be 1 or more")
     if s.tasks_confirm_expiry_s <= 0:
         raise ValueError("tasks_confirm_expiry_s must be positive")
+    if s.model_swap_idle_s < 0:
+        raise ValueError("model_swap_idle_s must be 0 or more")
+    if not 0.0 <= s.decision_threshold <= 1.0:
+        raise ValueError("decision_threshold must be 0-1")
+    # Role/camera entry shapes are validated by their parsers at startup too;
+    # check here so a bad sc.toml fails with the config, not mid-turn.
+    from sc.modelswap import parse_cameras, parse_role_models
+    parse_role_models(s.model_roles)
+    parse_cameras(s.vision_cameras)
     if s.presence_debounce_s < 0 or s.presence_stale_s <= 0:
         raise ValueError("presence_debounce_s must be 0 or more and presence_stale_s positive")
     for name in ("requests_max_size_gb", "requests_deadline_h", "requests_poll_s",

@@ -48,6 +48,7 @@ class Model:
     id: str
     file: str
     label: str
+    mmproj: str = ""    # vision encoder GGUF (Phase 9); "" = text-only model
 
 
 def read_models(conf: Path, models_dir: Path) -> list[Model]:
@@ -61,11 +62,22 @@ def read_models(conf: Path, models_dir: Path) -> list[Model]:
         parts = line.split(None, 3)
         if len(parts) < 3 or not (models_dir / parts[1]).is_file():
             continue
-        label = parts[3].strip() if len(parts) == 4 else parts[0]
+        rest = parts[3].strip() if len(parts) == 4 else ""
+        mmproj = ""
+        # Optional mmproj=FILE token right after CTX (Phase 9 vision models):
+        # ID FILE CTX mmproj=FILE LABEL...  A vision model whose encoder file
+        # is missing is not offered, same as a missing model file.
+        if rest.startswith("mmproj="):
+            token, _, rest = rest.partition(" ")
+            mmproj = token.removeprefix("mmproj=")
+            rest = rest.strip()
+            if not mmproj or not (models_dir / mmproj).is_file():
+                continue
+        label = rest or parts[0]
         if label in labels:  # Home Assistant options must be unique
             label = f"{label} ({parts[0]})"
         labels.add(label)
-        out.append(Model(parts[0], parts[1], label))
+        out.append(Model(parts[0], parts[1], label, mmproj))
     return out
 
 
@@ -196,7 +208,8 @@ class Picker:
     def snapshot(self) -> dict:
         """What the ATHENA screen shows: the models, which is loaded, and how a switch is going."""
         with self.lock:
-            return {"models": [{"id": m.id, "label": m.label} for m in self.models],
+            return {"models": [{"id": m.id, "label": m.label, "vision": bool(m.mmproj)}
+                               for m in self.models],
                     "current": self.current.id if self.current else None,
                     "status": self.status, "busy": self.busy}
 

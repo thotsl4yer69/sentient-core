@@ -161,3 +161,20 @@ def test_athena_switches_through_the_loopback_api(setup):
     assert code == 404
     srv.shutdown()
     srv.server_close()
+
+
+def test_vision_model_needs_mmproj_file_present(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "vl.gguf").write_bytes(b"GGUF")
+    conf = tmp_path / "models.conf"
+    conf.write_text("vl-2b vl.gguf 8192 mmproj=mmproj-vl.gguf Qwen3 VL 2B (vision)\n"
+                    "chat chat.gguf 4096 Chat\n")
+    (models / "chat.gguf").write_bytes(b"GGUF")
+    # Encoder missing: vision model not offered, chat still is.
+    assert [m.id for m in read_models(conf, models)] == ["chat"]
+    (models / "mmproj-vl.gguf").write_bytes(b"GGUF")
+    got = read_models(conf, models)
+    assert [m.id for m in got] == ["vl-2b", "chat"]
+    assert got[0].mmproj == "mmproj-vl.gguf" and got[0].label == "Qwen3 VL 2B (vision)"
+    assert got[1].mmproj == ""

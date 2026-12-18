@@ -1144,3 +1144,59 @@ the real Today-banner and phone entities; `sensor.tapline_last_tap`
 exists with the result attribute the card reads; the KEEP generator
 inputs location is confirmed and HA serves regenerated output; no
 household screen says KEEP, ATHENA or Orin, or shows an HTTP code.
+
+
+## 30. Multi-model swapping: vision and decision roles (Phase 9)
+
+One model is resident (chat, Qwen3 4B). A task whose registry record
+declares `model_role = "vision"` or `"decision"` borrows the Orin:
+`sc/modelswap.py` queues the request, never swaps while a turn is
+generating (a task borrow is the designed exception — generation is
+paused on its result, so chat pauses ~15–30 s while the vision model
+loads), swaps through the existing model-picker API (`sc-model use`,
+test answer and rollback reused), runs the task, and swaps back to chat
+after `model_swap_idle_s` (default 120) with an empty queue. A failed
+swap leaves chat resident and the task refuses honestly.
+
+**Vision.** `look_at_camera` (household tier): allowlisted camera →
+`script.keep_cortana_snapshot` in HA saves a JPEG to the shared snapshot
+dir → swap to Qwen3-VL-2B (mmproj vision encoder) → one bounded
+description → actions-log memory + spoken answer if a room was named →
+swap back on idle. `vision_cameras` ships **empty**: she can look at no
+camera until Jack lists one (`"front door:camera.front_door"`, optional
+extra `:trigger_entity` fields), and the HA script carries the same
+allowlist as a second gate. Selective inference: the optional
+`automation.cortana_vision_trigger.yaml` (ships disabled) lets cheap
+motion/person entities gate when she looks at all.
+
+**Models.** `models.conf` gains an optional `mmproj=FILE` token after
+CTX; a vision model whose encoder file is missing is not offered.
+`deploy/v3/fetch-vision-model.sh` downloads Qwen3-VL-2B Q4_K_M + Q8_0
+mmproj (~1.6 GB, size + sha256 verified, NVMe space checked) — Jack
+runs it off-peak; it first checks the pinned llama.cpp container is
+b6887+ and stops with a clear message otherwise (SmolVLM2 fallback is
+documented in the script header). Nothing downloads automatically.
+
+**Decision triage** is an experiment behind `decision_triage = false`.
+Rules stay the heartbeat triage. `tools/decision_bench.py` scores rules
+vs the small decision model (Qwen3 0.6B candidate) on labelled events;
+flip the flag only if it wins on accuracy without more false alarms.
+The score threshold (0.85) is enforced in code, not trusted to the model.
+
+**Status.** `sensor.cortana_status` gains `model_role`, `model_status`
+("Cortana is looking…" while vision is resident) and `last_model_swap`;
+the System card shows them. Kokoro TTS is out of scope (future).
+
+**Setup (Jack, once).** Merge/deploy in stack order; run
+`fetch-vision-model.sh --check-only`, then off-peak for real; add the
+`qwen3-vl-2b` line to `/etc/sc/models.conf`; install the snapshot script
+in HA with `allowed_cameras` mirroring `vision_cameras`; set
+`vision_cameras` + shared `vision_snapshot_dir`; restart sc-core,
+sc-model-picker, sc-apps.
+
+**Verify live:** pinned llama.cpp build ≥ b6887; `/opt/sc/models` is on
+the NVMe with headroom; snapshot dir is writable by HA and readable by
+the Orin (and in HA's `allowlist_external_dirs`); "what's at the front
+door?" swaps, answers, speaks, and chat is back within ~2 min; a
+non-allowlisted camera is refused; dashboard shows "Cortana is
+looking…" during the borrow; decision bench run before any flag flip.

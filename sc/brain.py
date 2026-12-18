@@ -18,6 +18,7 @@ from sc.home import parse as parse_house
 from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, is_small_talk, people
 from sc.memory_gate import abstained, accept, mentions, personal_question, subject_words, unknown_block
+from sc.modelswap import SwapManager
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
 from sc.requests import RequestService
 from sc.requests import parse as parse_request
@@ -83,6 +84,11 @@ class Brain:
         # capability source for speak, request_media, house scenes and the
         # Phase 3 tasks. Bad task config is a startup error (ValueError).
         self.tasks = Registry(settings)
+        # sc.modelswap (Phase 9): role borrows swap the resident model via the
+        # picker and back after idle; never while a turn is generating (a task
+        # borrow is the designed exception — generation is paused on its result).
+        self.swap = SwapManager(settings,
+                                turn_active=lambda: self.engine.active() is not None)
         self._db_check: tuple[float, bool] = (0.0, True)
         # Set by sc.core after construction (both optional): sc.mind.Mind and sc.agency.Agency.
         self.mind = None
@@ -382,7 +388,15 @@ class Brain:
                            speaker=self.speaker, requests=self.requests, work=self.work,
                            wait=wait, now=self.clock() if now is None else now,
                            source=source, volume=volume, media_request=media_request,
-                           origin=origin, intent=intent)
+                           origin=origin, intent=intent, swap=getattr(self, "swap", None), llm=getattr(self, "llm", None),
+                           remember=self._remember_observation)
+
+    def _remember_observation(self, text: str) -> None:
+        """A vision observation into the record (Phase 9): an actions-log row
+        she can answer "what did you see" from, provenance-sealed like the rest."""
+        log_action(self.work, actor="task", person=self.tasks.owner, intent="look_at_camera",
+                   task="look_at_camera", result=text, now=self.clock(),
+                   settings=self.settings)
 
     def _log_rule(self, speaker: str, intent: str, result: str, *, origin: str,
                   task: str = "", entity: str = "") -> None:
@@ -627,7 +641,8 @@ class Brain:
                  "year": download.year or 0, "season": download.season or 0,
                  "room": download.room},
                 self._task_context(speaker, "chat", media_request=download,
-                                   origin=origin, intent=intent))
+                                   origin=origin, intent=intent, swap=getattr(self, "swap", None), llm=getattr(self, "llm", None),
+                           remember=self._remember_observation))
             return outcome.note  # registry logged it (actor task)
         if call.tool == "movie":
             cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
@@ -766,6 +781,7 @@ class Brain:
             "memory": await asyncio.to_thread(self.store.stats),
             "origins": origins,
             "ungrounded_replies": self.ungrounded,
+            "model_swap": self.swap.state.payload(),
             **({"mind": await asyncio.to_thread(getattr(self.mind, "stats", self.mind.facts.stats))}
                if self.mind is not None else {}),
             "tasks": {"owner": self.tasks.owner,
