@@ -488,7 +488,9 @@ def task_context(ctx: ToolContext, *, source: str = "tool") -> TaskContext:
                        speaker=getattr(brain, "speaker", None),
                        requests=getattr(brain, "requests", None),
                        work=ctx.work if ctx.work is not None else getattr(brain, "work", None),
-                       wait=wait, now=ctx.now, source=source, origin=ctx.origin)
+                       wait=wait, now=ctx.now, source=source, origin=ctx.origin,
+                       swap=getattr(brain, "swap", None), llm=getattr(brain, "llm", None),
+                       remember=getattr(brain, "_remember_observation", None))
 
 
 async def t_task(name: str, args: dict, ctx: ToolContext) -> ToolResult:

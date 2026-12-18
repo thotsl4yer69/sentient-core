@@ -146,6 +146,21 @@ memory_min_score = 0.35
 # tasks_who = ["speak:household"]  # per-task who override
 # tasks_confirm_expiry_s = 300
 
+# Multi-model swapping (README section 30, sc/modelswap.py). Chat is resident;
+# vision/decision tasks borrow the Orin by swapping through the model picker
+# and swap back after the idle timeout. vision_cameras ships EMPTY: she can
+# look at no camera until Jack lists one. decision_triage stays off until
+# tools/decision_bench.py shows the small model beating the rules.
+# model_swap = true
+# model_chat_id = "huihui-qwen3-4b"
+# model_roles = ["vision:qwen3-vl-2b", "decision:qwen3-0.6b"]
+# model_picker_url = "http://127.0.0.1:8773"
+# model_swap_idle_s = 120
+# vision_cameras = ["front door:camera.front_door"]
+# vision_snapshot_dir = "/var/lib/sc/snapshots"
+# decision_triage = false
+# decision_threshold = 0.85
+
 # Self-model loop (README section 28, sc/selfmodel.py). Every command, tool,
 # task, job, download-watch and heartbeat outcome — refusals included — is
 # written to the actions log, so "what have you done today / why did you do

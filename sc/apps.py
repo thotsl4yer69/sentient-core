@@ -377,6 +377,12 @@ def derive_cortana(apps_state: dict, health: dict | None, loops: dict | None,
             n = loops["open_loops"]
             current = f"Carrying {n} open loop{'s' if n != 1 else ''}"
     model = ((health or {}).get("llm") or {}).get("model") or ""
+    # Phase 9: which role is resident ("Cortana is looking…" while vision
+    # borrows the Orin) and the last swap, from sc-core health. Absent on an
+    # older sc-core: plain defaults, never a guessed swap.
+    swap = (health or {}).get("model_swap") or {}
+    if state != "down" and swap.get("model_role") == "vision" and not current:
+        current = "Cortana is looking…"
     return {
         "state": state,
         "label": _LABELS[state],
@@ -389,6 +395,9 @@ def derive_cortana(apps_state: dict, health: dict | None, loops: dict | None,
         "waiting_confirmation": int(loops["waiting_confirmation"]),
         "next_timer": loops["next_timer"],
         "model": str(model),
+        "model_role": str(swap.get("model_role") or "chat"),
+        "model_status": str(swap.get("model_status") or ""),
+        "last_model_swap": str(swap.get("last_model_swap") or ""),
         "updated": int(now),
     }
 

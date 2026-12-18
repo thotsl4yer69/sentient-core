@@ -244,3 +244,17 @@ def test_read_loops_from_task_tables(tmp_path):
 
 def test_read_loops_missing_db_is_none_not_empty(tmp_path):
     assert read_loops(str(tmp_path / "nope.db"), now=NOW) is None
+
+
+def test_cortana_vision_role_surfaces_as_looking():
+    health = dict(HEALTH_OK, model_swap={
+        "model_role": "vision", "model_status": "Cortana is looking…",
+        "last_model_swap": "chat -> vision (qwen3-vl-2b)"})
+    p = derive_cortana(brain_state(), health, LOOPS_EMPTY, now=NOW)
+    assert p["model_role"] == "vision"
+    assert p["model_status"] == "Cortana is looking…"
+    assert p["last_model_swap"] == "chat -> vision (qwen3-vl-2b)"
+    assert p["current_task"] == "Cortana is looking…"
+    # Older sc-core without model_swap: plain defaults, no guessed swap.
+    p = derive_cortana(brain_state(), HEALTH_OK, LOOPS_EMPTY, now=NOW)
+    assert p["model_role"] == "chat" and p["last_model_swap"] == ""
