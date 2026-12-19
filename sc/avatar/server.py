@@ -44,6 +44,10 @@ Environment (sc-avatar.service sets these):
                       SC_AVATAR_TLS_KEY (default /etc/sc/tls/server.{crt,key}). Browsers only allow the
                       microphone on HTTPS. Plain HTTP on SC_AVATAR_PORT keeps working.
     SC_AVATAR_CA      the CA certificate offered at /ca.crt (default /etc/sc/tls/ca.crt)
+    SC_AVATAR_URL     the one address ATHENA should be opened at (e.g. https://nano-desktop.<tailnet>.ts.net:8781/,
+                      with a Tailscale certificate): a page load at any other address is sent there. The API
+                      and files still answer everywhere. Empty (the default): no redirect. ?here keeps a
+                      browser on the address it used (for a device without Tailscale).
     SC_AVATAR_STATE   where added avatars and the chosen avatar are kept (default $STATE_DIRECTORY, which
                       sc-avatar.service's StateDirectory= sets to /var/lib/sc-avatar); unwritable = the
                       screen can still switch avatars, but not add or remove them or remember the choice
@@ -75,7 +79,7 @@ from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 log = logging.getLogger("sc.avatar")
 
@@ -123,6 +127,7 @@ class Config:
     picker_port: int = 8773
     keep_url: str = "http://192.168.1.143/keep-home/orin"
     ca_cert: Path | None = None
+    canonical: str = ""  # SC_AVATAR_URL: page loads elsewhere are redirected here
     state: Path | None = None  # added avatars (state/avatars) and the chosen one (state/choice.json)
 
 
@@ -185,6 +190,22 @@ def meminfo(path: Path = Path("/proc/meminfo")) -> tuple[float, float] | None:
     except (OSError, KeyError, ValueError, IndexError):
         return None
     return (total - avail) / 1048576, total / 1048576
+
+
+GPU_LOAD = ("devices/platform/gpu.0/load", "devices/platform/*.gpu/load", "devices/gpu.0/load")
+
+
+def gpu_load(root: Path = Path("/sys")) -> float | None:
+    """The Tegra GPU's busy share in percent (sysfs "load" is 0-1000), or None off a Jetson."""
+    for pattern in GPU_LOAD:
+        for f in sorted(root.glob(pattern)):
+            try:
+                v = int(f.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if 0 <= v <= 1000:
+                return v / 10
+    return None
 
 
 def temperature(root: Path = Path("/sys/class/thermal")) -> float | None:
@@ -437,8 +458,6 @@ def list_moves(web: Path) -> list[dict]:
 class AppStatus:
     """sc.apps probes, run in parallel and cached for APPS_TTL_S (several browsers may ask)."""
 
-    HIDDEN = frozenset({"avatar", "avatar_mic"})  # this screen itself
-
     def __init__(self, check=None):
         self._check = check
         self._lock = threading.Lock()
@@ -448,7 +467,7 @@ class AppStatus:
     def _run(self) -> dict:
         from sc import apps as A
 
-        listed = tuple(a for a in A.APPS if a.id not in self.HIDDEN)
+        listed = A.listed()  # the same list as KEEP's, so both screens give the same count
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = dict(zip([a.id for a in listed],
                                pool.map(lambda a: (A.http_probe if a.port else A.unit_probe)(a), listed)))
@@ -477,6 +496,7 @@ class Server(ThreadingHTTPServer):
         self.files: dict[str, tuple[float, bytes, bytes | None, str]] = {}  # rel -> (mtime, body, gz, etag)
         self.files_lock = threading.Lock()
         self.apps = apps or AppStatus()
+        self.https = tls is not None
         super().__init__((cfg.host, cfg.port if port is None else port), handler)
         if tls is not None:
             # The handshake runs in the request's own thread (first read), so a slow or refusing
@@ -596,10 +616,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", "/")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+            elif path in ("/", "/index.html") and self._elsewhere():
+                self.send_response(302)
+                self.send_header("Location", self.server.cfg.canonical)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             else:
                 self._static(unquote(path.lstrip("/")))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+    def _elsewhere(self) -> bool:
+        """Is this page load at another address than SC_AVATAR_URL (and not asked to stay)?"""
+        want = self.server.cfg.canonical
+        if not want or self.command not in ("GET", "HEAD"):
+            return False
+        if "here" in parse_qs(urlsplit(self.path).query, keep_blank_values=True):
+            return False
+        u = urlsplit(want)
+        scheme = "https" if self.server.https else "http"
+        port = u.port or (443 if u.scheme == "https" else 80)
+        host = (self.headers.get("Host") or "").lower()
+        hname, _, hport = host.rpartition(":") if host.count(":") == 1 else (host, "", "")
+        here_port = int(hport) if hport.isdigit() else (443 if scheme == "https" else 80)
+        return not (u.scheme == scheme and (u.hostname or "") == hname and port == here_port)
 
     def _ca(self) -> None:
         ca = self.server.cfg.ca_cert
@@ -834,6 +875,9 @@ class Handler(BaseHTTPRequestHandler):
         t = temperature()
         if t is not None:
             out["temp_c"] = round(t, 1)
+        g = gpu_load()
+        if g is not None:
+            out["gpu_pct"] = round(g, 1)
         self._json(200, out)
 
     def _picker(self, method: str, body: bytes) -> None:
@@ -985,6 +1029,7 @@ def main(argv: list[str] | None = None) -> None:
                  stt_host=stt[0], stt_port=stt[1], picker_host=picker[0], picker_port=picker[1],
                  keep_url=env.get("SC_AVATAR_KEEP", "http://192.168.1.143/keep-home/orin"),
                  ca_cert=Path(env.get("SC_AVATAR_CA", "/etc/sc/tls/ca.crt")),
+                 canonical=env.get("SC_AVATAR_URL", "").strip(),
                  state=Path(state) if state else None)
     apps = AppStatus()
     servers = [make_server(cfg, apps=apps)]

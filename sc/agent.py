@@ -58,6 +58,21 @@ class Config:
     allow: frozenset[str] = frozenset({"192.168.1.143", "127.0.0.1", "::1"})
     host: str = "0.0.0.0"
     port: int = 11434
+    llm_env: Path = Path("/etc/sc/llm.env")  # which model file sc-llm serves (SC_LLM_MODEL_FILE)
+    models: Path = Path("/opt/sc/models")
+
+
+def loaded_size(llm_env: Path, models: Path) -> int:
+    """Bytes of the model file sc-llm serves, or 0 if it can't be read. sc-llm puts every layer on the
+    GPU (--n-gpu-layers 999), so this is also what sits in GPU memory (Tegra memory is shared)."""
+    try:
+        for raw in llm_env.read_text(encoding="utf-8").splitlines():
+            k, _, v = raw.strip().partition("=")
+            if k == "SC_LLM_MODEL_FILE" and v.strip():
+                return (models / Path(v.strip().strip('"\'')).name).stat().st_size
+    except OSError:
+        pass
+    return 0
 
 
 def _now() -> str:
@@ -123,7 +138,8 @@ def make_app(cfg: Config) -> web.Application:
         return web.json_response({"models": [_model_entry(cfg.model)]})
 
     async def ps(_: web.Request):
-        entry = _model_entry(cfg.model) | {"expires_at": "2099-01-01T00:00:00Z", "size_vram": 0}
+        size = loaded_size(cfg.llm_env, cfg.models)
+        entry = _model_entry(cfg.model) | {"expires_at": "2099-01-01T00:00:00Z", "size": size, "size_vram": size}
         return web.json_response({"models": [entry]})
 
     async def show(_: web.Request):

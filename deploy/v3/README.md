@@ -317,7 +317,8 @@ Any requested format is answered with WAV (`pcm` gives raw 16-bit). Same token s
 ## 13. ATHENA: the Orin's one screen (`sc-avatar`)
 
 `sc-avatar` serves ATHENA on plain HTTP, port 8780 (and HTTPS on 8781, section 17): Cortana's 3D
-avatar with lip sync, the chat, the model picker and the Orin's apps, in one page. It replaced the
+avatar with lip sync and the chat, in one page. Since the 2026-12-17 rework (below) the Orin's apps
+are on KEEP's Orin tab, not here. It replaced the
 AIRI page on 2026-12-15 (Jack: rebuild the old ATHENA screen "with a better model"); `/airi/` now
 redirects to `/`. KEEP in Home Assistant stays the house dashboard: ATHENA links to KEEP's Orin tab
 (`SC_AVATAR_KEEP`) and KEEP's Orin tab opens ATHENA, so there is one screen for each job.
@@ -333,7 +334,7 @@ three.js 0.170 (MIT) and the model are vendored there.
   MToon shading, spring-bone hair, eyes on the camera, an idle loop and a talking loop while she
   speaks. Also shipped: "Vita" (VRoid Project sample, CC0, 7 MB) and the old ATHENA screen's
   Athena GLB (CC0). Any `.vrm` or `.glb` put in `models/` is offered too.
-* **Changing avatar:** the 👤 Avatar button on the stage shows every avatar (picture from its VRM
+* **Changing avatar:** Settings › Avatar shows every avatar (picture from its VRM
   metadata, size, licence on hover). Tapping one swaps it in place: the browser frees the old model
   (meshes, textures, moves) before loading the new one, so only one is ever held, and the 3D model
   lives in the viewing browser, not in the Orin's RAM. sc-avatar streams big files from disk instead
@@ -350,8 +351,7 @@ three.js 0.170 (MIT) and the model are vendored there.
   that turn ("(Note from the ATHENA screen, for you only: ...)"), so she plays along; a move that
   doesn't exist ("do a backflip") gets a playful refusal and an offer of one that does. The words for
   each move are in `moves/moves.json`; a `.vrma` dropped into `moves/` (from VRoid Hub, BOOTH, or
-  made in a tool) is offered on the next page load, with its file name as the word. The ✨ Moves menu on
-  the stage plays them by tap. Most clips are Quaternius's Universal Animation Library 1+2 (CC0)
+  made in a tool) is offered on the next page load, with its file name as the word. Settings › Moves plays them by tap. Most clips are Quaternius's Universal Animation Library 1+2 (CC0)
   retargeted by `node tools/vrma/build_moves.mjs UAL1.glb UAL2.glb` (the zips are on OpenGameArt);
   wave, raise arms, turn around and blow a kiss are keyframed over the idle (`tools/vrma/motion.mjs`).
   Every move is fitted to Lillith's skeleton so her feet stay on the floor; the jump is built from
@@ -374,8 +374,28 @@ three.js 0.170 (MIT) and the model are vendored there.
   browser and sends no system prompt (sc-avatar drops one if sent): sc-core's persona applies.
 * **Model picker:** `/api/models` → sc-model-picker's loopback API (`SC_AVATAR_PICKER`,
   127.0.0.1:8773), the same picker as Home Assistant's `select.orin_model` (section 14).
-* **Orin apps:** `/api/apps` runs sc-apps' probes (cached 15 s): Gods Eye, T3MP3ST, IPTV, the audio
-  course, the media stack, and every v3 service. `/api/status`: sc-core up, RAM, temperature.
+* **Orin status:** `/api/apps` runs sc-apps' probes (cached 15 s) over the same list as KEEP, so both
+  give the same count; Settings shows only the summary. `/api/status`: sc-core up, RAM, temperature
+  and GPU load (`gpu_pct`, from the Tegra GPU's sysfs `load`), shown in the top bar.
+
+**The 2026-12-17 rework** (Jack: ATHENA "isn't up to a standard that will work well for me"; he chose
+Cortana only, one dark theme shared with KEEP, one HTTPS address). The avatar fills the screen, the chat
+sits over it with a hold-to-talk mic (tap to start and tap to stop works too), and everything else is in
+one Settings sheet. Dark graphite, cyan `#70e2ff` as the only accent, no emoji. While the avatar
+downloads its picture shows. The first load clears the old AIRI page's ~170 browser keys and the old
+chat log (`athena.history.v1`). Put it on the Orin with
+```sh
+sudo bash deploy/v3/athena-rework.sh --dry-run   # then without --dry-run; `rollback` undoes all of it
+```
+which runs `athena-update.sh` for the page and also: installs `sc/apps.py` and `sc/agent.py`; gets a
+Tailscale certificate (`tailscale cert`, needs HTTPS turned on in the tailnet's admin page) and sets
+`SC_AVATAR_URL=https://<orin>.<tailnet>.ts.net:8781/`, so every page load goes to that one address
+(`?here` keeps a device without Tailscale on the LAN address), renewed weekly by
+`sc-avatar-cert.timer`; turns sc-voice off until a USB sound card is plugged in
+(`deploy/v3/voice/99-sc-voice.rules` starts it; `install.sh --voice` would enable it at boot again);
+and removes sc-feed (1312 WIRE). sc-apps retires the avatar_mic, Gods Eye, T3MP3ST and WIRE entities in
+Home Assistant (an empty retained discovery config deletes them); apps that moved off the Orin go in
+`/etc/sc/apps.hide`, one id per line. A failed check after the restart rolls everything back.
 
 The page never holds a token, and only `/api/` above is reachable. Files carry an ETag and text is
 gzipped, so after the first visit (2.1 MB) a reload costs a few 304s over the Orin's slow WiFi.

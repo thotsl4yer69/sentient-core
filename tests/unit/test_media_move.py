@@ -1,0 +1,145 @@
+"""deploy/v3/media-move.sh with stubbed ss, systemctl and docker and a fake /proc.
+
+Jack chose on 17 Dec (Melbourne) to move the media stack off the Orin to the ATHENA PC, beside Jellyfin.
+The Orin side finds each app by its port (systemd unit or Docker container), stops it, hides it from
+the Orin's status, keeps how it was started, and can start it all again. It never deletes files.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "v3" / "media-move.sh"
+CID = "ab" * 32
+
+SS = r"""#!/bin/bash
+# ss -ltnpH "sport = :PORT"
+port=${2##*:}
+case $port in
+  8989) echo 'LISTEN 0 4096 *:8989 *:* users:(("Sonarr",pid=101,fd=3))' ;;
+  7878) echo 'LISTEN 0 4096 *:7878 *:* users:(("Radarr",pid=102,fd=3))' ;;
+  9091) echo 'LISTEN 0 4096 *:9091 *:* users:(("transmission-da",pid=104,fd=3))' ;;
+  8097) echo 'LISTEN 0 4096 *:8097 *:* users:(("python3",pid=105,fd=3))' ;;
+esac
+"""
+SYSTEMCTL = r"""#!/bin/bash
+echo "systemctl $*" >> "$FAKE_STATE/calls"
+now=0; [[ $2 == --now ]] && set -- "$1" "${@:3}"
+case $1 in
+  is-enabled) cat "$FAKE_STATE/$2.enabled" 2>/dev/null || echo disabled ;;
+  enable) echo enabled > "$FAKE_STATE/$2.enabled" ;;
+  disable) echo disabled > "$FAKE_STATE/$2.enabled"; echo stopped > "$FAKE_STATE/$2.run" ;;
+  start) echo running > "$FAKE_STATE/$2.run" ;;
+  cat) [[ $2 == sc-apps.service ]] ;;
+  show) echo "{ path=/usr/bin/fake ; }" ;;
+esac
+exit 0
+"""
+DOCKER = r"""#!/bin/bash
+echo "docker $*" >> "$FAKE_STATE/calls"
+case $1 in
+  inspect) if [[ $3 == "{{.Name}}"* ]]; then
+             echo "/radarr image lscr.io/linuxserver/radarr, restart unless-stopped, mounts: /mnt/orin-ai/media->/data"
+           else cat "$FAKE_STATE/docker.restart"; fi ;;
+  update) echo "${2#--restart=}" > "$FAKE_STATE/docker.restart" ;;
+  stop) echo stopped > "$FAKE_STATE/docker.run" ;;
+  start) echo running > "$FAKE_STATE/docker.run" ;;
+esac
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash"), "Linux with bash only")
+class MediaMoveTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="media-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        (self.state / "sonarr.service.enabled").write_text("enabled\n")
+        (self.state / "transmission-daemon.service.enabled").write_text("enabled\n")
+        (self.state / "docker.restart").write_text("unless-stopped\n")
+        bin_ = self.root / "bin"
+        bin_.mkdir()
+        for name, body in (("ss", SS), ("systemctl", SYSTEMCTL), ("docker", DOCKER)):
+            (bin_ / name).write_text(body)
+            (bin_ / name).chmod(0o755)
+        proc = self.root / "proc"
+        for pid, cg in ((101, "0::/system.slice/sonarr.service\n"),
+                        (102, f"0::/system.slice/docker-{CID}.scope\n"),
+                        (104, "0::/system.slice/transmission-daemon.service\n"),
+                        (105, "0::/system.slice/movies.service\n")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "cgroup").write_text(cg)
+            (proc / str(pid) / "cmdline").write_text("x")
+        self.etc = self.root / "etc"
+        self.etc.mkdir()
+        (self.etc / "apps.hide").write_text("# moved off the Orin\n")
+        media = self.root / "nvme" / "media" / "movies"
+        media.mkdir(parents=True)
+        (media / "Heat (1995).mkv").write_bytes(b"\0" * 10)
+        self.env = {"PATH": f"{bin_}:{os.environ.get('PATH', '/usr/bin:/bin')}", "SC_DEPLOY_TEST": "1",
+                    "SC_ETC": str(self.etc), "SC_NVME": str(self.root / "nvme"), "SC_PROC": str(proc),
+                    "FAKE_STATE": str(self.state)}
+
+    def _run(self, *args):
+        return subprocess.run(["bash", str(SCRIPT), *args], env=self.env, capture_output=True, text=True,
+                              timeout=60, check=False)
+
+    def _st(self, name):
+        p = self.state / name
+        return p.read_text().strip() if p.exists() else ""
+
+    def test_inventory_names_how_each_app_runs(self):
+        r = self._run("inventory")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("systemd unit sonarr.service (enabled)", r.stdout)
+        self.assertIn("docker container radarr image lscr.io/linuxserver/radarr", r.stdout)
+        self.assertRegex(r.stdout, r"Prowlarr\s+:9696\s+nothing listening")
+        self.assertIn("systemd unit movies.service", r.stdout)
+        self.assertIn("1 films", r.stdout)
+        self.assertFalse((self.state / "calls").exists() and "disable" in (self.state / "calls").read_text())
+
+    def test_dry_run_changes_nothing(self):
+        r = self._run("retire", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would run: systemctl disable --now sonarr.service", r.stdout)
+        self.assertIn("would run: docker stop " + CID, r.stdout)
+        self.assertEqual(self._st("sonarr.service.enabled"), "enabled")
+        self.assertEqual((self.etc / "apps.hide").read_text(), "# moved off the Orin\n")
+        self.assertFalse((self.root / "nvme" / "backups").exists())
+
+    def test_retire_then_rollback(self):
+        r = self._run("retire")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._st("sonarr.service.enabled"), "disabled")
+        self.assertEqual(self._st("transmission-daemon.service.enabled"), "disabled")
+        self.assertEqual(self._st("docker.restart"), "no")
+        self.assertEqual(self._st("docker.run"), "stopped")
+        hide = (self.etc / "apps.hide").read_text().split()
+        self.assertTrue({"sonarr", "radarr", "prowlarr", "transmission"} <= set(hide))
+        self.assertNotIn("movies.service", (self.state / "calls").read_text())  # archive untouched
+        self.assertTrue((self.root / "nvme" / "media" / "movies" / "Heat (1995).mkv").exists())
+        self.assertIn("systemctl restart sc-apps.service", (self.state / "calls").read_text())
+
+        u = self._run("rollback")
+        self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+        self.assertEqual(self._st("sonarr.service.enabled"), "enabled")
+        self.assertEqual(self._st("sonarr.service.run"), "running")
+        self.assertEqual(self._st("docker.restart"), "unless-stopped")
+        self.assertEqual(self._st("docker.run"), "running")
+        self.assertEqual((self.etc / "apps.hide").read_text(), "# moved off the Orin\n")
+
+    def test_archive_only_with_the_flag(self):
+        r = self._run("retire", "--archive")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("systemctl disable --now movies.service", (self.state / "calls").read_text())
+        self.assertNotIn("movies", (self.etc / "apps.hide").read_text().split())
+
+
+if __name__ == "__main__":
+    unittest.main()
