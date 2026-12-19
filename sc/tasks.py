@@ -58,6 +58,7 @@ TIERS = ("auto", "confirm", "never")
 WHOS = ("owner", "household", "anyone")
 EXECUTOR_KINDS = ("keep_script", "catalog_action", "orin_api", "python", "none")
 NOTICES = ("speak", "notify", "silent")
+MODEL_ROLES = ("chat", "vision", "decision")
 PENDING_PREFIX = "task:"
 # KEEP scripts for the Phase 3 tasks. Assumed names: Jack creates them from
 # deploy/home-assistant/; until they are in KEEP's catalog she says the task
@@ -115,6 +116,7 @@ class Task:
     route: str = ""             # harness route kind; "" = not routed by words
     tool: bool = True           # offered to the model router as a typed tool
     cannot: str = ""            # persona "cannot" phrase when not available
+    model_role: str = "chat"    # chat | vision | decision (Phase 9 swap routing)
 
 
 # The registry. Order is the order capabilities are claimed in. Descriptions
@@ -206,6 +208,21 @@ TASKS: tuple[Task, ...] = (
         notice="notify", route="tapline",
         cannot="run Tapline routines (that isn't set up in Home Assistant yet)",
     ),
+    Task(
+        name="look_at_camera",
+        description=("look at one allowlisted house camera and describe what is there "
+                     "(what's at the front door, look at the driveway camera); only "
+                     "cameras Jack listed in vision_cameras, household only"),
+        capability="look at the cameras Jack allowlisted and describe what she sees",
+        args=_obj({"camera": {"type": "string", "maxLength": 60},
+                   "question": {"type": "string", "maxLength": 200},
+                   "room": {"type": "string", "enum": ["", *ROOMS]}},
+                  ["camera", "question", "room"]),
+        tier="auto", who="household",
+        executor=Executor("python", "look_at_camera"),
+        notice="speak", model_role="vision",
+        cannot="look at cameras (none are allowlisted yet; Jack names them in vision_cameras)",
+    ),
     # Never tier: registered so the refusal is data, not prompt. Not offered
     # to the model, not claimed as a capability, no executor exists.
     Task(
@@ -251,6 +268,9 @@ def _validate_task(task: Task) -> None:
         raise ValueError(f"task {task.name}: tier must be one of {TIERS}, got {task.tier!r}")
     if task.who not in WHOS:
         raise ValueError(f"task {task.name}: who must be one of {WHOS}, got {task.who!r}")
+    if task.model_role not in MODEL_ROLES:
+        raise ValueError(f"task {task.name}: model_role must be one of {MODEL_ROLES}, "
+                         f"got {task.model_role!r}")
     if task.notice not in NOTICES:
         raise ValueError(f"task {task.name}: notice must be one of {NOTICES}, got {task.notice!r}")
     if task.executor.kind not in EXECUTOR_KINDS:
@@ -363,6 +383,9 @@ class TaskContext:
     media_request: object = None    # request_media: the rules parser's MediaRequest
     origin: str = "owner"           # turn origin; test/unknown write no actions row
     intent: str = ""                # what was asked, in the person's words (actions log)
+    swap: object = None             # sc.modelswap.SwapManager (Phase 9 role borrows)
+    llm: object = None              # sc.llm.LLMClient (vision/decision completions)
+    remember: object = None         # callable(text) -> store an observation in memory
 
 
 @dataclass
@@ -738,10 +761,89 @@ async def _do_bins(reg: Registry, task: Task, args: dict, ctx: TaskContext) -> T
     return await _do_speak(reg, task, {"room": room, "message": message}, ctx)
 
 
+SNAPSHOT_SCRIPT = "script.keep_cortana_snapshot"
+
+
+async def _do_look_at_camera(reg: Registry, task: Task, args: dict,
+                             ctx: TaskContext) -> TaskOutcome:
+    """Phase 9 vision: allowlisted camera -> HA snapshot -> swap to the VLM ->
+    describe -> memory + spoken answer -> swap back (idle tick). The allowlist
+    ships empty; a camera Jack hasn't listed is refused before anything runs,
+    and the model cannot widen it."""
+    from pathlib import Path
+
+    from sc.modelswap import SwapError, describe_snapshot, find_camera, parse_cameras
+
+    settings = ctx.settings
+    try:
+        cameras = parse_cameras(getattr(settings, "vision_cameras", ()) or ())
+    except ValueError as exc:
+        return TaskOutcome(False, f"The camera allowlist is misconfigured ({exc}), "
+                                  "so I didn't look at anything.")
+    if not cameras:
+        return TaskOutcome(False, "I can't look at any cameras yet: Jack hasn't "
+                                  "allowlisted one (vision_cameras in sc.toml is empty), "
+                                  "so nothing was looked at.")
+    camera = find_camera(cameras, str(args.get("camera", "")))
+    if camera is None:
+        names = ", ".join(c.name for c in cameras)
+        return TaskOutcome(False, f"That camera isn't one Jack allowlisted for me "
+                                  f"(I can look at: {names}), so I didn't look.")
+    if ctx.swap is None or ctx.llm is None:
+        return TaskOutcome(False, "Vision isn't wired up yet (no swap manager), "
+                                  "so I didn't look.")
+    # Snapshot via the KEEP script (deploy/home-assistant/script.keep_cortana_snapshot.yaml):
+    # HA saves a JPEG to the shared snapshot dir; we read the file it names.
+    snap_dir = Path(str(getattr(settings, "vision_snapshot_dir", "/var/lib/sc/snapshots")))
+    filename = f"{camera.entity.split('.', 1)[-1]}.jpg"
+    outcome = await _run_keep_script(
+        Task(name=task.name, description=task.description, capability=task.capability,
+             args=task.args, executor=Executor("keep_script", SNAPSHOT_SCRIPT)),
+        {}, ctx, f"take a snapshot of the {camera.name} camera",
+        {"entity_id": camera.entity, "filename": filename})
+    if not outcome.ok:
+        return outcome
+    try:
+        jpeg = (snap_dir / filename).read_bytes()
+    except OSError:
+        return TaskOutcome(False, f"Home Assistant said it took the {camera.name} snapshot "
+                                  f"but I couldn't read it from {snap_dir} (shared path "
+                                  "not set up yet?), so I didn't see anything.")
+    if not jpeg.startswith(b"\xff\xd8"):
+        return TaskOutcome(False, f"The {camera.name} snapshot wasn't a JPEG, "
+                                  "so I didn't look at it.")
+    question = " ".join(str(args.get("question", "")).split())
+
+    async def look() -> str:
+        return await describe_snapshot(ctx.llm, jpeg, camera.name, question)
+
+    try:
+        seen = await ctx.swap.borrow(task.model_role, look, during_turn=True)
+    except SwapError as exc:
+        return TaskOutcome(False, f"I couldn't switch to my vision model ({exc}), "
+                                  "so I didn't see anything; chat is unaffected.")
+    except Exception as exc:  # noqa: BLE001 - LLM unavailable/timeout: honest refusal
+        return TaskOutcome(False, f"I looked at the {camera.name} camera but the vision "
+                                  f"model didn't answer ({type(exc).__name__}), "
+                                  "so I can't say what's there.")
+    note = f"Looking at the {camera.name} camera: {seen}"
+    if ctx.remember is not None:
+        try:
+            ctx.remember(note)
+        except Exception:
+            log.exception("vision observation memory write failed")
+    room = str(args.get("room", "")) or task.room_default
+    if room and ctx.speaker is not None:
+        await _do_speak(reg, task, {"room": room, "message": seen[:240]}, ctx)
+    return TaskOutcome(True, note, data={"task": task.name, "camera": camera.entity,
+                                         "model_role": task.model_role})
+
+
 _HANDLERS = {
     "speak": _do_speak,
     "request_media": _do_request_media,
     "bins_reminder": _do_bins,
+    "look_at_camera": _do_look_at_camera,
 }
 
 
@@ -765,6 +867,15 @@ def available_tasks(ctx: TaskContext) -> set[str]:
             out.add("house_scene")
     if ctx.requests is not None and ctx.requests.configured_any():
         out.add("request_media")
+    # Vision is available only with a non-empty allowlist, the snapshot script
+    # in KEEP's catalog, and a swap manager wired (Phase 9).
+    from sc.modelswap import parse_cameras
+    try:
+        cameras = parse_cameras(getattr(ctx.settings, "vision_cameras", ()) or ())
+    except ValueError:
+        cameras = ()
+    if cameras and ctx.swap is not None and _script_present(ctx, SNAPSHOT_SCRIPT):
+        out.add("look_at_camera")
     return out
 
 

@@ -236,3 +236,20 @@ then regenerate; never paste into generated build output.
    downloading then recently added; fire-ban and phone-low appear on
    Home's attention strip; no household screen says KEEP or shows an
    HTTP code.
+
+## Phase 9 install (multi-model swapping: vision)
+
+1. Add `script.keep_cortana_snapshot.yaml` as `script.keep_cortana_snapshot`.
+   Set `allowed_cameras` to exactly the cameras Jack listed in
+   `vision_cameras` (sc.toml) — both allowlists must agree; empty means she
+   can look at nothing, which is how it ships.
+2. `snapshot_dir` in the script must be writable by HA, readable by the
+   Orin (shared mount), match `vision_snapshot_dir` in sc.toml, and be in
+   HA's `allowlist_external_dirs`. Verify live before relying on it.
+3. Optional selective inference: `automation.cortana_vision_trigger.yaml`
+   ships disabled. Fill in one person/motion trigger + camera per copy,
+   then enable. Cheap detection gates the vision model; she never watches
+   continuously.
+4. Verify live: ask "what's at the front door?" — snapshot taken, dashboard
+   shows "Cortana is looking…", answer spoken, chat model back within the
+   idle timeout. A camera not on both allowlists is refused.

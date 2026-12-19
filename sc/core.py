@@ -151,7 +151,7 @@ def _start_harness(settings, store, brain, bus, home=None):
     Returns (stop, task) pairs. Any part that fails to start is left off; she still talks."""
     log = logging.getLogger("sc.core")
     tasks = []
-    if not (settings.agent or settings.work):
+    if not (settings.agent or settings.work or settings.model_swap):
         return tasks
     from sc.harness import Harness
     from sc.jobs import Clock, Jobs
@@ -184,9 +184,26 @@ def _start_harness(settings, store, brain, bus, home=None):
             brain.requests.attach(work=work, bus=bus, home=home)
             watcher = RequestWatcher(brain.requests)
             tasks.append((watcher.stop, loop.create_task(watcher.run(), name="sc-requests")))
+    if getattr(brain, "swap", None) is not None and settings.model_swap:
+        swap_task = loop.create_task(_swap_idle_loop(brain), name="sc-modelswap")
+        tasks.append((swap_task.cancel, swap_task))
     log.info("harness %s: work=%s library=%s", "on" if harness else "off", work.stats() if work else None,
              knowledge.describe() if knowledge else None)
     return tasks
+
+
+async def _swap_idle_loop(brain):
+    """Phase 9: swap back to the resident chat model after the idle timeout.
+    Plain code on a slow tick; a failed swap-back logs and retries next tick,
+    chat is never blocked by it."""
+    import asyncio as _asyncio
+    import logging as _logging
+    while True:
+        await _asyncio.sleep(15)
+        try:
+            await brain.swap.tick()
+        except Exception:
+            _logging.getLogger("sc.core").exception("model swap-back failed; will retry")
 
 
 def _jellyfin(settings):

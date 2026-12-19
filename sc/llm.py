@@ -235,3 +235,37 @@ class LLMClient:
             # Closing (not releasing) aborts the connection so llama-server
             # stops generating for a cancelled or timed-out turn.
             response.close()
+
+    async def complete(self, messages: list[dict], *, max_tokens: int = 160,
+                       temperature: float = 0.2, total_s: float = 120.0) -> str:
+        """One non-streaming completion (Phase 9 vision/decision borrows).
+        Messages may carry image_url content parts (libmtmd). Raises
+        LLMUnavailable/LLMTimeout/LLMError like stream()."""
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "cache_prompt": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+            **self.sampling,
+        }
+        http = await self._http()
+        try:
+            async with http.post(f"{self.base_url}/v1/chat/completions", json=payload,
+                                 timeout=aiohttp.ClientTimeout(total=total_s)) as response:
+                if response.status == 503:
+                    raise LLMUnavailable("model server is loading or busy (HTTP 503)")
+                if response.status != 200:
+                    text = (await response.text())[:300]
+                    raise LLMError(f"model server HTTP {response.status}: {text}")
+                data = await response.json(content_type=None)
+        except asyncio.TimeoutError as exc:
+            raise LLMTimeout("model server did not answer in time") from exc
+        except aiohttp.ClientError as exc:
+            raise LLMUnavailable(f"model server unreachable: {exc}") from exc
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not choices:
+            raise LLMError("model server returned no choices")
+        return str((choices[0].get("message") or {}).get("content") or "")

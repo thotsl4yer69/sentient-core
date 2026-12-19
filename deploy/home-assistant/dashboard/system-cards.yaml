@@ -40,6 +40,13 @@
 
     Model: {{ state_attr('sensor.cortana_status', 'model') }}
     {% endif %}
+    {% if state_attr('sensor.cortana_status', 'model_status') %}
+
+    {{ state_attr('sensor.cortana_status', 'model_status') }}
+    {%- if state_attr('sensor.cortana_status', 'last_model_swap') %}
+    (last swap: {{ state_attr('sensor.cortana_status', 'last_model_swap') }})
+    {%- endif %}
+    {% endif %}
 
 # ── Apps summary (plain words, worst child named) ─────────────────────────
 - type: markdown
