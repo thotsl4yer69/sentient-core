@@ -18,6 +18,9 @@ from sc.llm import LLMCancelled, LLMClient, LLMError, LLMTimeout, LLMUnavailable
 from sc.memory import MemoryStore, Session, is_small_talk, people
 from sc.memory_gate import abstained, accept, mentions, personal_question, subject_words, unknown_block
 from sc.persona import Capabilities, build_messages, history_from_log, load_persona
+from sc.speak import SCRIPT as SPEAK_SCRIPT
+from sc.speak import Speaker
+from sc.speak import parse as parse_speak
 from sc.turns import Limits, Turn, TurnEngine, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.brain")
@@ -66,6 +69,7 @@ class Brain:
         self.home = home
         self.senses = senses  # sc.senses.Senses: camera detections and radio, as prompt text
         self.media = media_tools  # sc.media.MediaTools: Spotify, TV apps, Jellyfin, the Samsung
+        self.speaker = Speaker(settings)  # sc.speak: speak through any speaker, with guardrails
         self._db_check: tuple[float, bool] = (0.0, True)
         # Set by sc.core after construction (both optional): sc.mind.Mind and sc.agency.Agency.
         self.mind = None
@@ -120,7 +124,7 @@ class Brain:
         house = self.home.describe() if self.home is not None else None
         seen = self.senses.describe() if self.senses is not None else None
         forgot = await self._forget(session, speaker, text)
-        note = await self._house_command(text, speaker, req.kind) if (house and forgot is None) else None
+        note = await self._house_command(text, speaker, req.kind) if forgot is None else None
         just_now = None
         if note:
             just_now = ("## Just now in the house\n" + note + "\nTell them in one short sentence what happened, "
@@ -178,7 +182,7 @@ class Brain:
             persona=self.persona,
             assistant_name=self.settings.assistant_name,
             capabilities=Capabilities(voice=self.voice_enabled, home=house is not None, senses=seen is not None,
-                                      tools=tools),
+                                      speak=self._can_speak(), tools=tools),
             session=session,
             speaker=speaker,
             kind=req.kind,
@@ -197,7 +201,7 @@ class Brain:
         if accept(req.origin):
             await asyncio.to_thread(self.store.log, session, "user", speaker, text, turn_id=turn.id, now=now,
                                     origin=req.origin)
-            acted = run is not None and any(st.result.ok and st.tool in ("house_do", "timer", "note", "later")
+            acted = run is not None and any(st.result.ok and st.tool in ("house_do", "timer", "note", "later", "speak")
                                             for st in run.steps)
             if note is None and forgot is None and not acted:  # commands and "forget" aren't facts about anyone
                 await asyncio.to_thread(self.store.remember, session, speaker, text, now=now, origin=req.origin)
@@ -249,11 +253,27 @@ class Brain:
         logger.info("memory gate: nothing stored answers %r (about %s)", text[:80], sorted(about) or "-")
         return unknown_block(speaker)
 
+    def _can_speak(self) -> bool:
+        catalog = self.home.catalog if self.home is not None else None
+        return bool(self.speaker.enabled and catalog is not None
+                    and any(i.id == SPEAK_SCRIPT for i in catalog.of("script")))
+
     async def _house_command(self, text: str, speaker: str, kind: str) -> str | None:
-        """Run a house or media command found in the message; the note tells the model what really
-        happened. Media rules go first, then the house rules, then (for requests that clearly want
-        media but matched nothing) the model picks a media tool."""
+        """Run a house, speak or media command found in the message; the note tells the model
+        what really happened. Speak rules go first ("tell the lounge play music" is a message,
+        not a music request), then media, then the house rules, then (for requests that clearly
+        want media but matched nothing) the model picks a media tool."""
         wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
+        try:
+            request = parse_speak(text, self.speaker.default_room)
+        except Exception:  # a parser bug must never cost the reply
+            logger.exception("speak parser failed")
+            request = None
+        if request is not None:
+            catalog = self.home.catalog if self.home is not None else None
+            presence = catalog.anyone_home if catalog is not None else None
+            return await self.speaker.speak(self.home, request, speaker, wait,
+                                            now=self.clock(), presence=presence)
         call = None
         if self.media is not None:
             try:
@@ -263,7 +283,7 @@ class Brain:
         if call is not None:
             return await self._media(call, speaker, wait)
         try:
-            found = parse_house(text, self.home.catalog)
+            found = parse_house(text, self.home.catalog if self.home is not None else None)
         except Exception:  # a parser bug must never cost the reply
             logger.exception("house parser failed")
             return None

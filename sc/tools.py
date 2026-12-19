@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
 from sc.memory_gate import as_told
+from sc.speak import ROOMS, SCRIPT as SPEAK_SCRIPT, SpeakRequest
 
 logger = logging.getLogger("sc.tools")
 
@@ -443,6 +444,27 @@ async def t_house_do(args: dict, ctx: ToolContext) -> ToolResult:
     return ToolResult(done, note, data={"action": choice})
 
 
+async def t_speak(args: dict, ctx: ToolContext) -> ToolResult:
+    """Speak a message through one house speaker (sc/speak.py). The message is the
+    person's words where the rules caught them; here the model composed it, so it goes
+    through the same guardrails and KEEP allowlist, and failure is reported honestly."""
+    brain = ctx.brain
+    speaker = getattr(brain, "speaker", None)
+    if speaker is None:
+        return ToolResult(False, "Speaking through the house speakers isn't set up, so nothing was said.")
+    message = " ".join(str(args.get("message", "")).split())
+    room = str(args.get("room", "") or speaker.default_room)
+    request = SpeakRequest(room=room, message=message, source="tool")
+    home = getattr(brain, "home", None)
+    catalog = home.catalog if home is not None else None
+    presence = catalog.anyone_home if catalog is not None else None
+    wait = brain.settings.home_wait_voice_s if ctx.kind == "voice" else brain.settings.home_wait_chat_s
+    note = await speaker.speak(home, request, ctx.speaker, wait, now=ctx.now, presence=presence)
+    return ToolResult(note.startswith("Done:"), note,
+                      data={"room": request.room, "target": request.entity,
+                            "speak_via": speaker.speak_via(request.room)})
+
+
 async def t_timer(args: dict, ctx: ToolContext) -> ToolResult:
     work = ctx.work
     if work is None:
@@ -594,6 +616,15 @@ def registry(ctx: ToolContext) -> list[Tool]:
         if actions:
             tools.append(Tool("house_do", "change one thing in the house (KEEP's allowed actions only)",
                               _obj({"action": {"type": "string", "enum": actions}}, ["action"]), t_house_do, "house"))
+        speaker = getattr(brain, "speaker", None)
+        if (speaker is not None and speaker.enabled
+                and any(i.id == SPEAK_SCRIPT for i in home.catalog.of("script"))):
+            tools.append(Tool("speak", "speak a short message through a house speaker in a named room "
+                                       "(tell the lounge dinner's ready); only when the person asked for "
+                                       "a message to be spoken there, never for a question",
+                              _obj({"room": {"type": "string", "enum": ["", *ROOMS]},
+                                    "message": {"type": "string", "maxLength": 240}},
+                                   ["room", "message"]), t_speak, "house"))
     if ctx.work is not None and getattr(brain, "bus", None) is not None:
         tools.append(Tool("timer", "set, list or cancel a timer or reminder",
                           _obj({"op": {"type": "string", "enum": ["set", "list", "cancel"]},

@@ -104,6 +104,28 @@ class Settings:
     jellyfin_key_path: str = "/etc/sc/jellyfin.key"  # one line: a Jellyfin API key (not in sc.toml)
     dlna_renderer: str = "samsung"               # which DLNA TV "the Samsung" means (name or maker match)
     media_router: bool = True                    # let the model pick a media tool when the rules don't
+    # Speak through any speaker (sc/speak.py, runbook section 23). Needs home_control and
+    # script.keep_cortana_speak in Home Assistant; without the script in KEEP's catalog she
+    # says it isn't set up and sends nothing, so this is safe to leave on. A dictated
+    # message ("tell the lounge dinner's ready") speaks when asked; her own proactive
+    # notices speak only inside speak_active_hours, at most speak_proactive_max_per_day
+    # times a day, and not when presence says nobody is home (unknown presence allows,
+    # until Phase 6 publishes it). Timers and alerts (priority high) are exempt.
+    speak: bool = True
+    speak_default_room: str = "lounge"           # room when none is named (media_player.lounge_party_time)
+    speak_active_hours: str = "08:00-22:00"      # proactive speech only; quiet hours are outside this
+    speak_proactive_max_per_day: int = 4
+    speak_max_chars: int = 240                   # longer messages are refused, never truncated
+    speak_min_interval_s: float = 10.0           # per room, so a looping job can't chant
+    speak_volume: float = 0.5                    # 0-1, before the cap
+    speak_volume_cap: float = 0.7                # no room is spoken through louder than this
+    # Per speaker: how she speaks there. alexa = Alexa announce (Echoes; Alexa's voice,
+    # the only path an Echo accepts), tts = HA Piper via tts.speak, announce = Piper TTS
+    # media source with announce:true (players that support arbitrary audio). Entries are
+    # "room:via"; rooms not listed use alexa. Set a non-Echo player to tts/announce to
+    # hear her Piper voice there.
+    speak_via: tuple[str, ...] = ()
+    speak_volume_caps: tuple[str, ...] = ()      # per-room caps, e.g. ["bedroom:0.4", "bathroom:0.5"]
 
     # Cortana's mind (sc/facts.py, sc/mind.py): consolidated facts with history, a per-person core block,
     # her own notes on working with the owner (revised nightly, every version kept), "forget that ...".
@@ -241,6 +263,13 @@ def _validate(s: Settings) -> None:
         raise ValueError("mind_reflect_hour must be 0-23")
     if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.heartbeat_active_hours.replace(" ", "")):
         raise ValueError("heartbeat_active_hours must look like 08:00-22:00")
+    if not re.fullmatch(r"\d{1,2}:\d{2}-\d{1,2}:\d{2}", s.speak_active_hours.replace(" ", "")):
+        raise ValueError("speak_active_hours must look like 08:00-22:00")
+    if s.speak_proactive_max_per_day < 0 or s.speak_max_chars < 1 or s.speak_min_interval_s < 0:
+        raise ValueError("speak_proactive_max_per_day and speak_min_interval_s must be 0 or more, "
+                         "speak_max_chars 1 or more")
+    if not 0.0 <= s.speak_volume <= 1.0 or not 0.0 < s.speak_volume_cap <= 1.0:
+        raise ValueError("speak_volume must be 0-1 and speak_volume_cap above 0 and at most 1")
     if not 0.0 <= s.temperature <= 2.0:
         raise ValueError("temperature must be 0-2")
     if not 0.0 < s.llm_top_p <= 1.0 or s.llm_top_k < 0 or not 0.0 <= s.llm_min_p < 1.0:

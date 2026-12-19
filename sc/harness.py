@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 
 from sc.llm import LLMError
 from sc.memory_gate import personal_question
+from sc.speak import wants_speak
 from sc.tools import (
     Tool,
     ToolContext,
@@ -91,6 +92,8 @@ def route(text: str) -> list[str]:
     if not t or _SMALL.match(t):
         return []
     kinds = [name for name, pat in _ROUTES if pat.search(t)]
+    if wants_speak(t):  # "tell the lounge ...": the speak tool, not a lookup about telling
+        kinds = ["speak", *[k for k in kinds if k != "lookup"]]
     # "who's my GP?", "do you know my mum's birthday?": only memory can answer the speaker's own details.
     if "memory" not in kinds and personal_question(t):
         kinds.insert(0, "memory")
@@ -451,6 +454,7 @@ _NEEDS = {
     "time": ("clock",),
     "math": ("calc", "convert"),
     "house": ("house_state", "house_do"),
+    "speak": ("speak",),
     "memory": ("recall", "note"),
     "lookup": ("lookup",),
     "task": ("timer", "note", "later"),
@@ -459,6 +463,7 @@ _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
     "house": "You couldn't read or change the house for this. Say so plainly; never claim a change happened.",
+    "speak": "You couldn't speak that through a house speaker. Say so plainly; never claim it was said.",
     "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
                "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
                "weren't told; don't guess, and don't invent a name, number, date or detail."),

@@ -652,3 +652,59 @@ Stopping the run itself (`kill` on its pid) rolls everything back once the curre
 killed hard (power cut, `kill -9`, or the first version of this script losing its session) leaves its
 run folder unfinished: the next run refuses to start until `rollback` has undone it, and `rollback`
 always leaves sc-core running.
+
+## 23. Speak through any speaker (`speak`)
+
+"Tell the lounge dinner's ready" works by
+rules first (`sc/speak.py`), like media: say/tell/announce plus a room reusing
+`sc/media.py` SPEAKERS (bathroom, bedroom/downstairs, upstairs, echo pop/my room,
+home theatre, lounge/living room/everywhere/party; no room means
+`speak_default_room`, lounge). Questions never speak ("what did you say in the
+lounge?", "tell me a joke"). The typed `speak` tool (enum of rooms) covers phrasing
+the rules miss; the message is still checked in code and by KEEP.
+
+Speech is rendered in Home Assistant, not on the Orin: sc-core sends one
+`sc/home/cmd` command for `script.keep_cortana_speak` with
+`{target, text, speak_via, volume, room}`, KEEP's automation re-checks it, the
+script branches on `speak_via`, and the result returns on `sc/home/result`. She
+reports what Home Assistant actually said: an unplugged or unavailable speaker is
+"didn't answer", an unconfirmed send is said as unconfirmed, and without the script
+in KEEP's catalog she says speaking isn't set up and sends nothing.
+
+| `speak_via` | How | Voice |
+|---|---|---|
+| `alexa` (default, Echoes) | Alexa Media Player announce (`notify.alexa_media_*`, `type: announce`) | Alexa's — Echoes cannot play arbitrary audio, so Piper cannot reach them |
+| `tts` | HA `tts.speak` with Piper to a player that supports arbitrary audio | Cortana's Piper voice (set HA Piper to en_GB-alba to match the local loop; Assist's cori differs) |
+| `announce` | `media_player.play_media`, Piper TTS media source, `announce: true` | Piper, ducking/pausing and resuming where the player supports it |
+
+Per-speaker strategy is config: `speak_via = ["lounge:tts"]` in `sc.toml`
+(unlisted rooms use `alexa`). Guardrails are in code before anything is sent:
+proactive speech (her own notices) only 08:00–22:00 (`speak_active_hours`), at
+most 4 a day (`speak_proactive_max_per_day`, shared with the heartbeat's budget in
+spirit), and not when presence says nobody is home — presence isn't published yet
+(Phase 6), so unknown presence allows and known-away blocks. A message a person
+dictated speaks when asked, at any hour; timers and genuine alerts
+(`priority: high`) are exempt from the hours and the cap. Volume is capped
+(`speak_volume_cap`, per-room `speak_volume_caps`), messages over
+`speak_max_chars` (240) are refused rather than truncated, and a per-room rate
+limit (`speak_min_interval_s`) stops a looping job chanting at the house. The
+daily count and rate limit are RAM-only, like the heartbeat's: a restart resets
+them.
+
+Notices (`sc/cortana/notice`) now carry `kind`, `room`, `priority`, `speak`,
+`target`, `speak_via` and `volume` alongside `text`/`ts`/`by`. The HA automation
+in `deploy/home-assistant/automation.cortana_notice.yaml` always shows a
+persistent notification and speaks the notice in its room only when `speak` is
+true, re-checking quiet hours and `person.jack` presence there. The bridge must
+carry the topic (`topic sc/cortana/notice out 1`, section 15) or notices never
+reach HA. KEEP's side — the script, the speaker allowlist, the catalog/command
+fragments and the install order — is paste-ready in `deploy/home-assistant/`.
+
+**Verify live (spike, record results here):** per speaker, Alexa announce
+duck/resume with music playing; whether `media_player.lounge_party_time` (a group)
+announces to all members or misbehaves; announce volume at night (the script does
+not set Echo volume); the real `notify.alexa_media_*` entity ids and Piper TTS
+entity; for any `tts`/`announce` room, Piper playback, ducking and the volume cap.
+Acceptance: from voice and Assist, announce to two rooms; music ducks and resumes;
+at 23:00 a proactive notice does not speak; an unplugged speaker is reported as
+not answering.
