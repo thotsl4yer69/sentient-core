@@ -30,7 +30,7 @@ from sc.auth import AuthError, Principal, TokenStore, authenticate
 from sc.brain import Brain, TurnRequest
 from sc.config import Settings
 from sc.llm import LLMCancelled, LLMError, LLMTimeout, LLMUnavailable
-from sc.memory_gate import OWNER, clean_origin
+from sc.memory_gate import bind_origin
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.api")
@@ -66,7 +66,8 @@ class ChatRequest(BaseModel):
     sc_speaker: str | None = None
     sc_participants: list[str] | None = None
     sc_history: str | None = None   # "client": the messages sent are the whole conversation (ATHENA's New chat)
-    sc_origin: str | None = None    # "test" for checks: nothing is logged or remembered (sc/memory_gate.py)
+    sc_origin: str | None = None    # downgrade-only marking ("test"/"ha_assist"); bound to the
+                                     # principal, never an upgrade (sc/memory_gate.py)
 
 
 class BackgroundRequest(BaseModel):
@@ -134,11 +135,10 @@ def to_turn_request(body: ChatRequest, who: Principal, known_users: frozenset[st
         participants=tuple(sorted(everyone)),
         text=convo[-1]["content"],
         client_history=prior if (prior or (body.sc_history or meta.get("sc_history")) == "client") else None,
-        # No origin supplied: the bearer token proved who this is, so it is the owner
-        # talking. An origin that was supplied but isn't recognised fails closed to
-        # "unknown" (sc/memory_gate.py) and is never logged or remembered.
-        origin=(clean_origin(body.sc_origin or meta.get("sc_origin"))
-                if (body.sc_origin or meta.get("sc_origin")) else OWNER),
+        # Origin is bound to the principal (Phase 5): the credential sets the
+        # ceiling, a supplied sc_origin can only downgrade from it (test marking,
+        # the Assist bridge), and garbage/import fail closed to "unknown".
+        origin=bind_origin(body.sc_origin or meta.get("sc_origin"), who.scopes),
     )
 
 
@@ -264,6 +264,7 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
         body: dict[str, Any] = {
             "stats": await asyncio.to_thread(loop.stats),
             "facts": [{"id": f.id, "subject": f.subject, "text": f.text, "ts": f.ts,
+                       "origin": getattr(f, "origin", "unknown"),
                        "heard_by": list(f.participants)} for f in facts],
             "last_run": loop.last_run,
             "dropped_ungrounded_facts": loop.ungrounded,
@@ -306,7 +307,8 @@ def create_app(settings: Settings, brain: Brain, tokens: TokenStore, *, speech=N
         body: dict[str, Any] = {
             "stats": await asyncio.to_thread(work.stats),
             "timers": [{"id": t.id, "label": t.label, "due": t.due} for t in await asyncio.to_thread(work.timers, alone)],
-            "notes": [{"id": n.id, "text": n.text, "ts": n.ts}
+            "notes": [{"id": n.id, "text": n.text, "ts": n.ts, "source": n.source,
+                       "origin": getattr(n, "origin", "unknown")}
                       for n in await asyncio.to_thread(work.recent_notes, alone, k=50)],
             "library": brain.knowledge.describe() if brain.knowledge is not None else "off",
         }

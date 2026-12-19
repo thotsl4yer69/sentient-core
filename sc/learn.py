@@ -22,6 +22,12 @@ of the people who were in it. Lessons only come from, and only go to, the owner 
 
 Tables are CREATE ... IF NOT EXISTS and the schema version is unchanged, so an older build opens
 the same database (rollback without restoring the database keeps working).
+
+Provenance (Phase 5): lessons and episodes carry ``origin``, derived from the source
+messages. Learning excludes non-``owner`` origins — corrections and diary summaries only
+come from the owner's own talk, never from Assist (anyone in the house, collapsed to
+Jack), imports or tests. The column is additive; older rows read ``unknown``, stay
+visible where they were visible, and are labelled as such. Back up the DB before deploy.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ from datetime import datetime
 import numpy as np
 
 from sc.memory import MemoryStore, Session
+from sc.memory_gate import OWNER, UNKNOWN, clean_origin, consolidatable, derived_origin
 
 logger = logging.getLogger("sc.learn")
 
@@ -218,6 +225,7 @@ class Lesson:
     last_used: float | None
     pinned: bool
     score: float = 0.0
+    origin: str = UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -229,6 +237,7 @@ class Episode:
     ended: float
     summary: str
     score: float = 0.0
+    origin: str = UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -237,6 +246,7 @@ class Correction:
     message_id: int
     text: str
     before: str           # what she said just before
+    origin: str = OWNER
 
 
 @dataclass(frozen=True)
@@ -253,6 +263,11 @@ class LearnStore:
         self.encoder = store.encoder
         with store._lock:
             store._db.executescript(_SCHEMA)
+            for table in ("lessons", "episodes"):   # additive only; old builds ignore it
+                cols = {r[1] for r in store._db.execute(f"PRAGMA table_info({table})")}
+                if "origin" not in cols:
+                    store._db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'")
             try:
                 store._db.execute(_FTS)
                 self.fts = True
@@ -268,16 +283,17 @@ class LearnStore:
         where = "owner=?" if include_retired else "owner=? AND retired IS NULL"
         with self.store._lock:
             rows = self.store._db.execute(
-                f"SELECT id, text, applies, ts, uses, last_used, pinned FROM lessons WHERE {where} "
+                f"SELECT id, text, applies, ts, uses, last_used, pinned, origin FROM lessons WHERE {where} "
                 "ORDER BY pinned DESC, id DESC LIMIT ?", (owner, limit)).fetchall()
-        return [Lesson(r[0], r[1], r[2], r[3], r[4], r[5], bool(r[6])) for r in rows]
+        return [Lesson(r[0], r[1], r[2], r[3], r[4], r[5], bool(r[6]), 0.0, clean_origin(r[7]))
+                for r in rows]
 
     def relevant_lessons(self, owner: str, query: str, *, k: int, min_score: float = 0.3,
                          now: float | None = None) -> list[Lesson]:
         """Pinned lessons, then the ``k`` closest to ``query``. Counts each as used."""
         with self.store._lock:
             rows = self.store._db.execute(
-                "SELECT id, text, applies, ts, uses, last_used, pinned, embedding FROM lessons "
+                "SELECT id, text, applies, ts, uses, last_used, pinned, embedding, origin FROM lessons "
                 "WHERE owner=? AND retired IS NULL", (owner,)).fetchall()
         if not rows:
             return []
@@ -286,7 +302,7 @@ class LearnStore:
         for r in rows:
             v = np.frombuffer(r[7], dtype=np.float32)
             s = float(v @ q) if q is not None else 0.0
-            scored.append(Lesson(r[0], r[1], r[2], r[3], r[4], r[5], bool(r[6]), s))
+            scored.append(Lesson(r[0], r[1], r[2], r[3], r[4], r[5], bool(r[6]), s, clean_origin(r[8])))
         pinned = [lsn for lsn in scored if lsn.pinned]
         rest = sorted((lsn for lsn in scored if not lsn.pinned and lsn.score >= min_score),
                       key=lambda lsn: lsn.score, reverse=True)[:k]
@@ -302,8 +318,12 @@ class LearnStore:
                            [(now, i) for i in ids])
 
     def add_lesson(self, owner: str, text: str, applies: str = "", *, source: int | None = None,
-                   now: float | None = None) -> int:
-        """Store a lesson; a near-duplicate of a current one replaces it (the old one is retired)."""
+                   now: float | None = None, origin: str = OWNER) -> int:
+        """Store a lesson; a near-duplicate of a current one replaces it (the old one is retired).
+        Lessons only come from the owner's own corrections: a non-owner origin (Assist,
+        import, test, unknown) is refused loudly rather than learned from."""
+        if not consolidatable(origin):
+            raise ValueError(f"lessons only come from owner-origin corrections, not {origin!r}")
         now = time.time() if now is None else now
         text = " ".join(text.split())[:LESSON_MAX_CHARS]
         applies = " ".join(applies.split())[:WHEN_MAX_CHARS]
@@ -317,9 +337,10 @@ class LearnStore:
             if dup[1] is not None and dup[0] >= DUPLICATE:
                 pinned, uses = dup[1][1], dup[1][2]
             cur = db.execute(
-                "INSERT INTO lessons(owner, text, applies, ts, source, uses, last_used, pinned, embedding) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (owner, text, applies, now, source, uses, now, pinned, vec.astype(np.float32).tobytes()))
+                "INSERT INTO lessons(owner, text, applies, ts, source, uses, last_used, pinned, embedding, origin) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (owner, text, applies, now, source, uses, now, pinned, vec.astype(np.float32).tobytes(),
+                 clean_origin(origin)))
             new_id = int(cur.lastrowid)
             if dup[1] is not None and dup[0] >= DUPLICATE:
                 db.execute("UPDATE lessons SET retired=?, retired_why='replaced', superseded_by=? WHERE id=?",
@@ -370,20 +391,21 @@ class LearnStore:
                 (alone, now - idle_s)).fetchall()
             done: list[tuple[str, int]] = []
             for sid, upto in sessions:
-                rows = db.execute("SELECT id, role, content FROM messages WHERE session_id=? AND id>? ORDER BY id",
-                                  (sid, upto)).fetchall()
+                rows = db.execute("SELECT id, role, content, origin FROM messages WHERE session_id=? AND id>? "
+                                  "ORDER BY id", (sid, upto)).fetchall()
                 prev = db.execute("SELECT content FROM messages WHERE session_id=? AND id<=? AND role='assistant' "
                                   "ORDER BY id DESC LIMIT 1", (sid, upto)).fetchone()
                 before = prev[0] if prev else ""
                 found = False
                 last_user = upto
-                for mid, role, content in rows:
+                for mid, role, content, origin in rows:
                     if role == "assistant":
-                        before = content
+                        if consolidatable(origin):
+                            before = content
                         continue
                     last_user = mid
-                    if is_correction(content) and len(out) < limit:
-                        out.append(Correction(sid, mid, content, before))
+                    if consolidatable(origin) and is_correction(content) and len(out) < limit:
+                        out.append(Correction(sid, mid, content, before, clean_origin(origin)))
                         found = True
                 if not found:
                     done.append((sid, last_user))
@@ -416,14 +438,15 @@ class LearnStore:
                 "WHERE s.last_active <= ? AND COALESCE(k.episode, 0) = 0 AND COALESCE(k.attempts, 0) < 3 "
                 "ORDER BY s.last_active LIMIT 50", (now - idle_s,)).fetchall()
             for sid, who, started, last in rows:
-                n = db.execute("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'", (sid,)).fetchone()[0]
+                n = db.execute("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user' "
+                               "AND origin='owner'", (sid,)).fetchone()[0]
                 if n < min_user_lines:
                     short.append(sid)
                     continue
                 if len(out) >= limit:
                     continue
                 lines = db.execute("SELECT role, speaker, content FROM messages WHERE session_id=? "
-                                   "ORDER BY id DESC LIMIT ?", (sid, max_lines)).fetchall()
+                                   "AND origin='owner' ORDER BY id DESC LIMIT ?", (sid, max_lines)).fetchall()
                 out.append(Quiet(Session(sid, tuple(json.loads(who)), started, last),
                                  [(assistant if r == "assistant" else spk.capitalize(), c)
                                   for r, spk, c in reversed(lines)]))
@@ -440,17 +463,25 @@ class LearnStore:
                 db.execute("INSERT INTO learn_marks(session_id, episode, ts) VALUES (?, 1, ?) ON CONFLICT(session_id) "
                            "DO UPDATE SET episode = 1, attempts = 0, ts = excluded.ts", (session_id, time.time()))
 
-    def add_episode(self, session: Session, summary: str, *, now: float | None = None) -> int:
+    def add_episode(self, session: Session, summary: str, *, now: float | None = None,
+                    origin: str | None = None) -> int:
+        """Store a diary summary. Origin defaults to the least-trusted origin of the
+        session's user lines; quiet_sessions() only offers owner-origin talk, so new
+        episodes are owner-origin unless a caller says otherwise."""
         now = time.time() if now is None else now
+        if origin is None:
+            with self.store._lock:
+                origin = derived_origin([r[0] for r in self.store._db.execute(
+                    "SELECT origin FROM messages WHERE session_id=? AND role='user'", (session.id,))])
         summary = " ".join(summary.split())[:EPISODE_MAX_CHARS]
         vec = self._vec(summary).astype(np.float32).tobytes()
         with self.store._tx() as db:
             db.execute(
-                "INSERT INTO episodes(session_id, participants, started, ended, summary, ts, embedding) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary, "
-                "ended=excluded.ended, ts=excluded.ts, embedding=excluded.embedding",
+                "INSERT INTO episodes(session_id, participants, started, ended, summary, ts, embedding, origin) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary, "
+                "ended=excluded.ended, ts=excluded.ts, embedding=excluded.embedding, origin=excluded.origin",
                 (session.id, json.dumps(sorted(session.participants)), session.started, session.last_active,
-                 summary, now, vec))
+                 summary, now, vec, clean_origin(origin)))
             eid = db.execute("SELECT id FROM episodes WHERE session_id=?", (session.id,)).fetchone()[0]
             if self.fts:
                 db.execute("DELETE FROM episodes_fts WHERE rowid=?", (eid,))
@@ -464,7 +495,7 @@ class LearnStore:
         people = set(session.participants)
         with self.store._lock:
             db = self.store._db
-            rows = db.execute("SELECT id, session_id, participants, started, ended, summary, embedding "
+            rows = db.execute("SELECT id, session_id, participants, started, ended, summary, embedding, origin "
                               "FROM episodes WHERE session_id != ?", (session.id,)).fetchall()
             text_hits: dict[int, int] = {}
             q = _fts_query(query)
@@ -488,15 +519,17 @@ class LearnStore:
             if r[0] in text_hits:
                 score += 0.25 - 0.01 * text_hits[r[0]]
             if score >= min_score:
-                found.append(Episode(r[0], r[1], who, r[3], r[4], r[5], score))
+                found.append(Episode(r[0], r[1], who, r[3], r[4], r[5], score, clean_origin(r[7])))
         return sorted(found, key=lambda e: e.score, reverse=True)[:k]
 
     def episodes(self, session: Session, limit: int = 50) -> list[Episode]:
         people = set(session.participants)
         with self.store._lock:
-            rows = self.store._db.execute("SELECT id, session_id, participants, started, ended, summary FROM episodes "
-                                          "ORDER BY ended DESC LIMIT ?", (limit * 4,)).fetchall()
-        out = [Episode(r[0], r[1], tuple(json.loads(r[2])), r[3], r[4], r[5]) for r in rows
+            rows = self.store._db.execute(
+                "SELECT id, session_id, participants, started, ended, summary, origin FROM episodes "
+                "ORDER BY ended DESC LIMIT ?", (limit * 4,)).fetchall()
+        out = [Episode(r[0], r[1], tuple(json.loads(r[2])), r[3], r[4], r[5], 0.0, clean_origin(r[6]))
+               for r in rows
                if people <= set(json.loads(r[2]))]
         return out[:limit]
 
@@ -518,6 +551,16 @@ class LearnStore:
             db.executemany("UPDATE lessons SET retired=?, retired_why='over the limit' WHERE id=?",
                            [(now, i) for i in over])
         return {"retired_unused": stale, "retired_over_limit": len(over)}
+
+    def origin_counts(self) -> dict[str, dict[str, int]]:
+        with self.store._lock:
+            db = self.store._db
+            return {
+                "lessons": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM lessons WHERE retired IS NULL GROUP BY origin")},
+                "episodes": {clean_origin(r[0]): int(r[1]) for r in db.execute(
+                    "SELECT origin, COUNT(*) FROM episodes GROUP BY origin")},
+            }
 
     def stats(self) -> dict[str, int]:
         with self.store._lock:

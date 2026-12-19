@@ -24,6 +24,7 @@ from sc.agency import NOTICE_TOPIC
 from sc.harness import found_block
 from sc.llm import LLMError
 from sc.memory import Session
+from sc.memory_gate import accept, derived_origin
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.jobs")
@@ -110,6 +111,9 @@ class Jobs:
             rows = store._db.execute(
                 "SELECT s.id, COUNT(m.id), MAX(m.id) FROM sessions s JOIN messages m ON m.session_id=s.id "
                 "WHERE s.last_active > ? GROUP BY s.id", (now - 3 * 86400,)).fetchall()
+            origins = {sid: derived_origin([r[0] for r in store._db.execute(
+                "SELECT origin FROM messages WHERE session_id=? AND role='user'", (sid,))])
+                for sid, _n, _last in rows}
         queued = 0
         for sid, count, _last in rows:
             if count <= keep + 4:
@@ -118,7 +122,8 @@ class Jobs:
             upto_needed = self._cut(sid, keep)
             if upto_needed is None or (done and done[0] >= upto_needed):
                 continue
-            if self.work.add_job("summary", {"session": sid}, unique=sid) is not None:
+            if self.work.add_job("summary", {"session": sid}, unique=sid,
+                                 origin=origins.get(sid, "unknown")) is not None:
                 queued += 1
         return queued
 
@@ -147,11 +152,12 @@ class Jobs:
             return "idle"
         try:
             if job.kind == "skill":
-                result = await self._skill(job.payload)
+                result = await self._skill(job.payload, origin=getattr(job, "origin", "unknown"))
             elif job.kind == "summary":
                 result = await self._summary(job.payload)
             elif job.kind == "research":
-                result = await self._research(job.payload, job.owner)
+                result = await self._research(job.payload, job.owner,
+                                              origin=getattr(job, "origin", "unknown"))
             else:
                 result = f"unknown job kind {job.kind}"
                 await asyncio.to_thread(self.work.finish_job, job.id, result, failed=True)
@@ -188,7 +194,7 @@ class Jobs:
     def stop(self) -> None:
         self._stop.set()
 
-    async def _skill(self, payload: dict) -> str:
+    async def _skill(self, payload: dict, origin: str = "unknown") -> str:
         steps = payload.get("steps") or []
         if len(steps) < 2:
             return "too few steps"
@@ -197,7 +203,7 @@ class Jobs:
         if not data.get("worth") or len(str(data.get("when", ""))) < 8 or len(str(data.get("steps", ""))) < 8:
             return "not worth a skill"
         sid = await asyncio.to_thread(self.work.add_skill, str(data["name"]), str(data["when"]), str(data["steps"]),
-                                      [s["tool"] for s in steps])
+                                      [s["tool"] for s in steps], origin=origin)
         return f"skill {sid}: {data['name']}"
 
     async def _summary(self, payload: dict) -> str:
@@ -211,25 +217,26 @@ class Jobs:
         store = self.brain.store
         with store._lock:
             rows = store._db.execute(
-                "SELECT role, speaker, content FROM messages WHERE session_id=? AND id>? AND id<=? ORDER BY id",
-                (sid, since, cut)).fetchall()
+                "SELECT role, speaker, content, origin FROM messages WHERE session_id=? AND id>? AND id<=? "
+                "ORDER BY id", (sid, since, cut)).fetchall()
         if not rows:
             return "nothing new"
         name = self.settings.assistant_name
         lines = [(name if r[0] == "assistant" else r[1].capitalize(), r[2]) for r in rows][-40:]
+        origin = derived_origin([r[3] for r in rows if r[0] == "user"])
         data = await self._json("summary", "summariser", summary_prompt(name, prev[1] if prev else "", lines),
                                 SUMMARY_SCHEMA, 220)
         text = " ".join(str(data.get("summary", "")).split())
         if len(text) < 12:
             raise ValueError("empty summary")
-        await asyncio.to_thread(self.work.set_summary, sid, cut, text)
+        await asyncio.to_thread(self.work.set_summary, sid, cut, text, origin=origin)
         return f"summary for {sid} up to {cut}"
 
-    async def _research(self, payload: dict, owner: str) -> str:
+    async def _research(self, payload: dict, owner: str, origin: str = "unknown") -> str:
         task = str(payload.get("task", ""))
         who = payload.get("participants") or [owner or self.settings.mind_owner]
         session = Session(f"job-{int(time.time())}", tuple(sorted(who)), time.time(), time.time(), is_new=True)
-        run = await self.harness.run(task, owner or who[0], session, "background", [])
+        run = await self.harness.run(task, owner or who[0], session, "background", [], origin=origin)
         block = found_block(run) or "## What you found\nNothing."
         messages = [
             {"role": "system", "content":
@@ -242,8 +249,13 @@ class Jobs:
         answer = " ".join(str(data.get("answer", "")).split())
         if not answer:
             raise ValueError("empty answer")
-        await asyncio.to_thread(self.work.add_note, owner or who[0], f"Looked into: {task}. {answer}",
-                                source="research")
+        if accept(origin):
+            await asyncio.to_thread(self.work.add_note, owner or who[0], f"Looked into: {task}. {answer}",
+                                    source="research", origin=origin)
+        else:
+            # A job queued before Phase 5 reads origin "unknown": deliver the answer
+            # by notice, but don't mint a note whose provenance we can't state.
+            logger.warning("research job origin %r: answer noticed, note not saved", origin)
         self._notice(f"About {task[:60]}: {answer}", kind="research", owner=owner)
         return answer
 

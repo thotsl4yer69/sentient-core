@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
-from sc.memory_gate import as_told
+from sc.memory_gate import OWNER, accept, as_told, provenance_label
 from sc.tasks import Registry, TaskContext, available_tasks
 
 logger = logging.getLogger("sc.tools")
@@ -37,6 +37,7 @@ class ToolContext:
     timezone: str
     work: object | None = None    # sc.workspace.WorkStore
     knowledge: object | None = None  # sc.knowledge.Knowledge
+    origin: str = OWNER           # turn origin (sc/memory_gate.py); test/unknown write nothing
 
     @property
     def tz(self) -> ZoneInfo:
@@ -533,18 +534,24 @@ async def t_note(args: dict, ctx: ToolContext) -> ToolResult:
     if args.get("op", "save") == "save":
         if len(text) < 3:
             return ToolResult(False, "There was nothing to note.")
-        nid = await asyncio.to_thread(work.add_note, ctx.speaker, text, now=ctx.now)
+        if not accept(ctx.origin):
+            return ToolResult(False, "This is a test or unrecognised-origin turn, so I haven't saved that note.")
+        nid = await asyncio.to_thread(work.add_note, ctx.speaker, text, now=ctx.now, origin=ctx.origin)
         return ToolResult(True, f"Saved the note: \"{text}\".", data={"note": nid})
     notes = await asyncio.to_thread(work.find_notes, ctx.session, text, k=5)
     if not notes:
         return ToolResult(False, f"No notes match '{text}'." if text else "There are no notes yet.")
     tz = ctx.tz
     return ToolResult(True, " | ".join(
-        f"({datetime.fromtimestamp(n.ts, tz).strftime('%-d %b')}) {n.text}" for n in notes))
+        f"({provenance_label(getattr(n, 'origin', 'unknown'), speaker=n.owner, viewer=ctx.speaker, source=n.source)}"
+        f" on {datetime.fromtimestamp(n.ts, tz).strftime('%-d %b %Y')}): {n.text}" for n in notes))
 
 
 async def t_recall(args: dict, ctx: ToolContext) -> ToolResult:
-    """Search what she knows: facts, past talks, notes and remembered sayings, all privacy-filtered."""
+    """Search what she knows: facts, past talks, notes and remembered sayings, all
+    privacy-filtered and labelled with where each came from and when (Phase 5), so
+    "how do you know that?" is answered from the record: "you told me on 3 Dec",
+    "I researched this on 5 Dec", "from your notes", never a bare assertion."""
     q = " ".join(str(args.get("query", "")).split())
     if not q:
         return ToolResult(False, "Nothing to search for.")
@@ -555,23 +562,27 @@ async def t_recall(args: dict, ctx: ToolContext) -> ToolResult:
     if mind is not None:
         try:
             facts = await asyncio.to_thread(mind.facts.recall, ctx.session, q, k=4, min_score=0.3)
-            out += [f"fact: {f.text}" for f in facts]
+            out += [f"{provenance_label(getattr(f, 'origin', 'unknown'), speaker=f.subject, viewer=ctx.speaker)}"
+                    f" on {datetime.fromtimestamp(f.ts, tz).strftime('%-d %b %Y')}: {f.text}" for f in facts]
         except Exception:
             logger.exception("recall facts failed")
         learn = getattr(mind, "learn", None)
         if learn is not None:
             try:
                 eps = await asyncio.to_thread(learn.search_episodes, ctx.session, q, k=2)
-                out += [f"past talk ({datetime.fromtimestamp(e.started, tz).strftime('%-d %b')}): {e.summary}"
-                        for e in eps]
+                out += [f"past talk on {datetime.fromtimestamp(e.started, tz).strftime('%-d %b %Y')}"
+                        + ("" if getattr(e, "origin", OWNER) == OWNER else " (source not recorded)")
+                        + f": {e.summary}" for e in eps]
             except Exception:
                 logger.exception("recall episodes failed")
     if ctx.work is not None:
         notes = await asyncio.to_thread(ctx.work.find_notes, ctx.session, q, k=3)
-        out += [f"note ({datetime.fromtimestamp(n.ts, tz).strftime('%-d %b')}): {n.text}" for n in notes]
+        out += [f"{provenance_label(getattr(n, 'origin', 'unknown'), speaker=n.owner, viewer=ctx.speaker, source=n.source)}"
+                f" on {datetime.fromtimestamp(n.ts, tz).strftime('%-d %b %Y')}: {n.text}" for n in notes]
     try:
         mems = await asyncio.to_thread(brain.store.recall, ctx.session, q, k=4, min_score=0.35)
-        out += [f"{m.speaker.capitalize()} said ({datetime.fromtimestamp(m.ts, tz).strftime('%-d %b')}): {as_told(m.text)}"
+        out += [f"{provenance_label(getattr(m, 'origin', 'unknown'), speaker=m.speaker, viewer=ctx.speaker)}"
+                f" on {datetime.fromtimestamp(m.ts, tz).strftime('%-d %b %Y')}: {as_told(m.text)}"
                 for m in mems]
     except Exception:
         logger.exception("recall memories failed")
@@ -598,8 +609,12 @@ async def t_later(args: dict, ctx: ToolContext) -> ToolResult:
     task = " ".join(str(args.get("task", "")).split())[:300]
     if work is None or len(task) < 6:
         return ToolResult(False, "I couldn't start that in the background.")
+    if not accept(ctx.origin):
+        return ToolResult(False, "This is a test or unrecognised-origin turn, so I haven't queued that job.")
     jid = work.add_job("research", {"task": task, "participants": list(ctx.session.participants)},
-                       owner=ctx.speaker, now=ctx.now)
+                       owner=ctx.speaker, now=ctx.now, origin=ctx.origin)
+    if jid is None:
+        return ToolResult(False, "I couldn't start that in the background.")
     return ToolResult(True, f"Started on it in the background (job {jid}); the answer will come as a notice "
                             f"and be saved as a note.", data={"job": jid})
 
