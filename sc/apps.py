@@ -9,8 +9,23 @@ Entities: ``binary_sensor.orin_app_<id>`` (device_class running, attributes deta
 ``sensor.orin_apps_up`` ("12 of 14"). If sc-apps stops, its will marks them unavailable rather than
 leaving a stale "running".
 
+Phase 8 adds ONE truthful Cortana sensor, ``sensor.cortana_status``
+(ready/degraded/down), published retained on ``sc/state/cortana``. It lives
+here, not in sc-core, on purpose: sc-apps is independent of the brain, so it
+can still say "down" when sc-core cannot speak for itself. The state is
+derived in one place (:func:`derive_cortana`) from the app probes above,
+sc-core's own ``/healthz`` (model + memory health, active turn) and a
+read-only look at her task tables (download watches, open loops, pending
+confirmations) in the SQLite database — so the dashboard shows one Cortana
+line with her current task and downloading titles instead of several probes
+that can contradict each other. Published wording is plain household
+language: no HTTP codes, no unit names, no jargon (the app ``detail``
+attribute is plain too — "Running" / "Not answering" / "Stopped" /
+"Off on purpose").
+
 MQTT goes to the Orin's own mosquitto with the model picker's login (/etc/sc/model-picker.env); the
-bridge to Home Assistant already carries ``sc/state/#`` and ``homeassistant/+/sc_orin/#`` out.
+bridge to Home Assistant already carries ``sc/state/#`` and ``homeassistant/+/sc_orin/#`` out,
+so ``sc/state/cortana`` needs no new bridge topic (verify live).
 """
 
 from __future__ import annotations
@@ -19,6 +34,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -34,6 +50,12 @@ PREFIX = "homeassistant"
 NODE = "sc_orin"
 AVAIL = "sc/state/apps/availability"
 STATE = "sc/state/apps"
+CORTANA_STATE = "sc/state/cortana"
+# Where sc-core answers health, and where her task tables live. Both are
+# loopback/local defaults from sc/config.py; override in the sc-apps unit
+# environment if sc.toml moves them (SC_CORTANA_HEALTH_URL / SC_DB_PATH).
+HEALTH_URL = "http://127.0.0.1:8770/healthz"
+DB_PATH = "/var/lib/sc/sc.db"
 POLL_S = 30
 RESEND_S = 300
 HTTP_TIMEOUT_S = 5
@@ -113,6 +135,18 @@ def discovery(apps: tuple[App, ...] = APPS) -> dict[str, dict]:
         "json_attributes_template": "{{ value_json._summary | tojson }}",
         "availability": avail, "device": device(),
     }
+    # The one Cortana line (Phase 8): state ready|degraded|down, everything
+    # else (label, reason, current_task, open_loops, downloading,
+    # recently_added, model, updated) as attributes of the same payload.
+    out[f"{PREFIX}/sensor/{NODE}/cortana_status/config"] = {
+        "name": "Cortana", "unique_id": f"{NODE}_cortana_status",
+        "default_entity_id": "sensor.cortana_status",
+        "icon": "mdi:account-voice", "state_topic": CORTANA_STATE,
+        "value_template": "{{ value_json.state }}",
+        "json_attributes_topic": CORTANA_STATE,
+        "json_attributes_template": "{{ value_json | tojson }}",
+        "availability": avail, "device": device(),
+    }
     return out
 
 
@@ -128,19 +162,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def http_probe(app: App) -> tuple[bool, str]:
+    """(up, plain detail). The detail is shown on dashboards, so it says
+    "Running" / "Not answering" — never an HTTP code (Phase 8). The code
+    still decides up/down internally: any answer below 500 is a running app."""
     url = f"{'https' if app.https else 'http'}://127.0.0.1:{app.port}{app.path}"
     opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_NO_VERIFY))
-    t0 = time.monotonic()
     try:
         with opener.open(url, timeout=HTTP_TIMEOUT_S) as r:
             code = r.status
     except urllib.error.HTTPError as exc:
         code = exc.code
-    except (OSError, ValueError) as exc:
-        reason = getattr(exc, "reason", exc)
-        return False, f"No answer on :{app.port} ({reason})"[:200]
-    ms = int((time.monotonic() - t0) * 1000)
-    return code < 500, f"HTTP {code} in {ms} ms"
+    except (OSError, ValueError):
+        return False, "Not answering"
+    return (code < 500), ("Running" if code < 500 else "Not answering")
 
 
 def unit_probe(app: App) -> tuple[bool, str]:
@@ -148,19 +182,26 @@ def unit_probe(app: App) -> tuple[bool, str]:
         proc = subprocess.run(["systemctl", "is-active", app.unit], capture_output=True, text=True,
                               timeout=10, check=False)
         state = proc.stdout.strip() or "unknown"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"systemctl failed ({exc})"[:200]
-    return state == "active", state
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "Stopped"
+    return state == "active", ("Running" if state == "active" else "Stopped")
 
 
 def check(apps: tuple[App, ...] = APPS, http=http_probe, unit=unit_probe) -> dict:
-    """{id: {up, name, detail, url, note}, _summary: {up, total, text, down}}."""
+    """{id: {up, name, state, detail, url, note}, _summary: {up, total, text, down}}.
+
+    ``state``/``detail`` are plain dashboard words (Phase 8): Running,
+    Not answering, Stopped, or Off on purpose for an app meant to be idle.
+    """
     out: dict = {}
     down: list[str] = []
     expected_idle = 0
     for a in apps:
         up, detail = (http if a.port else unit)(a)
-        out[a.id] = {"up": up, "name": a.name, "detail": detail, "url": a.url, "note": "" if up else a.idle_note}
+        if not up and a.idle_note:
+            detail = "Off on purpose"
+        out[a.id] = {"up": up, "name": a.name, "state": detail, "detail": detail,
+                     "url": a.url, "note": "" if up else a.idle_note}
         if not up:
             if a.idle_note:
                 expected_idle += 1
@@ -170,6 +211,192 @@ def check(apps: tuple[App, ...] = APPS, http=http_probe, unit=unit_probe) -> dic
     total = len(apps) - expected_idle  # an app meant to be idle doesn't count against "all up"
     out["_summary"] = {"up": n_up, "total": total, "down": down, "text": f"{min(n_up, total)} of {total} up"}
     return out
+
+
+# ── one truthful Cortana state (Phase 8) ─────────────────────────────────
+# Derivation, in one place, so no dashboard probe can contradict another:
+#
+#   down     sc-core is not running and not answering health. Nothing else
+#            matters; current task/loops are reported as last known only
+#            via the counts, never as live work.
+#   degraded she is up but something she needs is not: health answers but
+#            reports degraded (model not answering / memory problem), or
+#            the service runs but health does not answer (starting/stuck),
+#            or her task tables cannot be read.
+#   ready    health answers ok. A unit probe disagreeing (model served
+#            from elsewhere, brain started by hand) does not override a
+#            healthy answer — health is the stronger evidence she works.
+#
+# A failed/stalled download is NOT degraded: that is a task outcome she
+# already notices about, not Cortana being unwell.
+
+_LABELS = {"ready": "Ready", "degraded": "Degraded", "down": "Down"}
+_TURN_WORDS = {"voice": "Talking with someone", "chat": "Answering a message",
+               "background": "Working in the background"}
+_WATCH_WORDS = {"searching": "looking for it", "downloading": "downloading",
+                "verifying": "checking it arrived"}
+
+
+def _title(title: str, year) -> str:
+    return f"{title} ({year})" if year else str(title)
+
+
+def read_loops(db_path: str = DB_PATH, *, now: float | None = None) -> dict | None:
+    """Her open work, read-only from the SQLite task tables.
+
+    Returns None when the database cannot be read at all (missing file,
+    no permission, corrupt) — the caller words that as degraded, because
+    "no downloads" would be a guess. A table that does not exist yet
+    (older build) is simply empty: that part of her is not installed,
+    not broken. Never writes; ``mode=ro`` also means a locked/being-
+    written database still reads under WAL.
+    """
+    now = time.time() if now is None else now
+    try:
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return None
+    try:
+        tables = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        loops: dict = {"downloading": [], "recently_added": [], "ready_recent": [],
+                       "waiting_confirmation": 0, "open_loops": 0, "next_timer": None}
+        if "request_watches" in tables:
+            for kind, title, year, state, progress in db.execute(
+                    "SELECT kind, title, year, state, progress FROM request_watches "
+                    "WHERE notified IS NULL ORDER BY created LIMIT 10"):
+                loops["downloading"].append({
+                    "title": _title(title, year), "kind": kind,
+                    "state": _WATCH_WORDS.get(state, "in progress"),
+                    "progress_pct": round(100 * float(progress or 0))})
+            for kind, title, year, state, notified in db.execute(
+                    "SELECT kind, title, year, state, notified FROM request_watches "
+                    "WHERE notified IS NOT NULL AND notified>=? "
+                    "AND state IN ('ready', 'ready_unverified') "
+                    "ORDER BY notified DESC LIMIT 10", (now - 7 * 86400,)):
+                entry = {"title": _title(title, year), "kind": kind,
+                         "ready_at": int(notified)}
+                if state == "ready":
+                    loops["recently_added"].append(entry)
+                if notified >= now - 86400:
+                    loops["ready_recent"].append(entry)
+        if "pending_actions" in tables:
+            loops["waiting_confirmation"] = db.execute(
+                "SELECT COUNT(*) FROM pending_actions "
+                "WHERE resolved IS NULL AND expires>?", (now,)).fetchone()[0]
+        if "open_loops_store" in tables:
+            loops["open_loops"] = db.execute(
+                "SELECT COUNT(*) FROM open_loops_store WHERE state='open'").fetchone()[0]
+        if "timers" in tables:
+            row = db.execute(
+                "SELECT label, due FROM timers WHERE fired IS NULL "
+                "AND cancelled IS NULL ORDER BY due LIMIT 1").fetchone()
+            if row:
+                loops["next_timer"] = {"label": str(row[0])[:80], "due": int(row[1])}
+        # Open loops = promises/downloads she is carrying (open_loops_store
+        # already includes a row per live download) + live confirmations
+        # waiting on a person. Timers are shown separately, not counted:
+        # a timer is a clock, not a loop she owes follow-through on.
+        loops["open_loops"] += loops["waiting_confirmation"]
+        return loops
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+
+
+def fetch_health(url: str = HEALTH_URL) -> dict | None:
+    """sc-core /healthz as a dict, or None when it does not answer.
+
+    A degraded core answers 503 with the same JSON body, so an HTTP error
+    with a JSON body is still an answer. No auth: loopback only, and when
+    sc-core is LAN-exposed the unauthenticated body is just {"status": …},
+    which still derives correctly (model/task detail then comes from the
+    probes and task tables)."""
+    try:
+        with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8", "replace"))
+        except (ValueError, OSError):
+            return None
+    except (OSError, ValueError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def derive_cortana(apps_state: dict, health: dict | None, loops: dict | None,
+                   *, now: float | None = None) -> dict:
+    """The single sensor.cortana_status payload. Pure: probes + health +
+    loops in, plain words out. No HTTP codes or unit names anywhere."""
+    now = time.time() if now is None else now
+    brain_up = bool(apps_state.get("brain", {}).get("up"))
+    reasons: list[str] = []
+    if health is None and not brain_up:
+        state = "down"
+        reasons.append("Cortana is not running")
+    elif health is None:
+        state = "degraded"
+        reasons.append("Cortana is running but not answering yet")
+    elif health.get("status") != "ok":
+        state = "degraded"
+        llm = health.get("llm") or {}
+        if llm and not llm.get("ok", True):
+            reasons.append("her model is not answering")
+        if health.get("db") not in (None, "ok"):
+            reasons.append("her memory store has a problem")
+        if not reasons:
+            reasons.append("she reports a problem")
+    else:
+        state = "ready"
+    if state != "down" and loops is None:
+        if state == "ready":
+            state = "degraded"
+        reasons.append("her task list cannot be read")
+    loops = loops or {"downloading": [], "recently_added": [], "ready_recent": [],
+                      "waiting_confirmation": 0, "open_loops": 0, "next_timer": None}
+    downloading = loops["downloading"]
+    # Current task: what she is doing right now first, then work she is
+    # carrying. Down means no live task, whatever the tables last said.
+    current = ""
+    if state != "down":
+        active = (health or {}).get("active_turn") or {}
+        if active.get("kind"):
+            current = _TURN_WORDS.get(active["kind"], "Answering someone")
+        elif downloading:
+            first = downloading[0]
+            current = (f"Downloading {first['title']} "
+                       f"({first['progress_pct']}%)" if first["state"] == "downloading"
+                       else f"Getting {first['title']} — {first['state']}")
+            if len(downloading) > 1:
+                current += f", and {len(downloading) - 1} more"
+        elif loops["waiting_confirmation"]:
+            current = "Waiting for a confirmation"
+        elif loops["open_loops"]:
+            n = loops["open_loops"]
+            current = f"Carrying {n} open loop{'s' if n != 1 else ''}"
+    model = ((health or {}).get("llm") or {}).get("model") or ""
+    return {
+        "state": state,
+        "label": _LABELS[state],
+        "reason": "; ".join(reasons),
+        "current_task": current,
+        "open_loops": int(loops["open_loops"]),
+        "downloading": downloading,
+        "recently_added": loops["recently_added"],
+        "ready_recent": loops["ready_recent"],
+        "waiting_confirmation": int(loops["waiting_confirmation"]),
+        "next_timer": loops["next_timer"],
+        "model": str(model),
+        "updated": int(now),
+    }
+
+
+def cortana_payload(apps_state: dict, *, health_url: str = HEALTH_URL,
+                    db_path: str = DB_PATH, now: float | None = None) -> dict:
+    return derive_cortana(apps_state, fetch_health(health_url),
+                          read_loops(db_path, now=now), now=now)
 
 
 def _env(path: Path) -> dict[str, str]:
@@ -183,26 +410,45 @@ def _env(path: Path) -> dict[str, str]:
 
 
 class Reporter:
-    """Publishes discovery once per connection and the state when up/down changes (or every RESEND_S)."""
+    """Publishes discovery once per connection and the state when up/down changes (or every RESEND_S).
 
-    def __init__(self, publish, apps: tuple[App, ...] = APPS, http=http_probe, unit=unit_probe):
+    The Cortana payload rides the same tick: republished when anything but
+    its ``updated`` stamp changes (a download ticking up in percent counts),
+    and at least every RESEND_S so ``updated`` stays honest.
+    """
+
+    def __init__(self, publish, apps: tuple[App, ...] = APPS, http=http_probe, unit=unit_probe,
+                 cortana=None):
         self.publish, self.apps, self.http, self.unit = publish, apps, http, unit
+        # cortana(apps_state, now=wall) -> payload; injectable for tests.
+        self.cortana = cortana or (lambda state, now=None: cortana_payload(state, now=now))
         self._last: str | None = None
         self._last_t = 0.0
+        self._last_cortana: str | None = None
 
     def announce(self) -> None:
         for topic, payload in discovery(self.apps).items():
             self.publish(topic, json.dumps(payload), True)
         self._last = None
+        self._last_cortana = None
 
     def tick(self, now: float | None = None) -> dict:
         now = time.monotonic() if now is None else now
         state = check(self.apps, self.http, self.unit)
-        # detail carries the response time, so compare up/down only: no publish every poll
         key = json.dumps({k: v["up"] for k, v in state.items() if k != "_summary"}, sort_keys=True)
-        if key != self._last or now - self._last_t >= RESEND_S:
+        due = key != self._last or now - self._last_t >= RESEND_S
+        if due:
             self.publish(STATE, json.dumps(state, sort_keys=True), True)
             self._last, self._last_t = key, now
+        try:
+            payload = self.cortana(state, now=time.time())
+        except Exception:  # the app sensors must survive a Cortana-state bug
+            log.exception("cortana state derivation failed")
+            return state
+        ckey = json.dumps({k: v for k, v in payload.items() if k != "updated"}, sort_keys=True)
+        if ckey != self._last_cortana or due:
+            self.publish(CORTANA_STATE, json.dumps(payload, sort_keys=True), True)
+            self._last_cortana = ckey
         return state
 
 
@@ -226,7 +472,10 @@ def main() -> None:
     def publish(topic: str, payload: str, retain: bool) -> None:
         client.publish(topic, payload, qos=1, retain=retain)
 
-    rep = Reporter(publish)
+    health_url = os.environ.get("SC_CORTANA_HEALTH_URL", HEALTH_URL)
+    db_path = os.environ.get("SC_DB_PATH", DB_PATH)
+    rep = Reporter(publish, cortana=lambda state, now=None: cortana_payload(
+        state, health_url=health_url, db_path=db_path, now=now))
 
     def on_connect(c, userdata, flags, reason, properties=None):
         if reason.is_failure:
