@@ -1,6 +1,6 @@
 # Snippets to merge into KEEP's existing automations — NOT standalone automations.
 # KEEP's catalog publisher and "run her commands" automation live in Jack's HA/KEEP
-# config, outside this repo, so Phase 1 ships the exact additions as fragments.
+# config, outside this repo, so Phases 1, 4 and 6 ship the exact additions as fragments.
 # See README.md in this folder for the install order.
 
 # ── 1. Catalog publisher ("KEEP Cortana: publish what she can control") ──────
@@ -11,11 +11,75 @@
 #   media_player.bathroom, media_player.downstairs, media_player.upstairs,
 #   media_player.jack_s_2nd_echo_pop, media_player.home_theater,
 #   media_player.lounge_party_time
-# Presence (Phase 6, optional now): publish person.jack either as a catalog item
-# or as a top-level presence map. sc-core reads both; without it, presence is
-# "unknown" and proactive speech is gated by hours and the daily cap only.
-# Example catalog payload addition:
-#   "presence": {"jack": "{{ states('person.jack') }}"}
+# Presence (Phase 4 minimal, Phase 6 full contract): publish person.jack
+# (+ household) as a top-level presence map. This is what gates proactive
+# speech (nobody home = notification only, never speech to an empty house),
+# what "who's home?" answers from, and the presence line in every turn.
+# Without it, presence is "unknown" — not nobody — and speech is gated by
+# hours/cap only. Use the same entity behind the dashboard's "Jack is home"
+# chip (verify live which entity that is), so the chip and Cortana finally
+# read the same truth. Debounce flapping in HA (a template/helper with a
+# delay, or the person entity's own tracker settings): sc-core words a
+# change younger than presence_debounce_s (120 s) as just-arrived/just-left,
+# but it cannot un-flap a tracker that toggles every minute.
+#
+# Catalog payload additions (merge into the publisher's JSON; "ts" is
+# REQUIRED for freshness — without it sc-core cannot tell a live catalog
+# from a retained corpse, and stale presence/occupancy wording never fires):
+#   "ts": {{ now().timestamp() | int }},
+#   "presence": {
+#     "jack": {"state": "{{ states('person.jack') }}",
+#              "entity": "person.jack",
+#              "since": {{ states.person.jack.last_changed.timestamp() | int }}},
+#     "amy": {"state": "{{ states('person.amy') }}",
+#             "entity": "person.amy",
+#             "since": {{ states.person.amy.last_changed.timestamp() | int }}}
+#   }
+# A bare string value ("jack": "home") also works; "since" (epoch seconds,
+# when the state last changed) is what makes "just arrived" / "away since"
+# wording possible. Add "last_seen" (epoch) if HA knows when they were last
+# seen home — sc-core prefers it for away wording. states() is "home" /
+# "not_home" (or a zone name, which sc-core words as "at <zone>"); only
+# "home" is home. If person.jack reports a zone name at home, map it here:
+#   "state": "{{ 'home' if states('person.jack') in ['home', 'Home'] else states('person.jack') }}"
+# unknown/unavailable are passed through honestly: sc-core reads them as
+# unknown, never as nobody home. Publish ONLY household members: presence
+# is household data, shown to the owner/household in conversation, and the
+# notice payload derived from it carries a home/away/unknown summary, never
+# names. Guests' person entities do not belong in the catalog.
+#
+# Occupancy (Phase 6, optional — only if sensors already exist; do not buy
+# hardware for this): publish room occupancy keyed by the canonical speak
+# rooms (lounge, bedroom, bathroom, upstairs, echo pop, home theatre) so
+# proactive speech can route to an occupied room instead of the default:
+#   "occupancy": {
+#     "lounge": {"state": "{{ states('binary_sensor.lounge_occupancy') }}",
+#                "since": {{ states.binary_sensor.lounge_occupancy.last_changed.timestamp() | int }}},
+#     "bedroom": "{{ states('binary_sensor.bedroom_occupancy') }}"
+#   }
+# (Entity ids above are examples — verify live whether any occupancy
+# sensors exist, and what they are called.) Alternatively publish the
+# binary_sensor items themselves with "device_class": "occupancy" and an
+# "area" naming the room; sc-core reads both. Motion sensors are NOT
+# occupancy and are ignored for routing: motion is a moment, occupancy is
+# a state. No occupancy published = routing falls back to the default room,
+# exactly as before. Occupancy sensors can miss someone sitting still, so
+# sc-core only ever routes TOWARD an occupied room; it never refuses to
+# speak because a room reads clear.
+#
+# Fact sensors for the heartbeat checklist (Phase 4): publish bins and fire
+# danger as catalog items whose STATE reads as the fact, e.g.
+#   {"id": "sensor.keep_bins", "name": "KEEP: Bins", "state": "Red bin goes out tonight"}
+#   {"id": "sensor.keep_fire", "name": "KEEP: Fire danger",
+#    "state": "Tomorrow: High, total fire ban"}
+# However Jack already works these out (calendar, waste/fire integrations,
+# templates), the published state is what Cortana may mention, verbatim-ish.
+# No entity, or an unknown/unavailable state, and the heartbeat says nothing
+# about bins/fire — she never invents a bin night or a fire rating. These are
+# read-only facts: the "run her commands" automation must keep refusing
+# commands aimed at them (they are not in its action allowlist).
+# Verify live: which entities already know bin night and tomorrow's fire
+# danger/total fire ban (the Today view shows both, so something does).
 
 # ── 2. "Run her commands" automation ─────────────────────────────────────────
 # Add this branch alongside the existing entity/action re-checks. It must answer
@@ -44,4 +108,22 @@
 # Notices must reach HA. Add to the topic list in runbook section 15:
 #   topic sc/cortana/notice out 1     # her notices (heartbeat, timers, research)
 # The speak command itself needs no new topic: it rides sc/home/cmd and
-# sc/home/result like every other house command.
+# sc/home/result like every other house command. Trusted heartbeat actions ride
+# sc/home/cmd too, as the ordinary catalog commands they are (media_player.
+# media_pause, light.turn_off) — KEEP's re-check is unchanged and remains the
+# second allowlist gate; no new branch is needed for them.
+#
+# ── 4. Notice routing (Phases 4 and 6) ───────────────────────────────────────
+# Notices carry {text, ts, by, kind, owner, priority, room, speak, target,
+# speak_via, volume}; heartbeat notices also carry presence
+# (home|away|unknown summary, never names) and room_reason (why that room:
+# occupied vs default). Kinds: heartbeat (a spoken-or-notified check-in),
+# heartbeat_action (a trusted action she ran; speak is always false — actions
+# are quiet, the notification is the record), download_ready/download_failed,
+# timer, research. automation.cortana_notice.yaml already routes on speak/room/
+# priority with quiet-hours and person.jack presence re-checked in HA; no change
+# is needed for Phase 4 beyond confirming that automation is the live one.
+# Optional: title the persistent notification by kind/owner, e.g.
+#   title: "Cortana{{ ' (' + trigger.payload_json.kind + ')' if trigger.payload_json.kind is defined }}"
+# Do not speak heartbeat_action notices in HA even if an old payload says
+# speak: true — sc-core sets it false on purpose.

@@ -4,7 +4,9 @@ The reply needs room too, so the budget is ``llm_ctx - max_tokens - margin``. To
 characters (about 3.5 per token for English with Qwen's tokenizer; deliberately on the safe side). When
 the prompt is too long, the oldest history goes first (the last two exchanges always stay; older talk is
 covered by the talk summary), then the least important context blocks, then the remembered sayings.
-The persona, the "right now" lines, the house, "just now" notes and what the tools found never go.
+The persona, the "right now" lines, the house, "just now" notes, what the tools found
+and the "nothing saved answers this" unknown-gate block never go: trimming that last
+one under prompt pressure is exactly how she would invent a dentist (Phase 5).
 """
 
 from __future__ import annotations
@@ -32,10 +34,14 @@ class Fitted:
 
 
 # Lower number = dropped first. Blocks are recognised by their heading.
-_PRIORITY = [("## Earlier conversations", 1), ("## Facts that may be relevant", 2), ("## Earlier in this talk", 3),
+# The earlier-today actions block (Phase 7) drops before everything else: it is
+# continuity colour for owner-alone turns, never worth the current turn's room.
+_PRIORITY = [("## Earlier today you did", 0), ("## Earlier conversations", 1),
+             ("## Facts that may be relevant", 2), ("## Earlier in this talk", 3),
              ("## Lessons from", 4), ("## What you know about", 4), ("## Your own notes", 5),
-             ("## What your senses", 6)]
-_KEEP = ("## The house", "## Just now", "## What you found")
+             # Senses (Phase 6): the full block, or the one quiet "Senses:" line.
+             ("## What your senses", 6), ("Senses:", 6)]
+_KEEP = ("## The house", "## Just now", "## What you found", "## Nothing saved answers this")
 
 
 def _rank(block: str) -> int:

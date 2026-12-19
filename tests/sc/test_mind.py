@@ -74,11 +74,11 @@ def alone(who="jack"):
     return Session("x", (who,), 0.0, 0.0)
 
 
-def keep_with_light(**states) -> Catalog:
+def keep_with_light(ts: float | None = None, **states) -> Catalog:
     data = json.loads(json.dumps(KEEP))
     data["items"].append({"id": "light.lounge_lamp", "name": "Lounge lamp", "area": "Lounge",
                           "state": states.get("lamp", "off")})
-    data["ts"] = time.time()
+    data["ts"] = time.time() if ts is None else ts
     return Catalog.parse(json.dumps(data))
 
 
@@ -86,7 +86,7 @@ def home_with(catalog: Catalog, bus=None) -> tuple[HomeControl, FakeBus]:
     bus = bus or FakeBus()
     home = HomeControl(bus)
     home._on_catalog("sc/home/catalog", json.dumps({
-        "ts": time.time(), "mode": catalog.mode, "modes": catalog.modes,
+        "ts": catalog.ts, "mode": catalog.mode, "modes": catalog.modes,
         "items": [{"id": i.id, "name": i.name, "area": i.area, "state": i.state, "title": i.title}
                   for i in catalog.items]}).encode())
     return home, bus
@@ -363,17 +363,19 @@ async def test_heartbeat_says_little_and_acts_only_when_allowed(tmp_path):
         next(t for t in engine.calls[0]["extra"]["response_format"]["json_schema"]["schema"]["properties"]
              ["choice"]["enum"] if t.startswith("pause:"))
     assert await agency.heartbeat_if_due(noon + 1900) == "nothing"
-    assert "already said today" in engine.calls[1]["messages"][1]["content"]
+    assert "already said or did today" in engine.calls[1]["messages"][1]["content"]
     assert await agency.heartbeat_if_due(noon + 3800) == "nothing"
     night = datetime(2026, 12, 15, 23, 30, tzinfo=TZ).timestamp()
     assert await agency.heartbeat_if_due(night) == "not due"  # outside active hours
 
 
 async def test_heartbeat_allowlisted_action_and_daily_cap(tmp_path):
-    home, bus = home_with(keep_with_light())
     noon = datetime(2026, 12, 15, 12, 0, tzinfo=TZ).timestamp()
+    # Phase 4: trust is per tool id (a bare entity trusts nothing), and she only
+    # acts on a fresh catalog, so stamp it at the pinned tick, not the real clock.
+    home, bus = home_with(keep_with_light(ts=noon))
     engine = ScriptedEngine({"choice": "pause:media_player.mami_minutes_tv", "why": "late", "message": ""})
-    s = settings(tmp_path, heartbeat_actions=("media_player.mami_minutes_tv",), heartbeat_max_per_day=1)
+    s = settings(tmp_path, heartbeat_actions=("pause:media_player.mami_minutes_tv",), heartbeat_max_per_day=1)
     agency = Agency(s, SimpleNamespace(engine=engine, home=home, senses=None), bus=bus)
     assert await agency.heartbeat_if_due(noon) == "acted"
     assert json.loads(next(p for t, p in bus.sent if t == "sc/home/cmd"))["action"] == "media_player.media_pause"
@@ -447,9 +449,9 @@ def test_new_settings_validate(tmp_path):
     cfg.write_text('mind_reflect_hour = 25\n')
     with pytest.raises(ValueError, match="mind_reflect_hour"):
         load_settings(env={"SC_CONFIG": str(cfg)})
-    cfg.write_text('heartbeat_actions = ["media_player.mami_minutes_tv"]\nmind_owner = "jack"\n')
+    cfg.write_text('heartbeat_actions = ["pause:media_player.mami_minutes_tv"]\nmind_owner = "jack"\n')
     s = load_settings(env={"SC_CONFIG": str(cfg)})
-    assert s.heartbeat_actions == ("media_player.mami_minutes_tv",) and s.mind and s.decide and s.heartbeat
+    assert s.heartbeat_actions == ("pause:media_player.mami_minutes_tv",) and s.mind and s.decide and s.heartbeat
 
 
 def test_greetings_get_no_facts_and_the_list_only_when_he_asks(tmp_path, stores):

@@ -1,0 +1,41 @@
+# Movies view cards (Phase 8): what Cortana is downloading, and what
+# recently arrived. Both read sensor.cortana_status attributes published
+# by sc-apps from her download-watch table — the same record behind her
+# "it's ready" announcement, so a voice-requested film appears here as
+# downloading, then moves to Recently added when she says it is ready.
+# Paste into the Movies view, or into the KEEP generator inputs that
+# produce it (never into generated build output; see README.md).
+# Each card hides itself when its list is empty.
+
+# ── Downloading ──────────────────────────────────────────────────────────
+- type: conditional
+  conditions:
+    - condition: numeric_state
+      entity: sensor.cortana_downloading
+      above: 0
+  card:
+    type: markdown
+    title: Downloading
+    content: >-
+      {% for d in state_attr('sensor.cortana_status', 'downloading') or [] %}
+      - **{{ d.title }}** — {{ d.state }}{% if d.state == 'downloading' %}
+        ({{ d.progress_pct }}%){% endif %}
+      {% endfor %}
+
+# ── Recently added ───────────────────────────────────────────────────────
+# Titles whose download finished and was verified ready in the last
+# 7 days (sc-apps trims the list; ready_recent, the last day, feeds the
+# Home attention strip instead).
+- type: conditional
+  conditions:
+    - condition: template
+      value_template: >-
+        {{ (state_attr('sensor.cortana_status', 'recently_added') or []) | length > 0 }}
+  card:
+    type: markdown
+    title: Recently added
+    content: >-
+      {% for d in state_attr('sensor.cortana_status', 'recently_added') or [] %}
+      - **{{ d.title }}**
+      {% endfor %}
+      Say "play it" and Cortana will put it on the TV.

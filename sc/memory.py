@@ -145,6 +145,7 @@ class Memory:
     text: str
     ts: float
     score: float
+    origin: str = OWNER   # where it came from (sc/memory_gate.py); labels recall
 
 
 def people(users: Iterable[str]) -> tuple[str, ...]:
@@ -321,6 +322,9 @@ class MemoryStore:
                     # people's identical facts would merge into one.
                     if self._who[idx] == who and self._speaker[idx] == speaker:
                         mid = self._ids[idx]
+                        have = db.execute("SELECT origin FROM memories WHERE id=?", (mid,)).fetchone()
+                        if have is None or clean_origin(have[0]) != clean_origin(origin):
+                            continue   # same words, different provenance: keep both, labelled
                         db.execute(
                             "UPDATE memories SET ts=?, importance=MAX(importance, ?), text=? WHERE id=?",
                             (now, imp, text.strip(), mid),
@@ -361,7 +365,7 @@ class MemoryStore:
             rows = {
                 r[0]: r
                 for r in self._db.execute(
-                    f"SELECT id, speaker, participants, text, ts, importance FROM memories WHERE id IN ({marks})",
+                    f"SELECT id, speaker, participants, text, ts, importance, origin FROM memories WHERE id IN ({marks})",
                     ids,
                 ).fetchall()
             }
@@ -374,7 +378,8 @@ class MemoryStore:
             age_days = max(0.0, (now - r[4]) / 86400.0)
             # Similarity dominates; importance and recency only break near-ties.
             score = float(sims[i]) + 0.05 * float(r[5]) + 0.03 / (1.0 + age_days / 30.0)
-            scored.append(Memory(mid, r[1], tuple(json.loads(r[2])), r[3], r[4], score))
+            scored.append(Memory(mid, r[1], tuple(json.loads(r[2])), r[3], r[4], score,
+                                 clean_origin(r[6])))
         scored.sort(key=lambda m: m.score, reverse=True)
         best = scored[:k]
         if best:
@@ -390,6 +395,16 @@ class MemoryStore:
             n = db.execute(f"DELETE FROM memories WHERE id IN ({marks})", list(memory_ids)).rowcount
         self._load_index()
         return n
+
+    def origin_counts(self) -> dict[str, dict[str, int]]:
+        """Rows by origin, for /healthz: test/unknown should always be absent here
+        (they are never written); a growing ha_assist/import share is visible."""
+        with self._lock:
+            out: dict[str, dict[str, int]] = {}
+            for table in ("messages", "memories"):
+                out[table] = {clean_origin(r[0]): int(r[1]) for r in self._db.execute(
+                    f"SELECT origin, COUNT(*) FROM {table} GROUP BY origin")}
+            return out
 
     def stats(self) -> dict[str, int]:
         with self._lock:

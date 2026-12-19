@@ -1,4 +1,5 @@
 """Cortana's media tools: Spotify, TV apps, Jellyfin and the Samsung (DLNA).
+Download requests live in sc/requests.py; the router here can hand one over.
 
 A request becomes a :class:`ToolCall`: by rules first (fast, and never a wrong device), then,
 for requests that clearly want media but match no rule, by the model choosing a tool from a
@@ -52,7 +53,7 @@ APPS = ["netflix", "youtube", "disney plus", "disney", "prime video", "amazon pr
         "foxtel", "9now", "7plus", "10 play", "twitch"]
 
 _POLITE = re.compile(r"^(?:(?:hey|ok|okay|yo)\s+)?(?:cortana\s+)?(?:(?:can|could|would|will) you\s+|please\s+)*")
-_WANTS_MEDIA = re.compile(r"\b(?:play|put on|listen to|watch|open|launch|start|stream|cast|queue)\b")
+_WANTS_MEDIA = re.compile(r"\b(?:play|put on|listen to|watch|open|launch|start|stream|cast|queue|download|grab)\b")
 
 
 @dataclass
@@ -143,7 +144,7 @@ def wants_media(text: str) -> bool:
 ROUTE_SCHEMA = {
     "type": "object",
     "properties": {
-        "tool": {"type": "string", "enum": ["spotify", "tv_app", "jellyfin", "movie", "none"]},
+        "tool": {"type": "string", "enum": ["spotify", "tv_app", "jellyfin", "movie", "request", "none"]},
         "query": {"type": "string"},
         "where": {"type": "string", "enum": ["", "lounge", "bedroom", "bathroom", "upstairs", "echo pop",
                                              "home theater", "tv", "kodi", "samsung", "play room"]},
@@ -158,7 +159,9 @@ def route_prompt(text: str) -> list[dict[str, str]]:
             "You route a household request to one media tool. Tools: spotify (music, songs, artists, "
             "playlists, podcasts on the house speakers), tv_app (open an app such as Netflix or YouTube on the "
             "LG TV; query is the app name), jellyfin (a TV show or film from the home Jellyfin library), movie "
-            "(a film from the Orin movie archive; query is the title), none (anything else). 'where' is the room "
+            "(a film from the Orin movie archive; query is the title), request (download/get a film or show "
+            "they don't have yet, through Radarr/Sonarr; query is the title, with the year or season if said), "
+            "none (anything else). 'where' is the room "
             "or screen named, or empty. A named show or film is jellyfin unless an app is named; never guess an app "
             "the person didn't name. Answer with JSON only."},
         {"role": "user", "content": text},
@@ -185,6 +188,8 @@ def from_route(raw: str) -> ToolCall | None:
         return ToolCall("jellyfin", q, target or "media_player.mami_minutes_tv", f"play {q} from Jellyfin")
     if tool == "movie":
         return ToolCall("movie", q, "kodi" if "kodi" in where else ("tv" if where else ""), f"play {q}")
+    if tool == "request":
+        return ToolCall("request", q, where, f"download {q}")
     return None
 
 
@@ -239,6 +244,14 @@ class Jellyfin:
             label = f"{best['Name']} S{nxt.get('ParentIndexNumber', 0):02d}E{nxt.get('IndexNumber', 0):02d}"
             return Found(nxt["Id"], label, "Episode", str(nxt.get("Container") or ""))
         return Found(best["Id"], best.get("Name", query), best.get("Type", ""), str(best.get("Container") or ""))
+
+    async def refresh(self, http: aiohttp.ClientSession) -> None:
+        """Ask Jellyfin to rescan its libraries (a download landing on the Orin may not
+        be seen by Jellyfin on ATHENA until it rescans; sc/requests.py)."""
+        async with http.post(self.url + "/Library/Refresh", headers={"X-Emby-Token": self.key},
+                             timeout=aiohttp.ClientTimeout(total=10)) as r:
+            if r.status not in (200, 204):
+                raise RuntimeError(f"Jellyfin HTTP {r.status} for /Library/Refresh")
 
     def stream(self, item: Found) -> tuple[str, str]:
         """(url, mime) a TV can open: the file itself when it is MP4, otherwise an MP4 transcode."""

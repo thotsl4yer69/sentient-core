@@ -1,0 +1,57 @@
+# System (operator) view cards (Phase 8): ONE Cortana state line instead
+# of the contradictory probes. This view is Jack's; KEEP / ATHENA / Orin
+# names are fine here and only here.
+#
+# What to remove from the old Orin view when this lands:
+#   * the "Cortana brain" / "Model server" status tiles and the
+#     "16 of 17 up · Down: Cortana brain" roll-up as the Cortana truth —
+#     sensor.cortana_status replaces them (it is derived from those same
+#     probes plus sc-core health and her task tables, in one place);
+#   * any tile text showing HTTP codes — app detail attributes are plain
+#     words now (Running / Not answering / Stopped / Off on purpose);
+#   * the duplicated model dropdown label — the model name appears once,
+#     in the card below.
+# Keep the app grid itself (binary_sensor.orin_app_*) for opening apps;
+# it is inventory, not Cortana's state. The roll-up header must degrade
+# with its worst child: never "ALL GOOD" over an amber row — the
+# attention card below is that header for the household-facing facts.
+# Paste into the System/Orin view, or into the KEEP generator inputs
+# that produce it (never into generated build output; see README.md).
+
+# ── Cortana state ────────────────────────────────────────────────────────
+- type: markdown
+  title: Cortana
+  content: >-
+    {% set s = states('sensor.cortana_status') %}
+    {% if s == 'ready' %}**Ready**{% elif s == 'degraded' %}**Degraded**
+    {%- elif s == 'down' %}**Down**{% else %}**Not reporting**{% endif %}
+    {% if state_attr('sensor.cortana_status', 'reason') %}
+    — {{ state_attr('sensor.cortana_status', 'reason') }}{% endif %}
+    {% if state_attr('sensor.cortana_status', 'current_task') %}
+
+    Now: {{ state_attr('sensor.cortana_status', 'current_task') }}
+    {% endif %}
+    {% set loops = state_attr('sensor.cortana_status', 'open_loops') %}
+    {% if loops %}
+
+    Open loops: {{ loops }}
+    {% endif %}
+    {% if state_attr('sensor.cortana_status', 'model') %}
+
+    Model: {{ state_attr('sensor.cortana_status', 'model') }}
+    {% endif %}
+    {% if state_attr('sensor.cortana_status', 'model_status') %}
+
+    {{ state_attr('sensor.cortana_status', 'model_status') }}
+    {%- if state_attr('sensor.cortana_status', 'last_model_swap') %}
+    (last swap: {{ state_attr('sensor.cortana_status', 'last_model_swap') }})
+    {%- endif %}
+    {% endif %}
+
+# ── Apps summary (plain words, worst child named) ─────────────────────────
+- type: markdown
+  title: Apps
+  content: >-
+    {{ states('sensor.orin_apps_up') }}
+    {% set down = state_attr('sensor.orin_apps_up', 'down') or [] %}
+    {% if down %} — down: {{ down | join(', ') }}{% endif %}

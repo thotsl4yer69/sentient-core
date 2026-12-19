@@ -91,7 +91,10 @@ def test_grounded_drops_facts_nobody_said():
 
 def test_origins():
     assert [accept(o) for o in (OWNER, HA_ASSIST, "import", TEST)] == [True, True, True, False]
-    assert clean_origin(None) == OWNER and clean_origin("TEST ") == TEST and clean_origin("evil") == OWNER
+    # Unknown/missing origins fail closed: never owner, never stored (Phase 2 rider).
+    assert clean_origin(None) == "unknown" and clean_origin("evil") == "unknown"
+    assert clean_origin("TEST ") == TEST and clean_origin("owner") == OWNER
+    assert not accept(None) and not accept("evil") and not accept("unknown")
 
 
 # ── storage keeps where each line came from ──────────────────────────────

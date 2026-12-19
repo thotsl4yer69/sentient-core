@@ -34,7 +34,10 @@ from dataclasses import dataclass, field
 
 from sc.llm import LLMError
 from sc.memory_gate import personal_question
+from sc.requests import parse as parse_request
+from sc.requests import wants_request
 from sc.speak import wants_speak
+from sc.tasks import parse_new_task, route_needs, wants_new_task
 from sc.tools import (
     Tool,
     ToolContext,
@@ -72,7 +75,7 @@ _ROUTES: list[tuple[str, re.Pattern]] = [
     ("house", re.compile(r"\b(is (?:the |my )?[\w ]{2,30} (?:on|off|playing|paused)\b|what(?:'s| is) (?:on|playing)|"
                          r"which (?:lights?|tvs?|speakers?)|are (?:any|the) (?:lights?|tvs?)|house mode|"
                          r"anything (?:on|playing)|state of the house|what'?s happening in the house)", re.IGNORECASE)),
-    ("memory", re.compile(r"\b(do you remember|did i (?:tell|say|mention)|what did i (?:say|tell)|have i (?:told|"
+    ("memory", re.compile(r"\b(do you remember|how do you know|did i (?:tell|say|mention)|what did i (?:say|tell)|have i (?:told|"
                           r"mentioned)|what(?:'s| is) my (?!name\b)[a-z']+(?: [a-z']+){0,3}\s*(?:\?|$)|who is my|when is my|where (?:is|did i put) my|"
                           r"what did we (?:say|decide|talk)|last time we)(?:\b|(?<=\?)|$)", re.IGNORECASE)),
     ("lookup", re.compile(r"^(?:who (?:is|was|were)|what (?:is|are|was|were) (?:a |an |the )?(?!the time|my |your )"
@@ -94,6 +97,10 @@ def route(text: str) -> list[str]:
     kinds = [name for name, pat in _ROUTES if pat.search(t)]
     if wants_speak(t):  # "tell the lounge ...": the speak tool, not a lookup about telling
         kinds = ["speak", *[k for k in kinds if k != "lookup"]]
+    elif wants_request(t):  # "download Dune": the request tool, not a lookup about downloading
+        kinds = ["request", *[k for k in kinds if k not in ("lookup", "task")]]
+    elif (task_kind := wants_new_task(t)):  # shopping list / bins / Tapline (sc/tasks.py)
+        kinds = [task_kind, *[k for k in kinds if k not in ("lookup", "task")]]
     # "who's my GP?", "do you know my mum's birthday?": only memory can answer the speaker's own details.
     if "memory" not in kinds and personal_question(t):
         kinds.insert(0, "memory")
@@ -119,6 +126,10 @@ def direct(text: str, kinds: list[str], local) -> list[Call]:
     """Calls the rules can make with certainty; [] when the model should plan."""
     t = " ".join(text.lower().split()).rstrip("?.! ")
     t = re.sub(r"^(hey |ok |okay )?(cortana[, ]+)", "", t)
+    if kinds and kinds[0] in ("shopping", "bins", "tapline"):
+        found = parse_new_task(text)
+        if found is not None:
+            return [Call(found[0], found[1])]
     if "task" in kinds:
         if re.search(r"\b(cancel|stop|delete|clear)\b.*\b(timers?|alarms?|reminders?)\b", t):
             label = re.sub(r".*\b(?:cancel|stop|delete|clear)\b\s*(?:the|my|all)?\s*", "", t)
@@ -149,6 +160,12 @@ def direct(text: str, kinds: list[str], local) -> list[Call]:
             or re.match(r"^(?:note|jot) (?:that|down|this)[: ]\s*(.{3,})$", t)
         if m:
             return [Call("note", {"op": "save", "text": text.strip().rstrip("?")[-len(m.group(1)):]})]
+    if "request" in kinds:
+        download = parse_request(text)
+        if download is not None:
+            return [Call("request_media", {"title": download.title, "kind": download.kind,
+                                           "year": download.year or 0, "season": download.season or 0,
+                                           "room": download.room})]
     if "task" in kinds:
         m = re.match(r"^(?:when you (?:get|have) a (?:chance|minute|sec(?:ond)?)[, ]+)?(?:can you |could you |please )?"
                      r"(?:look into|research|find out(?: about)?|dig into)\s+(.{6,}?)"
@@ -341,11 +358,12 @@ class Harness:
     def settings(self):
         return self.brain.settings
 
-    def context(self, session, speaker: str, kind: str, now: float | None = None) -> ToolContext:
+    def context(self, session, speaker: str, kind: str, now: float | None = None,
+                origin: str = "owner") -> ToolContext:
         clock = getattr(self.brain, "clock", time.time)
         return ToolContext(brain=self.brain, session=session, speaker=speaker, kind=kind,
                            now=clock() if now is None else now, timezone=self.settings.timezone,
-                           work=self.work, knowledge=self.knowledge)
+                           work=self.work, knowledge=self.knowledge, origin=origin)
 
     def tool_names(self, session, speaker: str, kind: str) -> list[Tool]:
         """The tools offered right now, for the capabilities line."""
@@ -355,12 +373,12 @@ class Harness:
         return route(text) if self.settings.agent else []
 
     async def run(self, text: str, speaker: str, session, kind: str, history: list[dict[str, str]],
-                  kinds: list[str] | None = None) -> AgentRun:
+                  kinds: list[str] | None = None, origin: str = "owner") -> AgentRun:
         s = self.settings
         started = time.monotonic()
         kinds = route(text) if kinds is None else kinds
         run = AgentRun(kinds=kinds)
-        ctx = self.context(session, speaker, kind)
+        ctx = self.context(session, speaker, kind, origin=origin)
         tools = registry(ctx)
         by_name = {t.name: t for t in tools}
         budget = {"voice": s.agent_voice_s, "chat": s.agent_chat_s}.get(kind, s.agent_background_s)
@@ -434,7 +452,7 @@ class Harness:
         return run
 
     # ── after the reply: learning ─────────────────────────────────────────
-    def after(self, text: str, run: AgentRun, speaker: str) -> None:
+    def after(self, text: str, run: AgentRun, speaker: str, origin: str = "owner") -> None:
         """Count a skill's use, and queue a new skill when several tools worked together."""
         if self.work is None:
             return
@@ -445,7 +463,8 @@ class Harness:
         if won and len(model_steps) >= 2 and run.skill_id is None:
             self.work.add_job("skill", {"ask": text[:300], "steps": [
                 {"tool": st.tool, "args": st.args, "result": st.result.text[:160]} for st in model_steps]},
-                owner=speaker, unique=" ".join(st.tool for st in model_steps) + "|" + text[:60].lower())
+                owner=speaker, origin=origin,
+                unique=" ".join(st.tool for st in model_steps) + "|" + text[:60].lower())
 
 
 # ── the check before answering ──────────────────────────────────────────
@@ -454,16 +473,24 @@ _NEEDS = {
     "time": ("clock",),
     "math": ("calc", "convert"),
     "house": ("house_state", "house_do"),
-    "speak": ("speak",),
     "memory": ("recall", "note"),
     "lookup": ("lookup",),
     "task": ("timer", "note", "later"),
+    **route_needs(),   # speak/request/shopping/bins/tapline, from sc/tasks.py
 }
 _COULDNT = {
     "time": "You couldn't check the date or time for this. Say so; don't guess dates or day counts.",
     "math": "You couldn't calculate this exactly. Say you couldn't work it out reliably; don't give a number.",
     "house": "You couldn't read or change the house for this. Say so plainly; never claim a change happened.",
     "speak": "You couldn't speak that through a house speaker. Say so plainly; never claim it was said.",
+    "request": ("That download couldn't be started. Say plainly that nothing was downloaded and why; "
+                "never claim a title was added or is downloading."),
+    "shopping": ("That couldn't be added to the shopping list. Say plainly that it wasn't "
+                 "added and why; never claim it's on the list."),
+    "bins": ("You couldn't speak the bins reminder. Say so plainly; never invent which "
+             "bin or which night."),
+    "tapline": ("That Tapline routine couldn't be run. Say plainly that it wasn't run "
+                "and why; never claim it ran."),
     "memory": ("Your notes search found nothing for this. If what you remember or what was said earlier in "
                "this conversation answers it, answer from that. Otherwise say plainly that you don't know or "
                "weren't told; don't guess, and don't invent a name, number, date or detail."),
@@ -513,6 +540,14 @@ def found_block(run: AgentRun) -> str | None:
                 lines.append(f"The count is {days} days. Say {days}, and no other count.")
     if any(st.tool == "timer" and st.result.ok and st.result.text.startswith("Set ") for st in run.steps):
         lines.append("Confirm it in a few words: say what it's for and when, as the timer line gives them.")
+    if any(st.result.ok and st.result.data.get("task") and "Say yes" in st.result.text
+           and st.tool != "request_media" for st in run.steps):
+        lines.append("That task is waiting on their confirmation: relay the question exactly "
+                     "as given, and don't claim anything has happened yet.")
+    if any(st.tool == "request_media" and st.result.ok for st in run.steps):
+        lines.append("That download request is waiting on Jack's confirmation (or was already in the "
+                     "library): relay the exact title/year and the question as given, and don't claim "
+                     "anything is downloading yet.")
     if any(st.tool == "later" and st.result.ok for st in run.steps):
         lines.append("You've started on it in the background: say you're on it and will get back to them, and "
                      "don't answer it now.")
