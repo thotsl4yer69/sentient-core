@@ -62,3 +62,16 @@ async def test_refuses_other_addresses():
     cfg = agent.Config(token="tok", allow=frozenset({"192.168.1.143"}))
     async with TestClient(TestServer(agent.make_app(cfg))) as client:
         assert (await client.get("/api/tags")).status == 403
+
+
+@pytest.mark.asyncio
+async def test_ps_reports_the_loaded_model_on_the_gpu(tmp_path):
+    """sc-llm offloads every layer (--n-gpu-layers 999): /api/ps must not say nothing is on the GPU."""
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "qwen.gguf").write_bytes(b"\0" * 4096)
+    (tmp_path / "llm.env").write_text('SC_LLM_IMAGE=x\nSC_LLM_MODEL_FILE="qwen.gguf"\n')
+    cfg = agent.Config(token="tok", allow=frozenset(), llm_env=tmp_path / "llm.env", models=tmp_path / "models")
+    async with TestClient(TestServer(agent.make_app(cfg))) as client:
+        m = (await (await client.get("/api/ps")).json())["models"][0]
+        assert m["size"] == m["size_vram"] == 4096
+    assert agent.loaded_size(tmp_path / "missing.env", tmp_path) == 0

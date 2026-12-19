@@ -9,6 +9,10 @@ Entities: ``binary_sensor.orin_app_<id>`` (device_class running, attributes deta
 ``sensor.orin_apps_up`` ("12 of 14"). If sc-apps stops, its will marks them unavailable rather than
 leaving a stale "running".
 
+Apps that moved off the Orin are listed, one id per line, in ``/etc/sc/apps.hide`` (``SC_APPS_HIDE_FILE``):
+they leave the list and their Home Assistant entities are removed, so nothing shows red for an app that
+now runs elsewhere. ``RETIRED`` apps are gone from the code too; their old entities are removed the same way.
+
 MQTT goes to the Orin's own mosquitto with the model picker's login (/etc/sc/model-picker.env); the
 bridge to Home Assistant already carries ``sc/state/#`` and ``homeassistant/+/sc_orin/#`` out.
 """
@@ -61,11 +65,6 @@ class App:
 
 APPS: tuple[App, ...] = (
     App("avatar", "ATHENA", "mdi:account-voice", 8780, "/"),
-    App("avatar_mic", "ATHENA (mic)", "mdi:microphone", 8781, "/", https=True),
-    App("gods_eye", "Gods Eye", "mdi:eye-circle-outline", 5173,
-        idle_note="Paused on the Orin on purpose (2026-12-15): it is to run on the ATHENA PC"),
-    App("t3mp3st", "T3MP3ST", "mdi:weather-lightning", 3333, "/ui/",
-        idle_note="Paused on the Orin on purpose (2026-12-15): it is to run on the ATHENA PC"),
     App("iptv", "IPTV lists", "mdi:television-classic", 8088),
     App("course", "Audio course", "mdi:headphones", 8098),
     App("sonarr", "Sonarr", "mdi:television-box", 8989),
@@ -75,17 +74,44 @@ APPS: tuple[App, ...] = (
     App("brain", "Cortana brain", "mdi:brain", unit="sc-core.service"),
     App("llm", "Model server", "mdi:chip", unit="sc-llm.service"),
     App("stt", "Speech-to-text", "mdi:ear-hearing", unit="sc-stt.service"),
-    App("voice", "Voice loop", "mdi:microphone-message", unit="sc-voice.service"),
+    App("voice", "Voice loop", "mdi:microphone-message", unit="sc-voice.service",
+        idle_note="Waiting for a USB sound card: it starts by itself when one is plugged into the Orin"),
     App("ha_agent", "HA agent", "mdi:home-assistant", unit="sc-agent.service"),
     App("wyoming", "Wyoming STT", "mdi:waveform", unit="sc-wyoming.service"),
     App("model_picker", "Model picker", "mdi:format-list-bulleted", unit="sc-model-picker.service"),
     App("net", "sc-net", "mdi:lan", unit="sc-net.service"),
     App("oracle", "sc-oracle", "mdi:crystal-ball", unit="sc-oracle.service"),
     App("sdr", "sc-sdr (radio)", "mdi:radio-tower", unit="sc-sdr.service",
-        idle_note="Starts by itself when the RTL-SDR dongle is plugged into the Orin"),
-    App("wire", "1312 WIRE", "mdi:newspaper-variant-outline", unit="sc-feed.service",
-        idle_note="Switched off on purpose (one dashboard: KEEP)"),
+        idle_note="Waiting for the RTL-SDR dongle: it starts by itself when one is plugged into the Orin"),
 )
+
+# Listed once, removed from the code: their retained discovery configs are cleared on every connect.
+# avatar_mic: one ATHENA address now. gods_eye, t3mp3st: paused on the Orin (2026-12-15), to run on the
+# ATHENA PC. wire: sc-feed switched off for good (one dashboard: KEEP).
+RETIRED: tuple[str, ...] = ("avatar_mic", "gods_eye", "t3mp3st", "wire")
+HIDE_FILE = Path(os.environ.get("SC_APPS_HIDE_FILE", "/etc/sc/apps.hide"))
+
+
+def hidden(path: Path | None = None) -> frozenset[str]:
+    """Ids in the hide file (apps that moved off the Orin); none if it is missing."""
+    try:
+        text = (path or HIDE_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return frozenset()
+    return frozenset(w for line in text.splitlines() if (w := line.split("#", 1)[0].strip()))
+
+
+def listed(apps: tuple[App, ...] = APPS, hide: frozenset[str] | None = None) -> tuple[App, ...]:
+    """The apps that run on the Orin now: APPS minus the hide file."""
+    gone = hidden() if hide is None else hide
+    return tuple(a for a in apps if a.id not in gone)
+
+
+def removals(apps: tuple[App, ...] = APPS, hide: frozenset[str] | None = None) -> list[str]:
+    """Discovery topics to clear (empty retained payload): retired apps and hidden ones."""
+    gone = set(RETIRED) | (hidden() if hide is None else set(hide))
+    known = {a.id for a in apps} | set(RETIRED)
+    return [f"{PREFIX}/binary_sensor/{NODE}/app_{i}/config" for i in sorted(gone & known)]
 
 
 def device() -> dict:
@@ -185,12 +211,17 @@ def _env(path: Path) -> dict[str, str]:
 class Reporter:
     """Publishes discovery once per connection and the state when up/down changes (or every RESEND_S)."""
 
-    def __init__(self, publish, apps: tuple[App, ...] = APPS, http=http_probe, unit=unit_probe):
-        self.publish, self.apps, self.http, self.unit = publish, apps, http, unit
+    def __init__(self, publish, apps: tuple[App, ...] | None = None, http=http_probe, unit=unit_probe,
+                 gone: list[str] | None = None):
+        self.publish, self.http, self.unit = publish, http, unit
+        self.apps = listed() if apps is None else apps
+        self.gone = removals() if gone is None else gone
         self._last: str | None = None
         self._last_t = 0.0
 
     def announce(self) -> None:
+        for topic in self.gone:  # Home Assistant deletes an entity whose retained config is empty
+            self.publish(topic, "", True)
         for topic, payload in discovery(self.apps).items():
             self.publish(topic, json.dumps(payload), True)
         self._last = None
