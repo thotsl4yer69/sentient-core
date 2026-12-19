@@ -304,6 +304,29 @@ Whisper on the CPU plus `--no-mmap --direct-io -c 3072`, a smaller quant (Q3_K_M
 4B Instruct 2507 model. `sc-llm-room` (sc-llm's ExecStartPre) drops caches before every start and,
 for a model bigger than the free RAM, tries to push idle pages to swap first.
 
+### Newer models and NVIDIA's Jetson tools (`orin-models.sh`, 2026-12-19)
+
+`deploy/v3/models.pins` lists newer models that fit under `SC_LLM_MEMORY` (3300m), pinned by size and
+sha256; CI (`sc-models.yml`) downloads each one, checks the pin, loads it in llama-server at the image's
+llama.cpp tag (b9066) with the Orin's flags and smoke-tests an answer and a tool call:
+`qwen35-4b` (Qwen3.5 4B, unsloth Q4_K_M, 2.7 GB) and `qwen35-4b-uncensored` (HauhauCS's uncensored
+Qwen3.5 4B, Q4_K_M, 2.7 GB). Qwen3.5 keeps a KV cache in only 8 of its 32 layers (the rest are Gated
+DeltaNet), so its context costs a fraction of Qwen3 4B's. Not taken: NVIDIA Nemotron 3.5 Bolt E4B
+(6.2 GB at Q4_K_M) and E2B (4.1 GB), Gemma 4 E4B (3.5 GB at 2-bit), Nanbeige 4.3 3B (needs a newer
+llama.cpp than any r36.4 image). The default is unchanged; `sc-model use` switches as before.
+```sh
+cd /mnt/orin-ai/sentient-core && git pull
+sudo bash deploy/v3/orin-models.sh --dry-run add   # what it would fetch and list
+sudo bash deploy/v3/orin-models.sh add             # fetch to /mnt/orin-ai/models/gguf, hardlink, list
+sudo bash deploy/v3/orin-models.sh bench           # each model on the GPU: answer, tool call, tok/s, RAM;
+                                                   # puts the loaded model back
+sudo bash deploy/v3/orin-models.sh audit           # read-only NVIDIA memory audit, flag advice, headless plan
+sudo bash deploy/v3/orin-models.sh tune            # NVIDIA's --no-mmap advice, kept only if it measurably helps
+sudo bash deploy/v3/orin-models.sh undo            # newest add/tune backup back
+```
+The NVIDIA tools are NVIDIA's own Jetson skills, vendored unchanged in `tools/nvidia-skills`
+(Apache-2.0; see its README). Headless mode (desktop off at boot) is planned by `audit` but never applied.
+
 ## 12. Speech for the avatar (`/v1/audio/speech`)
 
 ATHENA's lip sync follows the audio it plays, so the avatar needs speech from sc-core.
