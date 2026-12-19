@@ -309,8 +309,8 @@ for a model bigger than the free RAM, tries to push idle pages to swap first.
 `deploy/v3/models.pins` lists newer models that fit under `SC_LLM_MEMORY` (3300m), pinned by size and
 sha256; CI (`sc-models.yml`) downloads each one, checks the pin, loads it in llama-server at the image's
 llama.cpp tag (b9066) with the Orin's flags and smoke-tests an answer and a tool call:
-`qwen35-4b` (Qwen3.5 4B, unsloth Q4_K_M, 2.6 GB) and `qwen35-4b-uncensored` (HauhauCS's uncensored
-Qwen3.5 4B, Q4_K_M, 2.5 GB). Qwen3.5 keeps a KV cache in only 8 of its 32 layers (the rest are Gated
+`qwen35-4b` (Qwen3.5 4B, unsloth Q4_K_M, 2.7 GB) and `qwen35-4b-uncensored` (HauhauCS's uncensored
+Qwen3.5 4B, Q4_K_M, 2.7 GB). Qwen3.5 keeps a KV cache in only 8 of its 32 layers (the rest are Gated
 DeltaNet), so its context costs a fraction of Qwen3 4B's. Not taken: NVIDIA Nemotron 3.5 Bolt E4B
 (6.2 GB at Q4_K_M) and E2B (4.1 GB), Gemma 4 E4B (3.5 GB at 2-bit), Nanbeige 4.3 3B (needs a newer
 llama.cpp than any r36.4 image). The default is unchanged; `sc-model use` switches as before.

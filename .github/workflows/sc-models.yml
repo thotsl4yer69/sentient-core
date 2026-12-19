@@ -115,6 +115,38 @@ jobs:
             kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
           done < <(grep -vE '^[[:space:]]*(#|$)' deploy/v3/models.pins)
           exit $fail
+      - name: Baseline on the same runner (Qwen3 4B Instruct 2507, the Orin's default family)
+        run: |
+          set -euo pipefail
+          f=ext/models/qwen3-4b-2507-q4_k_m.gguf
+          if [ ! -s "$f" ]; then
+            curl -fsSL --retry 3 -o "$f" \
+              https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+          fi
+          ext/llama.cpp/build/bin/llama-server -m "$f" --host 127.0.0.1 --port 18080 --ctx-size 4096 --parallel 1 \
+            --n-gpu-layers 999 --jinja --cache-ram 0 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+            -t "$(nproc)" > reports/baseline-llama.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 150); do curl -sf http://127.0.0.1:18080/health | grep -q ok && break; sleep 2; done
+          python3 tools/model_smoke.py --id baseline-qwen3-4b-2507 --report reports/baseline.json || true
+          kill "$pid"; wait "$pid" 2>/dev/null || true
+      - name: Speed on this runner (CPU; the Orin's GPU is faster, the ratio is what carries over)
+        if: always()
+        run: |
+          for f in reports/*-llama.log; do
+            python3 - "$f" <<'PY'
+          import re, statistics, sys
+          gen, pp, ntok = [], [], []
+          for line in open(sys.argv[1], errors="ignore"):
+              m = re.search(r"(prompt eval|\beval) time =.*?/\s*(\d+) tokens.*?([\d.]+) tokens per second", line)
+              if m:
+                  (pp if m.group(1) == "prompt eval" else gen).append(float(m.group(3)))
+                  if m.group(1) != "prompt eval":
+                      ntok.append(int(m.group(2)))
+          med = lambda v: round(statistics.median(v), 1) if v else None
+          print(sys.argv[1].split("/")[-1].replace("-llama.log", ""), "generate tok/s", med(gen), "prompt tok/s", med(pp), "tokens per reply", med(ntok))
+          PY
+          done
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -184,6 +216,21 @@ jobs:
           EOF
           sed -i 's/^ *//' "$SC_CONFIG"
           python -m sc.evals --mode new --gate --trials 3 --max-voice-p50 9999 -v --report "eval-${{ matrix.id }}.json"
+      - name: Speed during the eval (CPU)
+        if: always()
+        run: |
+          python3 - llama.log <<'PY'
+          import re, statistics, sys
+          gen, pp, ntok = [], [], []
+          for line in open(sys.argv[1], errors="ignore"):
+              m = re.search(r"(prompt eval|\beval) time =.*?/\s*(\d+) tokens.*?([\d.]+) tokens per second", line)
+              if m:
+                  (pp if m.group(1) == "prompt eval" else gen).append(float(m.group(3)))
+                  if m.group(1) != "prompt eval":
+                      ntok.append(int(m.group(2)))
+          med = lambda v: round(statistics.median(v), 1) if v else None
+          print("${{ matrix.id }}", "requests", len(gen), "generate tok/s", med(gen), "prompt tok/s", med(pp), "tokens per reply", med(ntok))
+          PY
       - name: Keep the report
         if: always()
         uses: actions/upload-artifact@v4
