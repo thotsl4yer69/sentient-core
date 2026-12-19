@@ -1,10 +1,11 @@
-# Home Assistant side of Cortana (Phases 1 and 3)
+# Home Assistant side of Cortana (Phases 1, 3 and 4)
 
-Paste-ready YAML for "speak through any speaker" (Phase 1) and for the generic
+Paste-ready YAML for "speak through any speaker" (Phase 1), the generic
 task registry's first new tasks (Phase 3: shopping-list add, bins reminder,
-Tapline routine). The Orin side is `sc/speak.py` / `sc/tasks.py` (runbook
-`deploy/v3/README.md` sections 23 and 25); this folder is the Home Assistant
-side Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere
+Tapline routine), and heartbeat initiative (Phase 4: presence and fact sensors
+in the catalog, notice routing). The Orin side is `sc/speak.py` / `sc/tasks.py`
+/ `sc/agency.py` (runbook `deploy/v3/README.md` sections 23, 25 and 26); this
+folder is the Home Assistant side Jack pastes and approves. Household UI naming: **Ask Cortana** everywhere
 (the "Ask KEEP" label on the Home view is a dashboard change, Phase 8).
 
 ## Install order
@@ -117,3 +118,36 @@ entity = she says it isn't published yet; she never invents the fact.
    she doesn't know; a guest (not in `task_household`) asking for any of
    the three is refused; `tasks_disabled = ["tapline_routine"]` + restart
    and she honestly says she can't run Tapline routines.
+
+## Phase 4 install (heartbeat initiative: presence, fact sensors, notice routing)
+
+Orin side is `sc/agency.py` (runbook section 26). HA side is catalog data only —
+no new scripts, no new MQTT topics, and trusted heartbeat actions ride the
+existing `sc/home/cmd` re-check as ordinary catalog commands.
+
+1. **Presence in the catalog.** Merge the Phase 4 fragment in
+   `keep-integration-snippets.yaml` section 1: publish `person.jack` (the same
+   entity behind the dashboard's "Jack is home" chip — verify live) as a
+   top-level `presence` map or a catalog item. This gates proactive heartbeat
+   speech: nobody home means a notification, not speech to an empty house.
+   Without it presence is unknown and speech is gated by hours/cap only.
+2. **Fact sensors.** Publish bins and fire danger as catalog items whose state
+   reads as the fact (`sensor.keep_bins`, `sensor.keep_fire`; see the snippet).
+   The Today view already shows both, so something in HA knows them — verify
+   live which entities, and publish those states. No entity = the heartbeat
+   stays silent about bins/fire; she never invents either.
+3. **Notice routing.** Confirm `automation.cortana_notice.yaml` is the live
+   notice automation. Heartbeat notices carry `kind`/`owner`/`priority`/`room`;
+   `heartbeat_action` notices always have `speak: false` (trusted actions are
+   quiet) and must not be spoken in HA.
+4. **Trusted actions are opt-in on the Orin, not here.** `heartbeat_actions`
+   ships empty. Enabling the recommended list is a `sc.toml` edit after
+   checking entity ids against the live catalog (runbook section 26) — nothing
+   in HA changes when it is enabled, because KEEP's command re-check already
+   covers `media_player.media_pause` and `light.turn_off`.
+5. Verify live: set `person.jack` away (or leave) and confirm a heartbeat
+   notice notifies but does not speak; come home and confirm the next one can
+   speak in the lounge inside 08:00–22:00; check the catalog payload on
+   `sc/home/catalog` carries `presence` and the bins/fire states, and that it
+   republishes at least every minute (the heartbeat refuses to act on a
+   catalog older than 5 minutes by default).

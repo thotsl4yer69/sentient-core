@@ -1,6 +1,6 @@
 # Snippets to merge into KEEP's existing automations — NOT standalone automations.
 # KEEP's catalog publisher and "run her commands" automation live in Jack's HA/KEEP
-# config, outside this repo, so Phase 1 ships the exact additions as fragments.
+# config, outside this repo, so Phases 1 and 4 ship the exact additions as fragments.
 # See README.md in this folder for the install order.
 
 # ── 1. Catalog publisher ("KEEP Cortana: publish what she can control") ──────
@@ -11,11 +11,33 @@
 #   media_player.bathroom, media_player.downstairs, media_player.upstairs,
 #   media_player.jack_s_2nd_echo_pop, media_player.home_theater,
 #   media_player.lounge_party_time
-# Presence (Phase 6, optional now): publish person.jack either as a catalog item
-# or as a top-level presence map. sc-core reads both; without it, presence is
-# "unknown" and proactive speech is gated by hours and the daily cap only.
-# Example catalog payload addition:
+# Presence (Phase 4, minimal): publish person.jack either as a catalog item or as
+# a top-level presence map. sc-core reads both. This is what gates proactive
+# heartbeat speech (nobody home = notification only, never speech to an empty
+# house) and what the heartbeat checklist reads as "Home now". Without it,
+# presence is "unknown" — not nobody — and speech is gated by hours/cap only,
+# so publish it before enabling trusted heartbeat actions. Use the same entity
+# behind the dashboard's "Jack is home" chip (verify live which entity that is;
+# debounce flapping in HA, e.g. a template with a delay, rather than in sc-core).
+# Example catalog payload addition (add household members the same way):
 #   "presence": {"jack": "{{ states('person.jack') }}"}
+# states() is "home" / "not_home" (or a zone name); sc-core treats only "home"
+# as home. If person.jack reports a zone name at home, map it here:
+#   "presence": {"jack": "{{ 'home' if states('person.jack') in ['home', 'Home'] else 'not_home' }}"}
+#
+# Fact sensors for the heartbeat checklist (Phase 4): publish bins and fire
+# danger as catalog items whose STATE reads as the fact, e.g.
+#   {"id": "sensor.keep_bins", "name": "KEEP: Bins", "state": "Red bin goes out tonight"}
+#   {"id": "sensor.keep_fire", "name": "KEEP: Fire danger",
+#    "state": "Tomorrow: High, total fire ban"}
+# However Jack already works these out (calendar, waste/fire integrations,
+# templates), the published state is what Cortana may mention, verbatim-ish.
+# No entity, or an unknown/unavailable state, and the heartbeat says nothing
+# about bins/fire — she never invents a bin night or a fire rating. These are
+# read-only facts: the "run her commands" automation must keep refusing
+# commands aimed at them (they are not in its action allowlist).
+# Verify live: which entities already know bin night and tomorrow's fire
+# danger/total fire ban (the Today view shows both, so something does).
 
 # ── 2. "Run her commands" automation ─────────────────────────────────────────
 # Add this branch alongside the existing entity/action re-checks. It must answer
@@ -44,4 +66,20 @@
 # Notices must reach HA. Add to the topic list in runbook section 15:
 #   topic sc/cortana/notice out 1     # her notices (heartbeat, timers, research)
 # The speak command itself needs no new topic: it rides sc/home/cmd and
-# sc/home/result like every other house command.
+# sc/home/result like every other house command. Trusted heartbeat actions ride
+# sc/home/cmd too, as the ordinary catalog commands they are (media_player.
+# media_pause, light.turn_off) — KEEP's re-check is unchanged and remains the
+# second allowlist gate; no new branch is needed for them.
+#
+# ── 4. Notice routing (Phase 4) ──────────────────────────────────────────────
+# Notices carry {text, ts, by, kind, owner, priority, room, speak, target,
+# speak_via, volume}. Kinds: heartbeat (a spoken-or-notified check-in),
+# heartbeat_action (a trusted action she ran; speak is always false — actions
+# are quiet, the notification is the record), download_ready/download_failed,
+# timer, research. automation.cortana_notice.yaml already routes on speak/room/
+# priority with quiet-hours and person.jack presence re-checked in HA; no change
+# is needed for Phase 4 beyond confirming that automation is the live one.
+# Optional: title the persistent notification by kind/owner, e.g.
+#   title: "Cortana{{ ' (' + trigger.payload_json.kind + ')' if trigger.payload_json.kind is defined }}"
+# Do not speak heartbeat_action notices in HA even if an old payload says
+# speak: true — sc-core sets it false on purpose.
