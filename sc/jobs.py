@@ -25,6 +25,7 @@ from sc.harness import found_block
 from sc.llm import LLMError
 from sc.memory import Session
 from sc.memory_gate import accept, derived_origin
+from sc.selfmodel import log_action
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.jobs")
@@ -136,6 +137,22 @@ class Jobs:
         return None if row is None else int(row[0])
 
     # ── running ───────────────────────────────────────────────────────────
+    def _record(self, job, result: str) -> None:
+        """One actions row per job outcome (actor ``job``, Phase 7), and the
+        research promise loop closed when the job reaches a terminal state.
+        A retry is recorded as the failure it was; the loop stays open."""
+        origin = getattr(job, "origin", "unknown")
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        intent = str(payload.get("task") or payload.get("ask") or
+                     payload.get("session") or job.kind)
+        log_action(self.work, actor="job", person=job.owner or "", intent=intent,
+                   task=job.kind, result=result, origin=origin, settings=self.settings)
+        if not result.startswith(("put back", "failed:")):
+            try:
+                self.work.close_open_loop(ref=f"job:{job.id}")
+            except Exception:
+                logger.exception("open loop close failed")
+
     async def run_once(self) -> str:
         if not self._idle():
             return "busy"
@@ -161,15 +178,21 @@ class Jobs:
             else:
                 result = f"unknown job kind {job.kind}"
                 await asyncio.to_thread(self.work.finish_job, job.id, result, failed=True)
+                self._record(job, result)
                 return result
         except (TurnPreempted, TurnRejected) as exc:
             await asyncio.to_thread(self.work.finish_job, job.id, retry=True)
-            return f"put back: {type(exc).__name__}"
+            result = f"put back: {type(exc).__name__}"
+            self._record(job, result)
+            return result
         except (LLMError, ValueError, TypeError, KeyError) as exc:
             logger.info("job %s %s failed: %s", job.id, job.kind, exc)
             await asyncio.to_thread(self.work.finish_job, job.id, retry=True)
-            return f"failed: {exc}"
+            result = f"failed: {exc}"
+            self._record(job, result)
+            return result
         await asyncio.to_thread(self.work.finish_job, job.id, result)
+        self._record(job, result)
         logger.info("job %s %s: %s", job.id, job.kind, result[:120])
         return result
 
@@ -283,6 +306,8 @@ class Clock:
             if self.bus is not None:
                 self.bus.publish(NOTICE_TOPIC, json.dumps({"text": text, "ts": now, "by": "cortana", "kind": "timer",
                                                            "owner": t.owner, "timer": t.id}), retain=False)
+            log_action(self.work, actor="clock", person=t.owner, intent=t.label,
+                       task="timer", result=text, now=now)
             logger.info("timer %s rang: %s", t.id, text)
             said.append(text)
         return said

@@ -22,6 +22,7 @@ from sc.persona import Capabilities, build_messages, history_from_log, load_pers
 from sc.requests import RequestService
 from sc.requests import parse as parse_request
 from sc.requests import parse_status as parse_request_status
+from sc.selfmodel import earlier_today_block, log_action, parse_follow_up, wants_working_on, working_on_note
 from sc.speak import SCRIPT as SPEAK_SCRIPT
 from sc.speak import Speaker
 from sc.speak import parse as parse_speak
@@ -168,9 +169,13 @@ class Brain:
         if accept(req.origin):
             try:
                 task_outcome = await self.tasks.handle_pending_turn(
-                    text, self._task_context(speaker, req.kind, now=now))
+                    text, self._task_context(speaker, req.kind, now=now,
+                                             origin=req.origin, intent=text))
             except Exception:  # a task bug must never cost the reply
                 logger.exception("task pending-action resolution failed")
+                self._log_rule(speaker, text, "Pending confirmation resolution failed; "
+                                              "nothing was done.", origin=req.origin,
+                               task="pending")
                 task_outcome = None
             if task_outcome is not None:
                 pending_note = task_outcome.note
@@ -180,6 +185,10 @@ class Brain:
                     outcome = await self.requests.handle_turn(text, speaker, now=now)
                 except Exception:  # a request bug must never cost the reply
                     logger.exception("pending-action resolution failed")
+                    self._log_rule(speaker, text, "Pending download confirmation "
+                                                  "resolution failed; nothing was "
+                                                  "downloaded.", origin=req.origin,
+                                   task="request_media")
                     outcome = None
                 if outcome is not None:
                     pending_note = outcome.note
@@ -192,15 +201,21 @@ class Brain:
         if play_query and self.media is None:
             note = (f"You already have {play_query} in Jellyfin, but media playback isn't "
                     "set up for me, so I can't put it on the TV.")
+            self._log_rule(speaker, f"play {play_query}", note, origin=req.origin,
+                           task="jellyfin")
         elif play_query:
             wait = self.settings.home_wait_voice_s if req.kind == "voice" else self.settings.home_wait_chat_s
             note = await self._media(media.ToolCall("jellyfin", play_query,
                                                     "media_player.mami_minutes_tv",
-                                                    f"play {play_query} from Jellyfin"), speaker, wait)
+                                                    f"play {play_query} from Jellyfin"), speaker, wait,
+                                     intent=f"play {play_query}")
         just_now = None
         if note and note.startswith(("From your actions log", "Your actions log")):
             just_now = ("## Why you did that\n" + note + "\nAnswer their question from that record, "
                         "plainly and briefly. Don't quote this note.")
+        elif note and note.startswith("From your open loops"):
+            just_now = ("## What you are working on\n" + note + "\nAnswer their question from "
+                        "that record, plainly and briefly. Don't quote this note.")
         elif note and note.startswith("From presence:"):
             just_now = ("## Who is home\n" + note + "\nAnswer their question from that, plainly. "
                         "Don't add anyone, don't guess beyond it, and don't quote this note.")
@@ -230,6 +245,15 @@ class Brain:
                     talk = "## Earlier in this talk (summary)\n" + got[1]
             except Exception:
                 logger.exception("talk summary failed")
+        # Earlier today (Phase 7): compact actions block, owner-alone turns
+        # only — the owner sees every action, so anyone else in the talk
+        # means no block at all. Trimmed first under prompt pressure.
+        earlier = None
+        owner = (getattr(self.settings, "heartbeat_owner", "") or
+                 self.settings.mind_owner).lower()
+        if accept(req.origin) and participants == (owner,):
+            earlier = earlier_today_block(self.work, owner=owner,
+                                          tz=ZoneInfo(self.settings.timezone), now=now)
         mind_blocks: list[str] = []
         if self.mind is not None:
             try:
@@ -253,7 +277,8 @@ class Brain:
             tools = tuple(t.name for t in self.harness.tool_names(session, speaker, req.kind))
         max_tokens = self.settings.voice_max_tokens if req.kind == "voice" else self.settings.chat_max_tokens
         fitted = fit(fixed_chars=len(self.persona) + 900 + len(user_line), history=history,
-                     context=[house, seen, talk, *mind_blocks, just_now, found, unknown], memories=memories,
+                     context=[house, seen, talk, earlier, *mind_blocks, just_now, found, unknown],
+                     memories=memories,
                      budget_tokens=self.settings.llm_ctx - max_tokens - MARGIN)
         if any(fitted.dropped.values()):
             logger.info("prompt trimmed to fit %d tokens: %s", self.settings.llm_ctx, fitted.dropped)
@@ -350,12 +375,23 @@ class Brain:
 
     def _task_context(self, speaker: str, kind: str, *, now: float | None = None,
                       source: str = "dictated", volume: float | None = None,
-                      media_request=None) -> TaskContext:
+                      media_request=None, origin: str = "owner",
+                      intent: str = "") -> TaskContext:
         wait = self.settings.home_wait_voice_s if kind == "voice" else self.settings.home_wait_chat_s
         return TaskContext(person=speaker, settings=self.settings, home=self.home,
                            speaker=self.speaker, requests=self.requests, work=self.work,
                            wait=wait, now=self.clock() if now is None else now,
-                           source=source, volume=volume, media_request=media_request)
+                           source=source, volume=volume, media_request=media_request,
+                           origin=origin, intent=intent)
+
+    def _log_rule(self, speaker: str, intent: str, result: str, *, origin: str,
+                  task: str = "", entity: str = "") -> None:
+        """One actions row for a rules-path command outcome the task registry
+        did not already log (actor ``rule``, Phase 7): house/media commands,
+        misses, refusals and parser failures included."""
+        log_action(self.work, actor="rule", person=speaker, intent=intent, task=task,
+                   entity=entity, result=result, now=self.clock(), origin=origin,
+                   settings=self.settings)
 
     async def _house_command(self, text: str, speaker: str, kind: str, *, origin: str = "owner",
                              participants: tuple[str, ...] = ()) -> str | None:
@@ -401,6 +437,32 @@ class Brain:
                     stale_s=self.settings.presence_stale_s)
         except Exception:  # presence must never cost the reply
             logger.exception("who's-home answer failed")
+        # "What are you working on?" — from the open loops, privacy-scoped.
+        try:
+            if accept(origin) and wants_working_on(text):
+                owner = (getattr(self.settings, "heartbeat_owner", "") or
+                         self.settings.mind_owner).lower()
+                note = working_on_note(self.work, speaker.lower(), owner=owner,
+                                       tz=ZoneInfo(self.settings.timezone),
+                                       now=self.clock())
+                if note is not None:
+                    return note
+        except Exception:
+            logger.exception("working-on answer failed")
+        # Explicit untimed promise: "remind me about the bins" / "follow up
+        # on the quote" becomes an open loop due tomorrow (timed reminders
+        # fall through to the timer tool, which actually rings).
+        follow_up = parse_follow_up(text) if accept(origin) else None
+        if follow_up is not None and self.work is not None:
+            try:
+                self.work.add_open_loop("promise", speaker, follow_up,
+                                        due=self.clock() + 86400, now=self.clock())
+                note = (f"Noted: I'll follow up on {follow_up} tomorrow, and it's on "
+                        "my open-loops list until then.")
+                self._log_rule(speaker, text, note, origin=origin, task="follow_up")
+                return note
+            except Exception:
+                logger.exception("follow-up promise failed")
         try:
             request = parse_speak(text, self.speaker.default_room)
         except Exception:  # a parser bug must never cost the reply
@@ -409,7 +471,8 @@ class Brain:
         if request is not None:
             outcome = await self.tasks.run(
                 "speak", {"room": request.room, "message": request.message},
-                self._task_context(speaker, kind, volume=request.volume))
+                self._task_context(speaker, kind, volume=request.volume,
+                                   origin=origin, intent=text))
             return outcome.note
         try:
             download = parse_request(text)
@@ -420,7 +483,7 @@ class Brain:
         if download is not None or status_ask is not None:
             if not accept(origin):
                 return ("Test and unrecognised-origin turns can't start or check downloads, "
-                        "so nothing was downloaded.")
+                        "so nothing was downloaded.")  # no row: test turns write nothing
             try:
                 if download is not None:
                     outcome = await self.tasks.run(
@@ -428,12 +491,16 @@ class Brain:
                         {"title": download.title, "kind": download.kind,
                          "year": download.year or 0, "season": download.season or 0,
                          "room": download.room},
-                        self._task_context(speaker, kind, media_request=download))
+                        self._task_context(speaker, kind, media_request=download,
+                                           origin=origin, intent=text))
                     return outcome.note
                 return self.requests.status(speaker, now=self.clock()).note
             except Exception:  # a request bug must never cost the reply
                 logger.exception("download request failed")
-                return "Something went wrong checking that download, so nothing was downloaded."
+                note = ("Something went wrong checking that download, so nothing "
+                        "was downloaded.")
+                self._log_rule(speaker, text, note, origin=origin, task="request_media")
+                return note
         try:
             new_task = parse_new_task(text)
         except Exception:  # a parser bug must never cost the reply
@@ -444,12 +511,15 @@ class Brain:
                 return ("Test and unrecognised-origin turns can't run house tasks, "
                         "so nothing was done.")
             try:
-                outcome = await self.tasks.run(new_task[0], new_task[1],
-                                               self._task_context(speaker, kind))
+                outcome = await self.tasks.run(
+                    new_task[0], new_task[1],
+                    self._task_context(speaker, kind, origin=origin, intent=text))
                 return outcome.note
             except Exception:  # a task bug must never cost the reply
                 logger.exception("task %s failed", new_task[0])
-                return "Something went wrong with that task, so nothing was done."
+                note = "Something went wrong with that task, so nothing was done."
+                self._log_rule(speaker, text, note, origin=origin, task=new_task[0])
+                return note
         call = None
         if self.media is not None:
             try:
@@ -457,35 +527,47 @@ class Brain:
             except Exception:  # a parser bug must never cost the reply
                 logger.exception("media parser failed")
         if call is not None:
-            return await self._media(call, speaker, wait)
+            return await self._media(call, speaker, wait, intent=text, origin=origin)
         try:
             found = parse_house(text, self.home.catalog if self.home is not None else None)
         except Exception:  # a parser bug must never cost the reply
             logger.exception("house parser failed")
+            self._log_rule(speaker, text, "House parser failed; nothing was changed.",
+                           origin=origin, task="house")
             return None
         if isinstance(found, Miss):
             if found.note.startswith("That sounded like a house command") and self.agency is not None:
                 decided = await self._decide(text, speaker, wait)
                 if decided:
-                    return decided
-            return f"Nothing was changed. {found.note}"
+                    return decided  # decide logged its own row
+            note = f"Nothing was changed. {found.note}"
+            self._log_rule(speaker, text, note, origin=origin, task="house")
+            return note
         if isinstance(found, Command):
             if found.action == "script.turn_on" and found.entity.startswith("script."):
                 outcome = await self.tasks.run(
                     "house_scene", {"entity": found.entity, "name": found.what},
-                    self._task_context(speaker, kind))
+                    self._task_context(speaker, kind, origin=origin, intent=text))
                 return outcome.note
+            if self.home is None:
+                note = f"Home Assistant isn't connected, so '{found.what}' was NOT done."
+                self._log_rule(speaker, text, note, origin=origin, task=found.action,
+                               entity=found.entity)
+                return note
             note = await self.home.run(found, speaker, wait)
+            self._log_rule(speaker, text, note, origin=origin, task=found.action,
+                           entity=found.entity)
             if (self.media is not None and self.media.jellyfin is not None and found.entity == "script.keep_play_movie"
                     and found.data.get("action") == "play" and "couldn't find" in note):
                 # Not in the Orin archive: try Jellyfin on ATHENA.
                 return await self._media(media.ToolCall("jellyfin", found.data.get("title", ""),
-                                                        "media_player.mami_minutes_tv"), speaker, wait)
+                                                        "media_player.mami_minutes_tv"), speaker, wait,
+                                         intent=text, origin=origin)
             return note
         if self.media is not None and self.settings.media_router and media.wants_media(text):
             routed = await self._route_media(text)
             if routed is not None:
-                return await self._media(routed, speaker, wait)
+                return await self._media(routed, speaker, wait, intent=text, origin=origin)
         if self.agency is not None and self.agency.wants_decision(text):
             return await self._decide(text, speaker, wait)
         return None
@@ -523,13 +605,18 @@ class Brain:
         logger.info("media router: %r -> %s", text[:80], call)
         return call
 
-    async def _media(self, call: media.ToolCall, speaker: str, wait: float) -> str:
+    async def _media(self, call: media.ToolCall, speaker: str, wait: float, *,
+                     intent: str = "", origin: str = "owner") -> str:
         if call.tool == "request":
             # The model router picked a download; the title still goes through the
             # rules parser and the same confirm-first flow as a spoken request.
             download = parse_request(f"download {call.query}")
             if download is None:
-                return f"I couldn't tell what to download from '{call.query}', so nothing was downloaded."
+                note = (f"I couldn't tell what to download from '{call.query}', so "
+                        "nothing was downloaded.")
+                self._log_rule(speaker, intent or call.query, note, origin=origin,
+                               task="request_media")
+                return note
             if call.target:
                 from sc.speak import room_for
 
@@ -539,17 +626,27 @@ class Brain:
                 {"title": download.title, "kind": download.kind,
                  "year": download.year or 0, "season": download.season or 0,
                  "room": download.room},
-                self._task_context(speaker, "chat", media_request=download))
-            return outcome.note
+                self._task_context(speaker, "chat", media_request=download,
+                                   origin=origin, intent=intent))
+            return outcome.note  # registry logged it (actor task)
         if call.tool == "movie":
             cmd = Command("script.keep_play_movie", "script.keep_play_movie", call.what,
                           {"title": call.query, "action": "play", **({"where": call.target} if call.target else {})})
-            return await self._house_command_run(cmd, speaker, wait)
+            note = await self._house_command_run(cmd, speaker, wait)
+            self._log_rule(speaker, intent or call.what, note, origin=origin,
+                           task="movie", entity=cmd.entity)
+            return note
         resolved = await self.media.resolve(call)
         if isinstance(resolved, str):
+            self._log_rule(speaker, intent or call.what, resolved, origin=origin,
+                           task=call.tool, entity=call.target or "")
             return resolved
         cmd = Command(media.SCRIPT, media.SCRIPT, resolved.what, resolved.command_data())
-        return await self._house_command_run(cmd, speaker, max(wait, 9.0))  # the script waits up to 8 s
+        # the script waits up to 8 s
+        note = await self._house_command_run(cmd, speaker, max(wait, 9.0))
+        self._log_rule(speaker, intent or call.what, note, origin=origin,
+                       task=call.tool, entity=call.target or "")
+        return note
 
     async def _house_command_run(self, cmd: Command, speaker: str, wait: float) -> str:
         if self.home is None:

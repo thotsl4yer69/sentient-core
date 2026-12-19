@@ -1,6 +1,7 @@
 """What the harness keeps between turns: notes, timers, skills, background jobs, talk summaries,
-pending confirmations, download watches (sc/requests.py), the actions log and the
-heartbeat's persisted state (sc/agency.py, Phase 4; full action writers are Phase 7).
+pending confirmations, download watches (sc/requests.py), the actions log, the
+open-loops store and the heartbeat's persisted state (sc/agency.py, Phase 4;
+Phase 7 writers are on every path — see sc/selfmodel.py for the actor list).
 
 Shares MemoryStore's connection and lock, like sc/learn.py. Every table is CREATE ... IF NOT EXISTS
 and the schema version is unchanged, so an older build opens the same database (a code rollback
@@ -126,7 +127,7 @@ CREATE TABLE IF NOT EXISTS talk_summaries (
 CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY,
     ts REAL NOT NULL,
-    actor TEXT NOT NULL,            -- heartbeat | decide | rule | tool | job (Phase 7 fills the rest)
+    actor TEXT NOT NULL,            -- rule|decide|heartbeat|tool|task|job|watcher|clock (sc/selfmodel.py)
     person TEXT NOT NULL DEFAULT '',-- who it was for / who asked; heartbeat rows belong to the owner
     intent TEXT NOT NULL DEFAULT '',-- what prompted it, in plain words
     task TEXT NOT NULL DEFAULT '',  -- tool/task id, e.g. pause:media_player.mami_minutes_tv, or say
@@ -137,6 +138,19 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS actions_ts ON actions(ts);
 CREATE INDEX IF NOT EXISTS actions_person ON actions(person, ts);
+CREATE TABLE IF NOT EXISTS open_loops_store (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,             -- download | promise | follow_up
+    person TEXT NOT NULL DEFAULT '',-- whose loop it is; visible to them and the owner
+    text TEXT NOT NULL,             -- plain words, for prompts and answers
+    due REAL,                       -- when it comes due, if it has a time
+    state TEXT NOT NULL DEFAULT 'open',  -- open | done | dropped
+    ref TEXT NOT NULL DEFAULT '',   -- watch:<id> | job:<id> | timer:<id>, for closing
+    created REAL NOT NULL,
+    updated REAL NOT NULL,
+    closed REAL
+);
+CREATE INDEX IF NOT EXISTS open_loops_open ON open_loops_store(state, due);
 CREATE TABLE IF NOT EXISTS heartbeat_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     day TEXT NOT NULL DEFAULT '',   -- local YYYY-MM-DD the count/said/acted belong to
@@ -241,6 +255,18 @@ class ActionRecord:
     entity: str
     result: str
     why: str
+
+
+@dataclass(frozen=True)
+class OpenLoop:
+    id: int
+    kind: str
+    person: str
+    text: str
+    due: float | None
+    state: str
+    ref: str
+    created: float
 
 
 @dataclass(frozen=True)
@@ -564,11 +590,20 @@ class WorkStore:
     def add_watch(self, *, owner: str, kind: str, arr_id: int, title: str, year: int | None,
                   season: int | None, room: str, now: float, deadline: float,
                   next_check: float) -> int:
+        label = f"{title} ({year})" if year else title
         with self.store._tx() as db:
-            return int(db.execute(
+            watch_id = int(db.execute(
                 "INSERT INTO request_watches(owner, kind, arr_id, title, year, season, room, "
                 "created, deadline, next_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (owner, kind, arr_id, title, year, season, room, now, deadline, next_check)).lastrowid)
+            # The watch is also an open loop (Phase 7): a promise to announce
+            # it, closed by claim_watch_notice when the terminal notice goes.
+            db.execute(
+                "INSERT INTO open_loops_store(kind, person, text, due, ref, created, updated) "
+                "VALUES ('download', ?, ?, ?, ?, ?, ?)",
+                (owner.lower(), f"Download {label} and announce it in the {room}",
+                 deadline, f"watch:{watch_id}", now, now))
+            return watch_id
 
     def due_watches(self, *, now: float) -> list[Watch]:
         with self.store._lock:
@@ -609,16 +644,21 @@ class WorkStore:
             cur = db.execute("UPDATE request_watches SET state=?, result=?, notified=?, last_check=? "
                              "WHERE id=? AND notified IS NULL",
                              (state, result[:600], now, now, watch_id))
+            if cur.rowcount:  # the promise is kept (or honestly failed): close the loop
+                db.execute("UPDATE open_loops_store SET state='done', closed=?, updated=? "
+                           "WHERE ref=? AND state='open'", (now, now, f"watch:{watch_id}"))
             return bool(cur.rowcount)
 
 
-    # ── actions log (Phase 4 minimal writers: heartbeat + decide; Phase 7 the rest) ──
+    # ── actions log (writers on every path: sc/selfmodel.py) ──────────────
     def log_action(self, *, actor: str, person: str = "", intent: str = "", task: str = "",
                    entity: str = "", result: str = "", why: str = "",
-                   notice_id: str | None = None, now: float | None = None) -> int:
+                   notice_id: str | None = None, now: float | None = None,
+                   retention_days: float = 90.0) -> int:
         """Record one thing she did (or refused), so "why did you do that?" has an
-        answer grounded in a record, not the model's memory of itself. Kept 90 days
-        (capability plan section 7.10); pruning rides along with each insert."""
+        answer grounded in a record, not the model's memory of itself. Kept
+        ``retention_days`` (default 90, config ``actions_retention_days``);
+        pruning rides along with each insert."""
         now = time.time() if now is None else now
         clean = lambda text, cap: " ".join(str(text).split())[:cap]
         with self.store._tx() as db:
@@ -628,7 +668,7 @@ class WorkStore:
                 (now, clean(actor, 40), clean(person, 60).lower(), clean(intent, 300),
                  clean(task, 160), clean(entity, 160), clean(result, 600), clean(why, 200),
                  notice_id)).lastrowid
-            db.execute("DELETE FROM actions WHERE ts<?", (now - 90 * 86400,))
+            db.execute("DELETE FROM actions WHERE ts<?", (now - max(1.0, retention_days) * 86400,))
             return int(aid)
 
     def recent_actions(self, *, person: str, owner: str = "", limit: int = 8,
@@ -674,12 +714,59 @@ class WorkStore:
                 (day, int(count), json.dumps(list(said)[-12:]), json.dumps(list(acted)[-12:]),
                  float(last_ts)))
 
+    # ── open-loops store: promises and follow-ups (Phase 7) ──────────────
+    def add_open_loop(self, kind: str, person: str, text: str, *, due: float | None = None,
+                      ref: str = "", now: float | None = None) -> int:
+        """Record a promise: a download to announce (written by add_watch), an
+        explicit "remind me about / follow up on" (sc/brain.py), research to
+        report back (the later tool). ``ref`` (watch:/job:/timer:<id>) is how
+        the finisher closes it."""
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            return int(db.execute(
+                "INSERT INTO open_loops_store(kind, person, text, due, ref, created, updated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (kind[:40], person.lower(), " ".join(str(text).split())[:300], due,
+                 ref[:80], now, now)).lastrowid)
+
+    def close_open_loop(self, *, ref: str = "", loop_id: int | None = None,
+                        state: str = "done", now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.store._tx() as db:
+            if loop_id is not None:
+                cur = db.execute("UPDATE open_loops_store SET state=?, closed=?, updated=? "
+                                 "WHERE id=? AND state='open'", (state, now, now, loop_id))
+            elif ref:
+                cur = db.execute("UPDATE open_loops_store SET state=?, closed=?, updated=? "
+                                 "WHERE ref=? AND state='open'", (state, now, now, ref))
+            else:
+                return False
+            return bool(cur.rowcount)
+
+    def open_loop_rows(self, *, person: str = "", owner: str = "",
+                       limit: int = 20) -> list[OpenLoop]:
+        """Open loops, soonest due first (undated last). Privacy: the owner
+        sees all; anyone else only their own — pass both to scope it."""
+        where, args = ["state='open'"], []
+        if person and person.lower() != owner.lower():
+            where.append("person=?")
+            args.append(person.lower())
+        with self.store._lock:
+            rows = self.store._db.execute(
+                "SELECT id, kind, person, text, due, state, ref, created FROM open_loops_store "
+                f"WHERE {' AND '.join(where)} ORDER BY due IS NULL, due, created LIMIT ?",
+                (*args, max(1, limit))).fetchall()
+        return [OpenLoop(*r) for r in rows]
+
     # ── open loops for the heartbeat prompt ───────────────────────────────
     def open_loops(self, *, now: float) -> dict[str, list[dict]]:
-        """What is still in flight, in plain dicts for sc/agency.py to render:
-        timers due within a day (or overdue), downloads running or finished in the
-        last day, research queued or finished in the last day. No memories/facts:
-        the heartbeat speaks to whoever is in the room."""
+        """What is still in flight, in plain dicts for sc/agency.py and
+        sc/selfmodel.py to render: timers due within a day (or overdue),
+        downloads running or finished in the last day, research queued or
+        finished in the last day, live pending confirmations, and open
+        promises/follow-ups due within a day (or undated). Callers apply the
+        privacy filter for conversation; the heartbeat prompt carries owner
+        names only, as before, and no memories/facts."""
         with self.store._lock:
             db = self.store._db
             timers = db.execute(
@@ -692,6 +779,14 @@ class WorkStore:
                 "SELECT owner, kind, title, year, state, result, notified, room FROM request_watches "
                 "WHERE notified IS NOT NULL AND notified>=? ORDER BY notified DESC LIMIT 3",
                 (now - 86400,)).fetchall()
+            confirms = db.execute(
+                "SELECT person, task, prompt, expires FROM pending_actions "
+                "WHERE resolved IS NULL AND expires>? ORDER BY expires LIMIT 5",
+                (now,)).fetchall()
+            promises = db.execute(
+                "SELECT id, kind, person, text, due, ref FROM open_loops_store "
+                "WHERE state='open' AND kind!='download' AND (due IS NULL OR due<=?) "
+                "ORDER BY due IS NULL, due LIMIT 5", (now + 86400,)).fetchall()
             research = db.execute(
                 "SELECT owner, payload, status, result, updated FROM jobs WHERE kind='research' "
                 "AND (status='queued' OR (status='done' AND updated>=?)) "
@@ -704,6 +799,10 @@ class WorkStore:
             + [{"owner": r[0], "kind": r[1], "title": r[2], "year": r[3], "state": r[4],
                 "result": r[5], "finished": r[6], "room": r[7]} for r in finished],
             "research": [],
+            "confirms": [{"person": r[0], "task": r[1], "prompt": r[2], "expires": r[3]}
+                         for r in confirms],
+            "promises": [{"id": r[0], "kind": r[1], "person": r[2], "text": r[3],
+                          "due": r[4], "ref": r[5]} for r in promises],
         }
         for owner, payload, status, result, updated in research:
             try:
@@ -739,4 +838,6 @@ class WorkStore:
                 "download_watches": db.execute(
                     "SELECT COUNT(*) FROM request_watches WHERE notified IS NULL").fetchone()[0],
                 "actions": db.execute("SELECT COUNT(*) FROM actions").fetchone()[0],
+                "open_loops": db.execute(
+                    "SELECT COUNT(*) FROM open_loops_store WHERE state='open'").fetchone()[0],
             }

@@ -145,3 +145,12 @@ memory_min_score = 0.35
 # tasks_enabled = []               # allowlist when non-empty; disabled still wins
 # tasks_who = ["speak:household"]  # per-task who override
 # tasks_confirm_expiry_s = 300
+
+# Self-model loop (README section 28, sc/selfmodel.py). Every command, tool,
+# task, job, download-watch and heartbeat outcome — refusals included — is
+# written to the actions log, so "what have you done today / why did you do
+# that / what are you working on?" answer from the record. The owner sees
+# every action; anyone else only actions that were for them. No off switch:
+# recording is part of acting. Open-loop promises ("remind me about …",
+# downloads to announce, research to report back) need no config either.
+# actions_retention_days = 90   # actions older than this are pruned on insert

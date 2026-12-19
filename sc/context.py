@@ -34,7 +34,10 @@ class Fitted:
 
 
 # Lower number = dropped first. Blocks are recognised by their heading.
-_PRIORITY = [("## Earlier conversations", 1), ("## Facts that may be relevant", 2), ("## Earlier in this talk", 3),
+# The earlier-today actions block (Phase 7) drops before everything else: it is
+# continuity colour for owner-alone turns, never worth the current turn's room.
+_PRIORITY = [("## Earlier today you did", 0), ("## Earlier conversations", 1),
+             ("## Facts that may be relevant", 2), ("## Earlier in this talk", 3),
              ("## Lessons from", 4), ("## What you know about", 4), ("## Your own notes", 5),
              # Senses (Phase 6): the full block, or the one quiet "Senses:" line.
              ("## What your senses", 6), ("Senses:", 6)]
