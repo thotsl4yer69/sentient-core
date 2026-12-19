@@ -154,6 +154,21 @@ class Settings:
     requests_stall_h: float = 6.0                # no progress this long = stalled notice
     requests_room: str = ""                      # ready-announcement room; "" = speak_default_room
     requests_jellyfin_refresh: bool = True       # rescan + verify in Jellyfin before "ready"
+    # Generic task registry (sc/tasks.py, runbook section 25). Every task she can do is a
+    # registry record (tier auto|confirm|never, who owner|household|anyone, executor);
+    # these keys switch tasks off and say who is who. A disabled task is not offered to
+    # the model, not claimed in her capabilities, and refused honestly when asked for.
+    # Unknown task names are a startup error. Roles: the owner may ask for anything,
+    # household members (listed here) may ask for household tasks, anyone else with a
+    # token is "anyone" (guests). tasks_who tightens/loosens one task, e.g.
+    # ["speak:household"]. The speak/requests flags above still gate those two tasks.
+    task_owner: str = ""                         # "" means requests_owner, else mind_owner (jack)
+    task_household: tuple[str, ...] = ()         # e.g. ["amy", "sam"]
+    task_anyone: tuple[str, ...] = ()            # named guests (unlisted speakers are anyone too)
+    tasks_disabled: tuple[str, ...] = ()         # e.g. ["tapline_routine"]
+    tasks_enabled: tuple[str, ...] = ()          # allowlist when non-empty; disabled still wins
+    tasks_who: tuple[str, ...] = ()              # e.g. ["speak:household"]
+    tasks_confirm_expiry_s: float = 300.0        # generic confirm-tier pending action expiry
 
     # Cortana's mind (sc/facts.py, sc/mind.py): consolidated facts with history, a per-person core block,
     # her own notes on working with the owner (revised nightly, every version kept), "forget that ...".
@@ -298,6 +313,8 @@ def _validate(s: Settings) -> None:
                          "speak_max_chars 1 or more")
     if not 0.0 <= s.speak_volume <= 1.0 or not 0.0 < s.speak_volume_cap <= 1.0:
         raise ValueError("speak_volume must be 0-1 and speak_volume_cap above 0 and at most 1")
+    if s.tasks_confirm_expiry_s <= 0:
+        raise ValueError("tasks_confirm_expiry_s must be positive")
     for name in ("requests_max_size_gb", "requests_deadline_h", "requests_poll_s",
                  "requests_confirm_expiry_s", "requests_stall_h"):
         if getattr(s, name) <= 0:

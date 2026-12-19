@@ -22,8 +22,7 @@ from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
 from sc.memory_gate import as_told
-from sc.requests import MediaRequest
-from sc.speak import ROOMS, SCRIPT as SPEAK_SCRIPT, SpeakRequest
+from sc.tasks import Registry, TaskContext, available_tasks
 
 logger = logging.getLogger("sc.tools")
 
@@ -436,7 +435,7 @@ async def t_house_do(args: dict, ctx: ToolContext) -> ToolResult:
     if home is None or home.catalog is None:
         return ToolResult(False, "Home Assistant isn't connected, so nothing was changed.")
     choice = str(args.get("action", ""))
-    tool = next((t for t in build_tools(home.catalog) if t.id == choice), None)
+    tool = next((t for t in build_tools(home.catalog, getattr(ctx.brain, 'settings', None)) if t.id == choice), None)
     if tool is None:
         return ToolResult(False, f"'{choice}' isn't something KEEP lets me do right now.")
     wait = ctx.brain.settings.home_wait_voice_s if ctx.kind == "voice" else ctx.brain.settings.home_wait_chat_s
@@ -445,49 +444,46 @@ async def t_house_do(args: dict, ctx: ToolContext) -> ToolResult:
     return ToolResult(done, note, data={"action": choice})
 
 
-async def t_speak(args: dict, ctx: ToolContext) -> ToolResult:
-    """Speak a message through one house speaker (sc/speak.py). The message is the
-    person's words where the rules caught them; here the model composed it, so it goes
-    through the same guardrails and KEEP allowlist, and failure is reported honestly."""
+def task_registry(ctx: ToolContext) -> Registry:
+    """The brain's task registry (sc/tasks.py), or one built from settings
+    for callers that don't carry it (tests)."""
+    reg = getattr(ctx.brain, "tasks", None)
+    return reg if reg is not None else Registry(getattr(ctx.brain, "settings", None))
+
+
+def task_context(ctx: ToolContext, *, source: str = "tool") -> TaskContext:
     brain = ctx.brain
-    speaker = getattr(brain, "speaker", None)
-    if speaker is None:
-        return ToolResult(False, "Speaking through the house speakers isn't set up, so nothing was said.")
-    message = " ".join(str(args.get("message", "")).split())
-    room = str(args.get("room", "") or speaker.default_room)
-    request = SpeakRequest(room=room, message=message, source="tool")
-    home = getattr(brain, "home", None)
-    catalog = home.catalog if home is not None else None
-    presence = catalog.anyone_home if catalog is not None else None
-    wait = brain.settings.home_wait_voice_s if ctx.kind == "voice" else brain.settings.home_wait_chat_s
-    note = await speaker.speak(home, request, ctx.speaker, wait, now=ctx.now, presence=presence)
-    return ToolResult(note.startswith("Done:"), note,
-                      data={"room": request.room, "target": request.entity,
-                            "speak_via": speaker.speak_via(request.room)})
+    settings = getattr(brain, "settings", None)
+    wait = 4.0
+    if settings is not None:
+        wait = settings.home_wait_voice_s if ctx.kind == "voice" else settings.home_wait_chat_s
+    return TaskContext(person=ctx.speaker, settings=settings,
+                       home=getattr(brain, "home", None),
+                       speaker=getattr(brain, "speaker", None),
+                       requests=getattr(brain, "requests", None),
+                       work=ctx.work if ctx.work is not None else getattr(brain, "work", None),
+                       wait=wait, now=ctx.now, source=source)
+
+
+async def t_task(name: str, args: dict, ctx: ToolContext) -> ToolResult:
+    """Run one registered task (sc/tasks.py) through the uniform path: the
+    registry checks enabled/tier/who/args in code, confirm-tier tasks create
+    their pending action (or, for request_media, its own confirm echo), and
+    the executor's honest note comes back. The model only picked the task."""
+    outcome = await task_registry(ctx).run(name, dict(args), task_context(ctx))
+    return ToolResult(outcome.ok, outcome.note, data=outcome.data)
+
+
+async def t_speak(args: dict, ctx: ToolContext) -> ToolResult:
+    """Speak a message through one house speaker (the speak task). Kept as a
+    named tool function; the work is the registry's."""
+    return await t_task("speak", args, ctx)
 
 
 async def t_request_media(args: dict, ctx: ToolContext) -> ToolResult:
-    """Start a movie/TV download request (sc/requests.py). This never downloads by
-    itself: it checks Jellyfin, looks the title up in Radarr/Sonarr, ranks matches in
-    code and asks Jack to confirm the exact title/year. Only the owner may ask; the
-    confirmation and the watch live in the workspace, not in the model."""
-    requests = getattr(ctx.brain, "requests", None)
-    if requests is None:
-        return ToolResult(False, "Movie/TV requests aren't set up, so nothing was downloaded.")
-    title = " ".join(str(args.get("title", "")).split())[:120]
-    if len(title) < 2:
-        return ToolResult(False, "I need the title to download, so nothing was downloaded.")
-    kind = str(args.get("kind") or "either")
-    if kind not in ("movie", "series", "either"):
-        kind = "either"
-    year = args.get("year") or None
-    season = args.get("season") or None
-    req = MediaRequest(title=title, kind=kind,
-                       year=int(year) if str(year).isdigit() else None,
-                       season=int(season) if str(season).isdigit() else None,
-                       room=str(args.get("room") or ""))
-    outcome = await requests.start(req, ctx.speaker, now=ctx.now)
-    return ToolResult(outcome.ok, outcome.note, data={"title": title, "kind": kind})
+    """Start a movie/TV download request (the request_media task). This never
+    downloads by itself: it confirms the exact title/year with Jack first."""
+    return await t_task("request_media", args, ctx)
 
 
 async def t_timer(args: dict, ctx: ToolContext) -> ToolResult:
@@ -617,6 +613,12 @@ def _obj(props: dict, required: list[str]) -> dict:
 _S = {"type": "string"}
 
 
+def _task_runner(name: str):
+    async def run(args: dict, ctx: ToolContext) -> ToolResult:
+        return await t_task(name, args, ctx)
+    return run
+
+
 def registry(ctx: ToolContext) -> list[Tool]:
     """The tools that work right now (a missing service means its tool isn't offered)."""
     from sc.agency import build_tools
@@ -637,33 +639,22 @@ def registry(ctx: ToolContext) -> list[Tool]:
     if home is not None and home.catalog is not None:
         tools.append(Tool("house_state", "read what is on, off or playing in the house right now",
                           _obj({"what": {"type": "string", "maxLength": 60}}, ["what"]), t_house_state, "house"))
-        actions = [t.id for t in build_tools(home.catalog)]
+        actions = [t.id for t in build_tools(home.catalog, getattr(brain, 'settings', None))]
         if actions:
             tools.append(Tool("house_do", "change one thing in the house (KEEP's allowed actions only)",
                               _obj({"action": {"type": "string", "enum": actions}}, ["action"]), t_house_do, "house"))
-        speaker = getattr(brain, "speaker", None)
-        if (speaker is not None and speaker.enabled
-                and any(i.id == SPEAK_SCRIPT for i in home.catalog.of("script"))):
-            tools.append(Tool("speak", "speak a short message through a house speaker in a named room "
-                                       "(tell the lounge dinner's ready); only when the person asked for "
-                                       "a message to be spoken there, never for a question",
-                              _obj({"room": {"type": "string", "enum": ["", *ROOMS]},
-                                    "message": {"type": "string", "maxLength": 240}},
-                                   ["room", "message"]), t_speak, "house"))
-    requests = getattr(brain, "requests", None)
-    if (requests is not None and requests.configured_any()
-            and ctx.speaker.lower() == requests.owner):
-        tools.append(Tool("request_media",
-                          "request a movie or TV download through Radarr/Sonarr (download/get/grab "
-                          "a title Jack doesn't have yet); it confirms the exact title and year with "
-                          "Jack before anything downloads, and announces when ready; owner only, "
-                          "never for a question about downloading",
-                          _obj({"title": {"type": "string", "maxLength": 120},
-                                "kind": {"type": "string", "enum": ["movie", "series", "either"]},
-                                "year": {"type": "integer"}, "season": {"type": "integer"},
-                                "room": {"type": "string", "enum": ["", *ROOMS]}},
-                               ["title", "kind", "year", "season", "room"]),
-                          t_request_media, "task"))
+    # Task tools come from the registry (sc/tasks.py): name, purpose and arg
+    # schema are the task record's, offered only when the task is registered,
+    # enabled, not never-tier, this person may ask, and its executor is
+    # available right now (KEEP script in the catalog, Radarr configured).
+    reg = task_registry(ctx)
+    available = available_tasks(task_context(ctx))
+    for task in reg.offered(ctx.speaker):
+        if task.name not in available:
+            continue
+        tools.append(Tool(task.name, task.description, task.args,
+                          _task_runner(task.name),
+                          "house" if task.name == "speak" else "task"))
     if ctx.work is not None and getattr(brain, "bus", None) is not None:
         tools.append(Tool("timer", "set, list or cancel a timer or reminder",
                           _obj({"op": {"type": "string", "enum": ["set", "list", "cancel"]},
