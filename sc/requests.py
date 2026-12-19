@@ -1099,7 +1099,12 @@ class RequestService:
             presence = None
             catalog = self.home.catalog if self.home is not None else None
             if catalog is not None:
-                presence = catalog.anyone_home
+                # Stale presence is unknown (Phase 6): unknown allows, so a
+                # dead Home Assistant can't mute ready announcements forever.
+                stale_s = float(getattr(self.settings, "presence_stale_s", 300.0)) \
+                    if getattr(self, "settings", None) is not None else 300.0
+                presence = (getattr(catalog, "anyone_home", None)
+                            if now - float(getattr(catalog, "ts", 0) or 0) <= stale_s else None)
             request, refused = speaker.proactive_decision(text, now=now, presence=presence,
                                                           room=watch.room)
             from sc.speak import SCRIPT as SPEAK_SCRIPT

@@ -36,7 +36,8 @@ class Fitted:
 # Lower number = dropped first. Blocks are recognised by their heading.
 _PRIORITY = [("## Earlier conversations", 1), ("## Facts that may be relevant", 2), ("## Earlier in this talk", 3),
              ("## Lessons from", 4), ("## What you know about", 4), ("## Your own notes", 5),
-             ("## What your senses", 6)]
+             # Senses (Phase 6): the full block, or the one quiet "Senses:" line.
+             ("## What your senses", 6), ("Senses:", 6)]
 _KEEP = ("## The house", "## Just now", "## What you found", "## Nothing saved answers this")
 
 

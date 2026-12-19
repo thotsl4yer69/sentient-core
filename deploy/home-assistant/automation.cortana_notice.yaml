@@ -33,13 +33,21 @@ actions:
         value_template: >-
           {{ trigger.payload_json.priority | default('normal') == 'high'
              or (now().hour >= 8 and now().hour < 22) }}
-      # Presence, second gate: if person.jack exists and says away, don't speak
-      # to an empty house. If the entity doesn't exist yet (presence is Phase 6),
-      # this passes and sc-core's own gating is the only gate.
+      # Presence, second gate (Phase 6): if household person entities exist
+      # and none says home (and at least one is known away), don't speak to
+      # an empty house. Anyone home passes — a notice routed to an occupied
+      # room must not be blocked because Jack specifically is out. No person
+      # entities, or all unknown/unavailable, passes: unknown is not nobody
+      # home, and sc-core's own gating (which also routes by occupancy and
+      # refuses stale presence) is the first gate.
       - condition: template
         value_template: >-
-          {{ states('person.jack') in ['home', 'unknown', 'unavailable']
-             or trigger.payload_json.priority | default('normal') == 'high' }}
+          {% set people = states.person | list %}
+          {% set home = people | selectattr('state', 'eq', 'home') | list | length %}
+          {% set known = people | rejectattr('state', 'in', ['unknown', 'unavailable'])
+             | list | length %}
+          {{ trigger.payload_json.priority | default('normal') == 'high'
+             or home > 0 or known == 0 }}
     then:
       - action: script.keep_cortana_speak
         data:

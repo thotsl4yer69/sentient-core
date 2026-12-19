@@ -917,3 +917,104 @@ is logged; "why did you pause the TV?" is answered from the record; nobody home
 means notification, not speech; restarting sc-core mid-day does not reset the
 4/day cap or repeat a notice. Review a week of notices with Jack — annoyance
 is checklist/config tuning, not code.
+
+## 27. Senses and presence in every turn (`home_control`, `senses`)
+
+She knows who is home and what the house is doing, without spending the
+prompt budget saying nothing happened. Presence and occupancy ride KEEP's
+existing catalog (`sc/home/catalog`); the senses keep their MQTT topics
+(section 15). No new scripts, topics or services.
+
+**Catalog contract** (`sc/home.py`). KEEP's publisher adds, beside `items`/
+`mode`/`modes`:
+
+```json
+{"ts": 1766000000,
+ "presence": {"jack": {"state": "home", "entity": "person.jack", "since": 1765996400},
+              "amy": "not_home"},
+ "occupancy": {"lounge": {"state": "on", "since": 1765999000}, "bedroom": "off"}}
+```
+
+`presence` is `person.jack` (+ household) first — the same entity behind the
+dashboard's "Jack is home" chip, so chip and Cortana read one truth. Values
+may be a bare state string or an object with `state`/`since`/`last_seen`/
+`entity`; `person.*` catalog items count too. Only `home` is home:
+`not_home` and zone names are away ("at Work"), `unknown`/`unavailable` are
+honestly unknown — never quietly read as nobody home. `occupancy` is
+optional and catalog-driven: publish it only for rooms that really have
+occupancy sensors, keyed by the canonical speak rooms (lounge, bedroom,
+bathroom, upstairs, echo pop, home theatre); `binary_sensor` items with
+`device_class: occupancy` count too, motion sensors do not (motion is a
+moment, occupancy is a state). `ts` is required: freshness checks are only
+as honest as that field. The exact publisher fragment is in
+`deploy/home-assistant/keep-integration-snippets.yaml` section 1. Debounce
+flapping in HA (tracker settings / delayed helper); sc-core words a change
+younger than `presence_debounce_s` (120 s) as just-arrived/just-left, but
+cannot un-flap a tracker that toggles every minute.
+
+**Every turn.** One presence line in "Right now" ("Home now: Jack is home;
+Amy is away (last seen home 2 hours ago)."), rendered by one helper shared
+with the heartbeat and the who's-home answer, so unknown/stale/just-changed
+wording is identical everywhere. A catalog older than `presence_stale_s`
+(300 s) is worded last-known with its age, never as now; the house block
+spells out catalog age once it passes 3 minutes, and `/healthz` carries
+`house: {catalog_age_s, anyone_home, occupied_rooms}` (counts/booleans, no
+names). Occupancy, when published, is one line in the house block; when no
+sensors exist it costs no tokens and claims nothing about rooms.
+
+**"Who's home?"** Answered by rules from presence (`is Jack home?`, `is
+anyone home?` too), never guessed from House Mode. Not published = "I don't
+know who's home: Home Assistant doesn't publish presence to me yet — that
+isn't the same as nobody being home." Presence is household data: the
+owner and `task_household` members see it in conversation (all-participants
+rule, like memories); a guest in the talk gets no presence line and a plain
+refusal to who's-home, and the `house_state` tool applies the same gate.
+Notices derived from presence carry a home/away/unknown summary and the
+owner tag, never names or last-seen detail. HA persistent notifications are
+visible to every HA user, so notice text itself must stay household-safe.
+
+**Speech routing.** Her own notices (heartbeat) route to an occupied room
+when fresh occupancy is known — preferred/default room if it's occupied,
+else a shared room before a private one — and to the default room otherwise
+(`room_reason` on the notice says why). A room a person named is never
+rerouted, and occupancy only ever routes *toward* people: a clear reading
+never refuses speech (sensors miss someone sitting still). Known-away still
+blocks proactive speech; unknown still allows (Phase 1 behaviour); stale
+presence is unknown, so a dead Home Assistant can't mute her forever or
+route speech by hour-old occupancy. The HA notice automation's presence
+second gate is household-wide: anyone home passes.
+
+**Senses compaction** (`sc/senses.py`). `describe()` is change-only: one
+quiet line normally ("Senses: camera pi1 sees nothing right now; radio last
+heard …"), the full block only when a camera detection or radio alert
+(door/motion/alarm packet — not weather chatter or passing tyre sensors) is
+recent and hasn't already been described to that audience, or when the turn
+asks about cameras/radio/sensors. A person standing in front of the camera
+costs the full block once, then a compact "still sees" line; the heartbeat
+tracks its own audience so it neither repeats itself nor spends a
+conversation's detail. Smaller prompts are faster first tokens on voice
+turns; compare `prompt=` in the turn log before/after.
+
+**Defaults, reviewed.** `home_control`/`senses`/`media_tools` stay `false`
+in code — flipping a live house is a deliberate `sc.toml` edit, not a
+silent default change — and `sc.toml.example` now documents all three with
+recommended `true` for Jack's house (presence, speak and heartbeat ride the
+catalog; senses are near-free when quiet). Verify the live `/etc/sc/sc.toml`
+values before assuming: the 16 Dec screenshots show house/media working, so
+at least some are already on.
+
+**Setup (Jack, once).** HA side is catalog data only
+(`deploy/home-assistant/` Phase 6): publish the presence map (+ occupancy
+if sensors exist), replace the notice automation, list the household in
+`task_household`. Then `home_control = true`, `senses = true` in
+`/etc/sc/sc.toml` if not already, and restart sc-core.
+
+**Verify live:** which `person.*` entities exist and which one drives "Jack
+is home"; state values and flap rate over a day; whether any occupancy
+sensors exist and their entity ids/rooms; catalog payload carries `ts`,
+`presence` with `since`, `occupancy` if published, republishing at least
+every minute. Acceptance: "who's home?" correct home/away/unknown; announce
+routes to the occupied room; quiet-turn prompt log shows senses near-zero;
+a camera detection appears in context within one turn, in full once, then
+compact; publisher stopped 10 minutes → presence worded last-known,
+heartbeat neither acts nor routes on it.
