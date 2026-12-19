@@ -1,0 +1,6 @@
+# Models orin-models.sh can fetch, pinned by size and sha256 (a file that doesn't match is never kept).
+# Columns: ID  FILE  BYTES  SHA256  URL. The ID's line in models.conf.example (context, label) is what
+# gets added to /etc/sc/models.conf. CI (.github/workflows/sc-models.yml) downloads each one, checks
+# the pin, and loads it in llama-server at the Jetson image's llama.cpp tag with the Orin's flags.
+qwen35-4b              Qwen3.5-4B-Q4_K_M.gguf                                   2740937888  0000000000000000000000000000000000000000000000000000000000000000  https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
+qwen35-4b-uncensored   Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf    2707513696  0000000000000000000000000000000000000000000000000000000000000000  https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/c09cdbcdb1fefad6d335809d445621b5f5ba0c6e/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf

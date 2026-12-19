@@ -1,0 +1,195 @@
+name: sc (v3) candidate models
+# Every model in deploy/v3/models.pins: download it, check its pinned size and sha256, load it in
+# llama-server built at the Jetson image's llama.cpp tag with the Orin's flags, and smoke-test it the
+# way sc-core uses it (tools/model_smoke.py: an answer with thinking off, a tool call, tokens/s).
+# CPU runner, so speeds are not the Orin's. The full eval gate per model runs on a push whose commit
+# message contains [eval-models] (about half an hour each).
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - deploy/v3/models.pins
+      - deploy/v3/models.conf.example
+      - deploy/v3/orin-models.sh
+      - tools/model_smoke.py
+      - .github/workflows/sc-models.yml
+  push:
+    branches-ignore: [main]
+    paths:
+      - deploy/v3/models.pins
+      - deploy/v3/models.conf.example
+      - deploy/v3/orin-models.sh
+      - tools/model_smoke.py
+      - .github/workflows/sc-models.yml
+permissions:
+  contents: read
+concurrency:
+  group: sc-models-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache llama-server
+        uses: actions/cache@v4
+        with:
+          path: ext/llama.cpp
+          key: sc-models-llama-${{ hashFiles('deploy/v3/install.sh') }}-v1
+      - name: Cache the pinned models
+        uses: actions/cache@v4
+        with:
+          path: ext/models
+          key: sc-models-gguf-${{ hashFiles('deploy/v3/models.pins') }}-v1
+      - name: Build llama-server (the Jetson image's tag)
+        run: |
+          set -euo pipefail
+          mkdir -p ext && cd ext
+          PORTABLE="-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"
+          LLAMA_TAG=$(sed -n 's/^IMAGE_DEFAULT=".*llama_cpp:\(b[0-9]*\)-.*/\1/p' ../deploy/v3/install.sh)
+          echo "llama.cpp tag: $LLAMA_TAG"
+          if [ ! -x llama.cpp/build/bin/llama-server ]; then
+            rm -rf llama.cpp
+            git clone -q --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp
+            # shellcheck disable=SC2086
+            cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF \
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF $PORTABLE >/dev/null
+            cmake --build llama.cpp/build --target llama-server -j "$(nproc)" >/dev/null
+          fi
+      - name: Upstream state of each pin (for updating models.pins)
+        run: |
+          set -uo pipefail
+          grep -vE '^[[:space:]]*(#|$)' deploy/v3/models.pins | while read -r id file bytes sha url; do
+            repo=$(sed -E 's#https://huggingface.co/([^/]+/[^/]+)/resolve/.*#\1#' <<<"$url")
+            curl -fsS "https://huggingface.co/api/models/$repo?blobs=true" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin); f = sys.argv[1]
+          s = next((x for x in d.get("siblings", []) if x.get("rfilename") == f), {})
+          lfs = s.get("lfs") or {}
+          print(sys.argv[2], "repo", d.get("id"), "main", d.get("sha"), "size", s.get("size"), "sha256", lfs.get("sha256"))
+          ' "$file" "$id" || echo "$id: could not read $repo from the Hub API"
+          done
+      - name: Download and check the pins
+        run: |
+          set -euo pipefail
+          mkdir -p ext/models
+          bad=0
+          while read -r id file bytes sha url; do
+            f="ext/models/$file"
+            if [ ! -f "$f" ] || [ "$(stat -c %s "$f")" != "$bytes" ]; then
+              curl -fsSL --retry 3 -o "$f.part" "$url" && mv "$f.part" "$f"
+            fi
+            got=$(sha256sum "$f" | cut -d' ' -f1); size=$(stat -c %s "$f")
+            echo "$id $file size $size sha256 $got"
+            head -c 4 "$f" | grep -q GGUF || { echo "::error::$id is not a GGUF file"; bad=1; }
+            [ "$size" = "$bytes" ] || { echo "::error::$id size $size, pinned $bytes"; bad=1; }
+            [ "$got" = "$sha" ] || { echo "::error::$id sha256 $got, pinned $sha"; bad=1; }
+          done < <(grep -vE '^[[:space:]]*(#|$)' deploy/v3/models.pins)
+          exit $bad
+      - name: Load and smoke-test each model (the Orin's llama-server flags)
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          fail=0
+          while read -r id file _rest; do
+            ctx=$(awk -v id="$id" '$1 == id {print $3; exit}' deploy/v3/models.conf.example)
+            [ -n "$ctx" ] || { echo "::error::$id has no line in models.conf.example"; fail=1; continue; }
+            ext/llama.cpp/build/bin/llama-server -m "ext/models/$file" --host 127.0.0.1 --port 18080 \
+              --ctx-size "$ctx" --parallel 1 --n-gpu-layers 999 --jinja --cache-ram 0 \
+              --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -t "$(nproc)" > "reports/$id-llama.log" 2>&1 &
+            pid=$!
+            up=0
+            for _ in $(seq 1 150); do
+              if curl -sf http://127.0.0.1:18080/health | grep -q ok; then up=1; break; fi
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 2
+            done
+            if [ "$up" = 1 ]; then
+              grep -m1 -E "general.architecture|arch *=" "reports/$id-llama.log" || true
+              python3 tools/model_smoke.py --id "$id" --report "reports/$id.json" || { echo "::error::$id failed the smoke test"; fail=1; }
+            else
+              echo "::error::$id did not load"; tail -40 "reports/$id-llama.log"; fail=1
+            fi
+            kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+          done < <(grep -vE '^[[:space:]]*(#|$)' deploy/v3/models.pins)
+          exit $fail
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-smoke
+          path: reports
+          if-no-files-found: ignore
+
+  eval:
+    needs: smoke
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[eval-models]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        id: [qwen35-4b, qwen35-4b-uncensored]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Cache llama-server
+        uses: actions/cache@v4
+        with:
+          path: ext/llama.cpp
+          key: sc-models-llama-${{ hashFiles('deploy/v3/install.sh') }}-v1
+      - name: Cache the pinned models
+        uses: actions/cache@v4
+        with:
+          path: ext/models
+          key: sc-models-gguf-${{ hashFiles('deploy/v3/models.pins') }}-v1
+      - name: Model and llama-server present
+        run: |
+          set -euo pipefail
+          test -x ext/llama.cpp/build/bin/llama-server
+          read -r _ file bytes sha url < <(awk -v id='${{ matrix.id }}' '$1 == id' deploy/v3/models.pins)
+          f="ext/models/$file"
+          [ -f "$f" ] && [ "$(stat -c %s "$f")" = "$bytes" ] || { mkdir -p ext/models; curl -fsSL --retry 3 -o "$f" "$url"; }
+          echo "$sha  $f" | sha256sum -c -
+          echo "MODEL_FILE=$f" >> "$GITHUB_ENV"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m sc.embed --fetch
+      - name: Start llama-server
+        run: |
+          ext/llama.cpp/build/bin/llama-server -m "$MODEL_FILE" --host 127.0.0.1 --port 18080 -c 4096 \
+            --parallel 1 --jinja --cache-ram 0 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+            -t "$(nproc)" > llama.log 2>&1 &
+          for _ in $(seq 1 180); do curl -sf http://127.0.0.1:18080/health | grep -q ok && exit 0; sleep 2; done
+          tail -50 llama.log; exit 1
+      - name: Eval gate (same as sc-eval.yml)
+        env:
+          SC_CONFIG: ${{ runner.temp }}/sc.toml
+        run: |
+          cat > "$SC_CONFIG" <<'EOF'
+          llm_url = "http://127.0.0.1:18080"
+          chat_first_token_s = 240.0
+          chat_total_s = 400.0
+          voice_first_token_s = 240.0
+          voice_total_s = 400.0
+          agent_step_timeout_s = 240.0
+          agent_chat_s = 600.0
+          agent_voice_s = 600.0
+          EOF
+          sed -i 's/^ *//' "$SC_CONFIG"
+          python -m sc.evals --mode new --gate --trials 3 --max-voice-p50 9999 -v --report "eval-${{ matrix.id }}.json"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-${{ matrix.id }}
+          path: |
+            eval-${{ matrix.id }}.json
+            llama.log
+          if-no-files-found: ignore
