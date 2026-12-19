@@ -31,9 +31,13 @@ if cmp -s "$tmp/ts.crt" "$TLS/ts.crt" && cmp -s "$tmp/ts.key" "$TLS/ts.key"; the
   exit 0
 fi
 install -d -m 0755 "$TLS"
-group=sc; getent group sc >/dev/null 2>&1 || group=root
 install -m 0644 "$tmp/ts.crt" "$TLS/ts.crt"
-install -m 0640 -g "$group" "$tmp/ts.key" "$TLS/ts.key"
+# sc-avatar runs as user sc: the key is readable by that group only
+if [[ $EUID -eq 0 ]] && getent group sc >/dev/null 2>&1; then
+  install -m 0640 -g sc "$tmp/ts.key" "$TLS/ts.key"
+else
+  install -m 0600 "$tmp/ts.key" "$TLS/ts.key"
+fi
 echo "certificate for $NAME installed in $TLS"
 if (( RESTART )) && systemctl is-active --quiet sc-avatar.service; then
   systemctl restart sc-avatar.service
