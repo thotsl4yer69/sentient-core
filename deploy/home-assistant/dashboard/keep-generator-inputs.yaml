@@ -1,0 +1,79 @@
+# KEEP dashboard generator INPUTS (Phase 8) — guidance fragments, not a
+# dashboard to paste whole.
+#
+# KEEP's dashboards are generated outside this repo, from inputs Jack
+# owns. These fragments belong in those inputs (the view definitions /
+# section YAML the generator consumes, the same place Tapline's
+# home-assistant/keep/ section feeds generate.py), then regenerate.
+# NEVER paste them into generated build output: the next regeneration
+# silently drops hand edits, and the dashboard drifts from its inputs.
+# VERIFY LIVE: where the KEEP generator inputs actually live, and which
+# input file owns each view below.
+#
+# Naming rule the inputs should encode: household views (Home, Today,
+# Movies) say "Ask Cortana" and never KEEP / ATHENA / Orin / HTTP codes.
+# Operator views (System) may use those names. Entity ids do not change
+# (orin_* / sc_* stay stable); only friendly names and labels change.
+
+# ── Labelled nav ─────────────────────────────────────────────────────────
+# Icon-only nav with two house-like icons is the current confusion.
+# Every view gets a title (the label) as well as an icon; household and
+# operator views are separate tiers, System last. If the generator
+# supports per-user dashboards, System belongs on Jack's dashboard only.
+views:
+  - title: Home
+    path: home
+    icon: mdi:home-heart
+  - title: Today
+    path: today
+    icon: mdi:calendar-today
+  - title: Movies
+    path: movies
+    icon: mdi:movie-open
+  - title: System
+    path: system
+    icon: mdi:cog-outline
+    # House + Orin admin sections live under here, not beside Home.
+
+# ── Home: rooms with something to say, empty rooms collapsed ─────────────
+# A room card renders only when the room has state worth showing
+# (something playing, lights on, a sensor alerting). Rooms with nothing
+# set up collapse into ONE line instead of four "Nothing set up yet"
+# cards. Device counts ("18 devices") are inventory, not state — drop
+# them from household cards; keep them on System if wanted at all.
+#
+# Pattern per room (repeat with each room's real entities — VERIFY LIVE
+# which entity says "this room has something to say"; a media_player or
+# light group per room is the usual signal):
+#
+#   - type: conditional
+#     conditions:
+#       - condition: state
+#         entity: media_player.lounge        # room signal entity
+#         state_not: "off"
+#       - condition: state
+#         entity: media_player.lounge
+#         state_not: unavailable
+#     card:
+#       type: entities
+#       title: Lounge
+#       entities: [media_player.lounge]
+#
+# And the collapsed line (edit the room list to the real empty rooms;
+# delete a room from this line when its card above starts rendering):
+empty_rooms_card:
+  type: markdown
+  content: >-
+    Not set up yet: Kitchen · Ella's Room · Laundry · Marcy's Room
+
+# ── Ask Cortana rename ───────────────────────────────────────────────────
+# In the generator inputs, every household-facing "Ask KEEP" label,
+# button and Assist entry becomes "Ask Cortana" (home-cards.yaml has
+# the button card). Search the inputs for KEEP / ATHENA / Orin and
+# move each hit to the System view or rename it; the acceptance check
+# is that no household screen says KEEP or shows an HTTP code.
+ask_cortana:
+  name: Ask Cortana
+  icon: mdi:account-voice
+  tap_action:
+    action: assist

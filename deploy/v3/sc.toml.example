@@ -49,7 +49,123 @@ memory_min_score = 0.35
 # mind_consolidate_idle_s = 300.0  # a conversation must be this quiet before facts are updated
 # mind_reflect_hour = 3            # nightly revision of her notes (at most 3 lines change)
 # decide = true                    # "it's too dark in here" -> she picks one KEEP action, or nothing
-# heartbeat = true                 # looks at the house every 30 min, 8 AM-10 PM; speaks rarely
-# heartbeat_active_hours = "08:00-22:00"
-# heartbeat_max_per_day = 4
-# heartbeat_actions = []           # entity ids she may act on by herself, e.g. ["media_player.mami_minutes_tv"]
+# heartbeat = true                 # checks the house every 30 min; silence is the normal answer
+# heartbeat_active_hours = "08:00-22:00"   # tick window (see act hours below)
+# heartbeat_say_hours = ""         # "" = speak_active_hours: proactive speech 08:00-22:00,
+#                                  # presence-gated, max 4/day; outside it, notification only
+# heartbeat_act_hours = ""         # "" = heartbeat_active_hours
+# heartbeat_max_per_day = 4        # says + trusted actions together; persists across restarts
+# heartbeat_catalog_max_age_s = 300  # refuse to act on a house catalog older than 5 minutes
+# heartbeat_room = "lounge"        # "" = speak_default_room
+# Trusted heartbeat actions (README section 26): TOOL ids, one exact action each —
+# never a bare entity id (trusting a TV must not also trust turning it off; a bare
+# entity id from an older config is ignored and logged). Only quietening/stopping
+# verbs can be trusted; House Mode, scenes, heating and locks never. Ships EMPTY:
+# she notices but does not act until this is pasted in deliberately. Recommended
+# first list — CHECK every entity id against the live catalog first (the lounge TV
+# and light ids below are the catalog fixture's, verify live), and add one
+# light_off entry per light she may turn off when forgotten:
+# heartbeat_active_hours = "08:00-23:30"   # tick late enough for the late-night pause
+# heartbeat_act_hours = "08:00-23:30"      # acting may run to 23:30; speech still stops 22:00
+# heartbeat_actions = ["pause:media_player.mami_minutes_tv", "light_off:light.lounge_lamp"]
+
+# House, senses and media (README sections 15, 19 and 27). All three are OFF by
+# default in code and stay that way: flipping a live house's behaviour is a
+# deliberate edit here, never a silent default change. The recommended values
+# for Jack's house are true/true/true — the screenshots show house/media
+# working, presence/speak/heartbeat all ride the catalog, and senses now cost
+# one quiet prompt line on ordinary turns (full detail only on a recent
+# detection or when asked, section 27). The MQTT bus to Home Assistant is only
+# created when home_control or senses is on. The MQTT password is never in
+# this file: SC_MQTT_PASSWORD from /etc/sc/mqtt.env.
+# home_control = true              # RECOMMENDED. KEEP's house + presence/occupancy catalog (sc/home.py)
+# senses = true                    # RECOMMENDED. Camera detections and radio, compacted (sc/senses.py)
+# media_tools = true               # RECOMMENDED. Spotify/TV apps through KEEP, Jellyfin, DLNA (sc/media.py)
+# jellyfin_url = "http://192.168.1.168:8096"   # as the TVs reach it; key in jellyfin_key_path
+# jellyfin_key_path = "/etc/sc/jellyfin.key"
+# dlna_renderer = "samsung"
+# media_router = true              # let the model pick a media tool when the rules don't
+# Presence (section 27): KEEP publishes person.jack (+ household) and, only if
+# sensors exist, room occupancy in the catalog (deploy/home-assistant/).
+# Presence is household data: owner + task_household see it in conversation,
+# guests don't. No switch — unpublished presence is honestly unknown.
+# presence_debounce_s = 120        # younger change = "just arrived/left" wording (flap guard)
+# presence_stale_s = 300           # older catalog = last-known wording; speech treats it as unknown
+
+# Speak through any speaker (README section 23, sc/speak.py). Needs home_control and
+# script.keep_cortana_speak in Home Assistant (deploy/home-assistant/); without the
+# script in KEEP's catalog she says it isn't set up and sends nothing.
+# speak = true
+# speak_default_room = "lounge"    # when no room is named (media_player.lounge_party_time)
+# speak_active_hours = "08:00-22:00"   # proactive speech only; quiet hours are outside this
+# speak_proactive_max_per_day = 4  # her own spoken notices; dictated messages don't count
+# speak_max_chars = 240
+# speak_volume = 0.5
+# speak_volume_cap = 0.7
+# speak_volume_caps = ["bedroom:0.4", "bathroom:0.5"]
+# Per speaker: alexa = Alexa announce (Echoes, Alexa's voice), tts = Piper tts.speak,
+# announce = Piper media source with announce:true. Unlisted rooms use alexa.
+# speak_via = ["lounge:tts"]
+
+# Movie/TV requests (README section 24, sc/requests.py). "Download Dune Part Two" ->
+# Jellyfin already-have check -> Radarr/Sonarr lookup -> she echoes title/year/profile
+# and waits for a yes (5 minutes) -> add -> watch -> ready announcement in the room
+# (speak guardrails) or a notice. Only the owner may download; every download is
+# confirmed first; 25 GB hard cap per title; series = latest season, announced on the
+# first episode ready. API keys are files, never in this file: create them in the
+# Radarr/Sonarr UI (Settings -> General -> API Key) and save mode 0600.
+# requests = true
+# requests_owner = "jack"          # "" means mind_owner
+# radarr_url = "http://127.0.0.1:7878"
+# sonarr_url = "http://127.0.0.1:8989"
+# radarr_key_path = "/etc/sc/radarr.key"
+# sonarr_key_path = "/etc/sc/sonarr.key"
+# Pin these once (ids/paths from the Radarr/Sonarr UI); left unset, the first profile
+# and root folder reported are used and logged so they can be pinned here.
+# radarr_quality_profile_id = 4
+# sonarr_quality_profile_id = 4
+# radarr_root_folder = "/movies"
+# sonarr_root_folder = "/tv"
+# requests_max_size_gb = 25
+# requests_deadline_h = 24
+# requests_room = "lounge"         # "" means speak_default_room
+# Ready also means Jellyfin rescanned and can find the title. Turn off only if
+# Radarr's files are known not to be Jellyfin's library (see README section 24).
+# requests_jellyfin_refresh = true
+
+# Generic task registry (README section 25, sc/tasks.py). Every task is a registry
+# record (tier auto|confirm|never, who owner|household|anyone, executor); these keys
+# switch tasks off and say who is who. A disabled task is not offered to the model,
+# not claimed in her capabilities, and refused honestly when asked for. Unknown task
+# names are a startup error. The speak/requests flags above still gate those tasks.
+# task_owner = "jack"              # "" means requests_owner, else mind_owner
+# task_household = ["amy"]         # may ask for household tasks (shopping, bins, Tapline)
+# task_anyone = ["guest"]          # named guests; unlisted speakers are anyone-tier too
+# tasks_disabled = ["tapline_routine"]
+# tasks_enabled = []               # allowlist when non-empty; disabled still wins
+# tasks_who = ["speak:household"]  # per-task who override
+# tasks_confirm_expiry_s = 300
+
+# Multi-model swapping (README section 30, sc/modelswap.py). Chat is resident;
+# vision/decision tasks borrow the Orin by swapping through the model picker
+# and swap back after the idle timeout. vision_cameras ships EMPTY: she can
+# look at no camera until Jack lists one. decision_triage stays off until
+# tools/decision_bench.py shows the small model beating the rules.
+# model_swap = true
+# model_chat_id = "huihui-qwen3-4b"
+# model_roles = ["vision:qwen3-vl-2b", "decision:qwen3-0.6b"]
+# model_picker_url = "http://127.0.0.1:8773"
+# model_swap_idle_s = 120
+# vision_cameras = ["front door:camera.front_door"]
+# vision_snapshot_dir = "/var/lib/sc/snapshots"
+# decision_triage = false
+# decision_threshold = 0.85
+
+# Self-model loop (README section 28, sc/selfmodel.py). Every command, tool,
+# task, job, download-watch and heartbeat outcome — refusals included — is
+# written to the actions log, so "what have you done today / why did you do
+# that / what are you working on?" answer from the record. The owner sees
+# every action; anyone else only actions that were for them. No off switch:
+# recording is part of acting. Open-loop promises ("remind me about …",
+# downloads to announce, research to report back) need no config either.
+# actions_retention_days = 90   # actions older than this are pruned on insert

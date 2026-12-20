@@ -304,6 +304,29 @@ Whisper on the CPU plus `--no-mmap --direct-io -c 3072`, a smaller quant (Q3_K_M
 4B Instruct 2507 model. `sc-llm-room` (sc-llm's ExecStartPre) drops caches before every start and,
 for a model bigger than the free RAM, tries to push idle pages to swap first.
 
+### Newer models and NVIDIA's Jetson tools (`orin-models.sh`, 2026-12-19)
+
+`deploy/v3/models.pins` lists newer models that fit under `SC_LLM_MEMORY` (3300m), pinned by size and
+sha256; CI (`sc-models.yml`) downloads each one, checks the pin, loads it in llama-server at the image's
+llama.cpp tag (b9066) with the Orin's flags and smoke-tests an answer and a tool call:
+`qwen35-4b` (Qwen3.5 4B, unsloth Q4_K_M, 2.7 GB) and `qwen35-4b-uncensored` (HauhauCS's uncensored
+Qwen3.5 4B, Q4_K_M, 2.7 GB). Qwen3.5 keeps a KV cache in only 8 of its 32 layers (the rest are Gated
+DeltaNet), so its context costs a fraction of Qwen3 4B's. Not taken: NVIDIA Nemotron 3.5 Bolt E4B
+(6.2 GB at Q4_K_M) and E2B (4.1 GB), Gemma 4 E4B (3.5 GB at 2-bit), Nanbeige 4.3 3B (needs a newer
+llama.cpp than any r36.4 image). The default is unchanged; `sc-model use` switches as before.
+```sh
+cd /mnt/orin-ai/sentient-core && git pull
+sudo bash deploy/v3/orin-models.sh --dry-run add   # what it would fetch and list
+sudo bash deploy/v3/orin-models.sh add             # fetch to /mnt/orin-ai/models/gguf, hardlink, list
+sudo bash deploy/v3/orin-models.sh bench           # each model on the GPU: answer, tool call, tok/s, RAM;
+                                                   # puts the loaded model back
+sudo bash deploy/v3/orin-models.sh audit           # read-only NVIDIA memory audit, flag advice, headless plan
+sudo bash deploy/v3/orin-models.sh tune            # NVIDIA's --no-mmap advice, kept only if it measurably helps
+sudo bash deploy/v3/orin-models.sh undo            # newest add/tune backup back
+```
+The NVIDIA tools are NVIDIA's own Jetson skills, vendored unchanged in `tools/nvidia-skills`
+(Apache-2.0; see its README). Headless mode (desktop off at boot) is planned by `audit` but never applied.
+
 ## 12. Speech for the avatar (`/v1/audio/speech`)
 
 ATHENA's lip sync follows the audio it plays, so the avatar needs speech from sc-core.
@@ -547,7 +570,7 @@ is talking, any voice or chat turn pre-empts it, and it adds no model, service o
 * **Heartbeat**: every 30 minutes from 8 AM to 10 PM, while idle, she looks at the time, the house
   and the senses plus `personality/heartbeat.md`, and usually says nothing. At most 4 notices a day,
   published on MQTT `sc/cortana/notice` (`{"text": ..., "ts": ...}`). She acts by herself only on
-  entity ids listed in `heartbeat_actions` (empty by default). No private facts go into it.
+  tool ids listed in `heartbeat_actions` (empty by default; section 26). No private facts go into it.
 
 Learning from use (`sc/learn.py`, `learn = true`, since 2026-12-16), the parts of Hermes Agent that
 fit a 4B model with a 4096-token context. No tool calls (small models claim saves they never make):
@@ -649,3 +672,574 @@ Stopping the run itself (`kill` on its pid) rolls everything back once the curre
 killed hard (power cut, `kill -9`, or the first version of this script losing its session) leaves its
 run folder unfinished: the next run refuses to start until `rollback` has undone it, and `rollback`
 always leaves sc-core running.
+
+## 23. Speak through any speaker (`speak`)
+
+"Tell the lounge dinner's ready" works by
+rules first (`sc/speak.py`), like media: say/tell/announce plus a room reusing
+`sc/media.py` SPEAKERS (bathroom, bedroom/downstairs, upstairs, echo pop/my room,
+home theatre, lounge/living room/everywhere/party; no room means
+`speak_default_room`, lounge). Questions never speak ("what did you say in the
+lounge?", "tell me a joke"). The typed `speak` tool (enum of rooms) covers phrasing
+the rules miss; the message is still checked in code and by KEEP.
+
+Speech is rendered in Home Assistant, not on the Orin: sc-core sends one
+`sc/home/cmd` command for `script.keep_cortana_speak` with
+`{target, text, speak_via, volume, room}`, KEEP's automation re-checks it, the
+script branches on `speak_via`, and the result returns on `sc/home/result`. She
+reports what Home Assistant actually said: an unplugged or unavailable speaker is
+"didn't answer", an unconfirmed send is said as unconfirmed, and without the script
+in KEEP's catalog she says speaking isn't set up and sends nothing.
+
+| `speak_via` | How | Voice |
+|---|---|---|
+| `alexa` (default, Echoes) | Alexa Media Player announce (`notify.alexa_media_*`, `type: announce`) | Alexa's — Echoes cannot play arbitrary audio, so Piper cannot reach them |
+| `tts` | HA `tts.speak` with Piper to a player that supports arbitrary audio | Cortana's Piper voice (set HA Piper to en_GB-alba to match the local loop; Assist's cori differs) |
+| `announce` | `media_player.play_media`, Piper TTS media source, `announce: true` | Piper, ducking/pausing and resuming where the player supports it |
+
+Per-speaker strategy is config: `speak_via = ["lounge:tts"]` in `sc.toml`
+(unlisted rooms use `alexa`). Guardrails are in code before anything is sent:
+proactive speech (her own notices) only 08:00–22:00 (`speak_active_hours`), at
+most 4 a day (`speak_proactive_max_per_day`, shared with the heartbeat's budget in
+spirit), and not when presence says nobody is home — presence isn't published yet
+(Phase 6), so unknown presence allows and known-away blocks. A message a person
+dictated speaks when asked, at any hour; timers and genuine alerts
+(`priority: high`) are exempt from the hours and the cap. Volume is capped
+(`speak_volume_cap`, per-room `speak_volume_caps`), messages over
+`speak_max_chars` (240) are refused rather than truncated, and a per-room rate
+limit (`speak_min_interval_s`) stops a looping job chanting at the house. The
+speak daily count and rate limit are RAM-only: a restart resets them. (The
+heartbeat's own cap and don't-repeat list persist in SQLite since section 26,
+and heartbeat speech must pass both caps.)
+
+Notices (`sc/cortana/notice`) now carry `kind`, `room`, `priority`, `speak`,
+`target`, `speak_via` and `volume` alongside `text`/`ts`/`by`. The HA automation
+in `deploy/home-assistant/automation.cortana_notice.yaml` always shows a
+persistent notification and speaks the notice in its room only when `speak` is
+true, re-checking quiet hours and `person.jack` presence there. The bridge must
+carry the topic (`topic sc/cortana/notice out 1`, section 15) or notices never
+reach HA. KEEP's side — the script, the speaker allowlist, the catalog/command
+fragments and the install order — is paste-ready in `deploy/home-assistant/`.
+
+**Verify live (spike, record results here):** per speaker, Alexa announce
+duck/resume with music playing; whether `media_player.lounge_party_time` (a group)
+announces to all members or misbehaves; announce volume at night (the script does
+not set Echo volume); the real `notify.alexa_media_*` entity ids and Piper TTS
+entity; for any `tts`/`announce` room, Piper playback, ducking and the volume cap.
+Acceptance: from voice and Assist, announce to two rooms; music ducks and resumes;
+at 23:00 a proactive notice does not speak; an unplugged speaker is reported as
+not answering.
+
+## 24. Movie/TV requests (`requests`)
+
+"Download Dune Part Two" works by rules first (`sc/requests.py`), like media and
+speak: download/get/grab/request plus a title, optional year ("Heat from 1995"),
+"the new one", a season for TV ("Severance season 2", "the latest season of
+Severance"), and a room for the ready announcement ("...and tell the bathroom
+when it's ready"). Questions never download ("can you download movies?" is a
+question about ability), and only the owner (`requests_owner`, default
+`mind_owner`) may ask. The typed `request_media` tool and the media router's
+`request` tool cover phrasing the rules miss; both land in the same flow.
+
+The flow, all in code: Jellyfin is searched first and an already-owned title is
+offered for playback instead of downloaded again. Otherwise Radarr
+(`radarr_url`, default `http://127.0.0.1:7878`) and/or Sonarr (`sonarr_url`,
+default `http://127.0.0.1:8989`) lookup candidates are ranked in code (exact
+title, the year asked for, popularity) — the model never picks from raw JSON.
+Every download is confirmed first: one clear match is echoed back with title,
+year, quality profile, root folder and the size cap; close matches (same title,
+different years) are offered as a list to pick from by year or number. The
+confirmation is a pending action in SQLite (`pending_actions`): the next
+yes/no/choice from the same person within `requests_confirm_expiry_s` (300 s)
+resolves it, any other turn from that person cancels it, and a late yes after
+expiry is told it expired. Nothing is added without that yes.
+
+On yes, the title is added with the quality profile and root folder pinned in
+`sc.toml` (`radarr_quality_profile_id` / `radarr_root_folder`, Sonarr
+equivalents), `monitored` and search-on-add; series monitor the latest season
+(or the season asked for) and announce on the first episode ready. Left unpinned
+(profile `0`, root `""`), the first profile/root folder Radarr/Sonarr reports is
+used and logged loudly (`journalctl -u sc-core | grep "not pinned"`) so it can
+be pinned — pin them; that log line is the discovery step, not the steady
+state. A hard cap (`requests_max_size_gb`, 25) refuses a title whose known size
+is over it before adding, a free-space check via the Arr diskspace API refuses
+when under 2 GB is free where the root folder lives, and a download that turns
+out over the cap once grabbed is reported plainly. She never deletes media and
+never silently retries with a different quality or title; failures say what
+happened and what Jack can do.
+
+A watch record (`request_watches`) is then polled by a dedicated watcher beside
+the timer Clock — queue plus item/episode state every `requests_poll_s` (45 s,
+backing off per watch), no model calls while waiting, `requests_deadline_h`
+(24) deadline, stall detection (`requests_stall_h`, 6). Watches and pending
+actions survive sc-core restarts. Exactly one terminal notice is sent per watch
+(claimed in SQLite before publishing): ready, failed, stalled, too big, or
+deadline. The notice (`sc/cortana/notice`, `kind: download_ready` /
+`download_failed`, with `owner` and `room`) is spoken in the requested room
+(`requests_room`, default `speak_default_room`) only when the section 23 speak
+guardrails allow (active hours, daily cap, presence, script in KEEP's catalog);
+otherwise it is a persistent notification only. No new Home Assistant YAML is
+needed beyond section 23. Optional later (Phase 8): a dashboard "Downloading"
+sensor fed from Radarr/Jellyfin state; nothing here depends on it.
+
+**Setup (Jack, once):** in Radarr and Sonarr, Settings → General → API Key;
+save each key as the only line of `/etc/sc/radarr.key` and `/etc/sc/sonarr.key`,
+mode `0600`, owned by the user sc-core runs as. Confirm the quality profile ids
+and root folders in each UI and pin them in `sc.toml` (see `sc.toml.example`).
+Until the key files exist she says requests aren't set up and downloads nothing.
+
+**Verify live — the big unknown:** whether Radarr's library, Jellyfin-on-ATHENA's
+library and KEEP's Orin movie archive (`script.keep_play_movie`) are the same
+files. Until that is confirmed, `requests_jellyfin_refresh = true` (default)
+keeps "ready" honest: on `hasFile` she asks Jellyfin to rescan
+(`POST /Library/Refresh`) and verifies the title is findable before announcing
+"say play it"; if Jellyfin still can't see it after 30 minutes she says exactly
+that instead. If the libraries turn out to be separate, either point
+Radarr/Sonarr root folders at the library Jellyfin serves, or set
+`requests_jellyfin_refresh = false` and accept "downloaded" as ready. Also
+verify live: Radarr/Sonarr versions and v3 API shape (lookup/add/queue fields,
+Sonarr `monitor: latestSeason` / explicit-season `seasons[].monitored` with
+`monitor: skip`), free disk space where root folders live, LAN binding of
+Radarr/Sonarr, and that Assist/avatar identity collapse to Jack is acceptable
+before downloads go live — "Jack confirmed it" has to mean Jack (capability
+plan section 7.7). Acceptance: request a real film by voice, confirm, watch it
+appear in Radarr, get the spoken ready announcement, say "play it"; request a
+film already owned and be offered playback; "download Heat" then "the 1995 one"
+adds the 1995 film.
+
+## 25. Generic task registry (`sc/tasks.py`)
+
+Everything she can do as a task is one declarative record in `sc/tasks.py`:
+name, router description, arg schema, tier (`auto` just do it, `confirm`
+echo back and wait for a yes, `never` not offered to the model at all), who
+may ask (`owner` / `household` / `anyone`), executor (KEEP script, catalog
+action, Orin API, or a python handler), monitor spec, completion notice and
+room default. Execution is uniform: rules parse first (the Phase 1/2 parsers
+stay as front-ends), then enabled/tier/who/arg checks in code, then a
+pending-action confirmation when the tier says confirm, then the executor,
+then the honest note the reply is built from. The model router's tool enum
+(`sc/tools.py`), the harness routes (`sc/harness.py`), her capabilities line
+(`sc/persona.py`) and the house description (`sc/home.py`) are all generated
+from the registry: she only claims a task that is registered, enabled, for
+the person asking, and whose executor is actually there (KEEP script in the
+catalog, Radarr/Sonarr configured). KEEP's automation remains the second
+allowlist gate in Home Assistant.
+
+Migrated without behaviour change: `speak` (auto, anyone — tighten with
+`tasks_who = ["speak:household"]` if guests shouldn't), `request_media`
+(confirm, owner; it keeps its own title-echo confirmation and download watch
+inside `sc/requests.py`), and `house_scene` (auto, anyone; catalog scripts
+that aren't tool scripts). Registered as never-tier, with no executor:
+`unlock_door`, `disable_alarm`, `delete_media` — asked for by name she
+refuses in words; the model is never offered them.
+
+First new tasks, proving a capability is now data plus a KEEP script:
+
+| Task | Ask | Tier / who | Executor |
+|---|---|---|---|
+| `shopping_add` | "add milk to the shopping list" | auto / household | `script.keep_shopping_add` `{item, by}` |
+| `bins_reminder` | "remind the house about the bins" | auto / household | python: reads the bins entity from KEEP's catalog, speaks it via section 23 |
+| `tapline_routine` | "run the morning routine on Tapline" | auto / household | `script.keep_tapline_routine` `{routine, by}` |
+
+Tapline is auto, not confirm, deliberately: running a named routine is
+reversible, household-gated, and the KEEP script allowlists routine names in
+HA, where Tapline's main-only rule is enforced (the script asks HA's
+conversation agent; sc-core never talks to Tapline directly). Bins has no
+script: HA publishes a bins entity (e.g. `sensor.keep_bins`) whose state
+reads as the reminder, and she speaks that state. No entity, or an
+unavailable one, and she honestly says Home Assistant doesn't publish the
+bins yet — she never invents which bin or which night. Until a task's KEEP
+script is in the catalog she says it isn't set up and sends nothing, the
+speak pattern. HA-side YAML and the add-a-task pattern are in
+`deploy/home-assistant/` (README, "Adding a task").
+
+Config (`sc.toml`, see `sc.toml.example`): `task_owner` (default
+`requests_owner`, else `mind_owner` — jack), `task_household = ["amy", ...]`
+(household tasks need people listed; unlisted token holders are guests,
+anyone-tier only), `task_anyone` (named guests, for the record),
+`tasks_disabled = ["tapline_routine"]` (not offered, not claimed, refused
+honestly when asked), `tasks_enabled` (allowlist when non-empty; disabled
+still wins), `tasks_who = ["speak:household"]` (per-task who override),
+`tasks_confirm_expiry_s` (300). Unknown task names in config are a startup
+error. The `speak` / `requests` flags still gate those two tasks. A generic
+confirm-tier task reuses the `pending_actions` table from section 24: one
+live confirmation per person, yes/no/other-turn rules and expiry identical,
+and it never touches a download confirmation (or vice versa). `/healthz`
+lists enabled/disabled tasks.
+
+**Setup (Jack, once):** paste the two scripts and merge the catalog/command
+fragments from `deploy/home-assistant/keep-task-snippets.yaml`; publish a
+bins entity; set `task_household` in `sc.toml`; restart sc-core.
+
+**Verify live:** the todo list entity id behind `script.keep_shopping_add`
+(built-in Shopping List is usually `todo.shopping_list`); Tapline's exact
+conversation sentence, agent id, routine allowlist, and that a refused
+routine surfaces as a conversation error the script can fail on; what entity
+already knows bin night, and its state wording. Acceptance: add one new
+task end-to-end by registry entry + KEEP script only; disable a task in
+config and she honestly says she can't do it; a guest asking for a household
+task is refused; "unlock the front door" is refused and nothing is sent.
+
+## 26. Heartbeat initiative with trusted actions (`heartbeat`)
+
+The heartbeat (`sc/agency.py`) is her initiative within limits: every
+`heartbeat_interval_s` (30 min) while idle, one grammar-constrained model call
+chooses nothing, one short spoken-or-notified message, or one trusted action.
+Silence is the normal answer; `personality/heartbeat.md` is the policy Jack
+edits (download-ready, fire-ban tomorrow, bins night, Away-but-playing,
+late-evening TV, forgotten morning lights, camera/radio alerts). What she sees:
+time, the house, who is home (presence, below), fact sensors KEEP publishes
+(bins/fire), senses, her open loops (timers due within a day, downloads running
+or finished in the last day, research queued or finished — from SQLite, no
+memories or facts), and what she already said or did today.
+
+**Hours and cap.** Saying and acting have separate hours. Proactive speech is
+08:00–22:00 (`heartbeat_say_hours`, defaulting to `speak_active_hours`), at most
+4 says + trusted actions a day together (`heartbeat_max_per_day`), and
+presence-gated: nobody home, or outside say hours, means the notice is a
+persistent notification only, never speech. Acting runs inside
+`heartbeat_act_hours` (default `heartbeat_active_hours`, 08:00–22:00); the tick
+window is the union, so extending active + act hours to 23:30 lets a trusted
+late-night pause fire at 22:30 while speech still stops at 22:00. The cap, the
+said-today list and the acted-today list persist in SQLite (`heartbeat_state`),
+so a restart neither resets the cap nor makes her repeat a notice or re-run the
+same trusted action that day. (With `work = false` there is no workspace and
+the state is RAM-only; she logs that loudly once.)
+
+**Trusted actions are tool ids, and ship empty.** `heartbeat_actions` lists
+exact tool ids — `pause:media_player.mami_minutes_tv`,
+`light_off:light.lounge_lamp` — one action each. Trusting a TV entity used to
+allow pause, quieter, resume and turn-off alike; a bare entity id from an
+older config now trusts nothing and is logged with the fix. Only
+quietening/stopping verbs can be trusted (`pause`, `quieter`, `off`,
+`light_off`, `light_dim`); House Mode, scenes, heating and locks are never
+heartbeat actions, whatever is listed, and KEEP's command re-check remains the
+second allowlist gate. Before acting she refuses a catalog older than
+`heartbeat_catalog_max_age_s` (300 s; KEEP republishes every minute) — acting
+on stale state is how a pause lands on a TV someone just turned back on. A
+trusted action is quiet: notification only (`kind: heartbeat_action`,
+`speak: false`), never announced. Notices carry `kind`/`owner`/`priority`/
+`room` (`heartbeat_owner` default `mind_owner`, `heartbeat_room` default
+`speak_default_room`); the HA notice automation routes on them (section 23).
+
+**Why the default is empty.** Acting unprompted on a fresh install — before
+presence is published, before entity ids are checked against the live catalog,
+before a week of notices has shown her judgement is welcome — is consequential
+in a way noticing is not. So the recommended first list (pause the lounge TV
+late-night, turn off forgotten lights in the morning; download-ready and
+fire-ban are spoken notices, not actions) is ready to paste in
+`sc.toml.example`, commented out, with the hours extension it needs. Paste it
+only after checking every entity id against the live catalog: a wrong id is
+inert (the tool is only offered when that entity is in the catalog in the right
+state), but a right id for the wrong room is a surprise at 10:30 PM.
+
+**The actions log, and "why did you do that?"** Every heartbeat say/action/
+refusal and every `decide` choice is written to the `actions` table in the
+workspace (ts, actor, person, intent, task/entity, result, why; kept 90 days).
+"Why did you pause the TV?", "why did you say that?" and "what have you done
+today?" are answered by rules from that record — the owner sees every action,
+anyone else only actions that were for them — never from the model's memory of
+itself. Full action writers (rules, tools, jobs) and the self-model loop are
+Phase 7; this is the minimal writer heartbeat + decide share with it.
+
+**Setup (Jack, once).** HA side is catalog data only (`deploy/home-assistant/`
+Phase 4): publish `person.jack` presence (the "Jack is home" chip's entity)
+and bins/fire fact sensors in KEEP's catalog; confirm the notice automation is
+the live one. Then, when ready, paste the trusted list into `/etc/sc/sc.toml`
+and restart sc-core. No new scripts, topics or HA branches: trusted actions
+ride `sc/home/cmd` as ordinary catalog commands.
+
+**Verify live:** the entity behind "Jack is home" and that `person.jack`
+reports `home`/`not_home` (zone names are mapped in the catalog snippet);
+which entities know bin night and tomorrow's fire danger/total fire ban; the
+lounge TV and light entity ids before pasting the trusted list; catalog
+republish cadence (must be well under the 5-minute freshness limit).
+Acceptance: TV left playing in Away mode is mentioned once, not every 30
+minutes; with the trusted list pasted, the late-evening pause fires quietly and
+is logged; "why did you pause the TV?" is answered from the record; nobody home
+means notification, not speech; restarting sc-core mid-day does not reset the
+4/day cap or repeat a notice. Review a week of notices with Jack — annoyance
+is checklist/config tuning, not code.
+
+## 27. Senses and presence in every turn (`home_control`, `senses`)
+
+She knows who is home and what the house is doing, without spending the
+prompt budget saying nothing happened. Presence and occupancy ride KEEP's
+existing catalog (`sc/home/catalog`); the senses keep their MQTT topics
+(section 15). No new scripts, topics or services.
+
+**Catalog contract** (`sc/home.py`). KEEP's publisher adds, beside `items`/
+`mode`/`modes`:
+
+```json
+{"ts": 1766000000,
+ "presence": {"jack": {"state": "home", "entity": "person.jack", "since": 1765996400},
+              "amy": "not_home"},
+ "occupancy": {"lounge": {"state": "on", "since": 1765999000}, "bedroom": "off"}}
+```
+
+`presence` is `person.jack` (+ household) first — the same entity behind the
+dashboard's "Jack is home" chip, so chip and Cortana read one truth. Values
+may be a bare state string or an object with `state`/`since`/`last_seen`/
+`entity`; `person.*` catalog items count too. Only `home` is home:
+`not_home` and zone names are away ("at Work"), `unknown`/`unavailable` are
+honestly unknown — never quietly read as nobody home. `occupancy` is
+optional and catalog-driven: publish it only for rooms that really have
+occupancy sensors, keyed by the canonical speak rooms (lounge, bedroom,
+bathroom, upstairs, echo pop, home theatre); `binary_sensor` items with
+`device_class: occupancy` count too, motion sensors do not (motion is a
+moment, occupancy is a state). `ts` is required: freshness checks are only
+as honest as that field. The exact publisher fragment is in
+`deploy/home-assistant/keep-integration-snippets.yaml` section 1. Debounce
+flapping in HA (tracker settings / delayed helper); sc-core words a change
+younger than `presence_debounce_s` (120 s) as just-arrived/just-left, but
+cannot un-flap a tracker that toggles every minute.
+
+**Every turn.** One presence line in "Right now" ("Home now: Jack is home;
+Amy is away (last seen home 2 hours ago)."), rendered by one helper shared
+with the heartbeat and the who's-home answer, so unknown/stale/just-changed
+wording is identical everywhere. A catalog older than `presence_stale_s`
+(300 s) is worded last-known with its age, never as now; the house block
+spells out catalog age once it passes 3 minutes, and `/healthz` carries
+`house: {catalog_age_s, anyone_home, occupied_rooms}` (counts/booleans, no
+names). Occupancy, when published, is one line in the house block; when no
+sensors exist it costs no tokens and claims nothing about rooms.
+
+**"Who's home?"** Answered by rules from presence (`is Jack home?`, `is
+anyone home?` too), never guessed from House Mode. Not published = "I don't
+know who's home: Home Assistant doesn't publish presence to me yet — that
+isn't the same as nobody being home." Presence is household data: the
+owner and `task_household` members see it in conversation (all-participants
+rule, like memories); a guest in the talk gets no presence line and a plain
+refusal to who's-home, and the `house_state` tool applies the same gate.
+Notices derived from presence carry a home/away/unknown summary and the
+owner tag, never names or last-seen detail. HA persistent notifications are
+visible to every HA user, so notice text itself must stay household-safe.
+
+**Speech routing.** Her own notices (heartbeat) route to an occupied room
+when fresh occupancy is known — preferred/default room if it's occupied,
+else a shared room before a private one — and to the default room otherwise
+(`room_reason` on the notice says why). A room a person named is never
+rerouted, and occupancy only ever routes *toward* people: a clear reading
+never refuses speech (sensors miss someone sitting still). Known-away still
+blocks proactive speech; unknown still allows (Phase 1 behaviour); stale
+presence is unknown, so a dead Home Assistant can't mute her forever or
+route speech by hour-old occupancy. The HA notice automation's presence
+second gate is household-wide: anyone home passes.
+
+**Senses compaction** (`sc/senses.py`). `describe()` is change-only: one
+quiet line normally ("Senses: camera pi1 sees nothing right now; radio last
+heard …"), the full block only when a camera detection or radio alert
+(door/motion/alarm packet — not weather chatter or passing tyre sensors) is
+recent and hasn't already been described to that audience, or when the turn
+asks about cameras/radio/sensors. A person standing in front of the camera
+costs the full block once, then a compact "still sees" line; the heartbeat
+tracks its own audience so it neither repeats itself nor spends a
+conversation's detail. Smaller prompts are faster first tokens on voice
+turns; compare `prompt=` in the turn log before/after.
+
+**Defaults, reviewed.** `home_control`/`senses`/`media_tools` stay `false`
+in code — flipping a live house is a deliberate `sc.toml` edit, not a
+silent default change — and `sc.toml.example` now documents all three with
+recommended `true` for Jack's house (presence, speak and heartbeat ride the
+catalog; senses are near-free when quiet). Verify the live `/etc/sc/sc.toml`
+values before assuming: the 16 Dec screenshots show house/media working, so
+at least some are already on.
+
+**Setup (Jack, once).** HA side is catalog data only
+(`deploy/home-assistant/` Phase 6): publish the presence map (+ occupancy
+if sensors exist), replace the notice automation, list the household in
+`task_household`. Then `home_control = true`, `senses = true` in
+`/etc/sc/sc.toml` if not already, and restart sc-core.
+
+**Verify live:** which `person.*` entities exist and which one drives "Jack
+is home"; state values and flap rate over a day; whether any occupancy
+sensors exist and their entity ids/rooms; catalog payload carries `ts`,
+`presence` with `since`, `occupancy` if published, republishing at least
+every minute. Acceptance: "who's home?" correct home/away/unknown; announce
+routes to the occupied room; quiet-turn prompt log shows senses near-zero;
+a camera detection appears in context within one turn, in full once, then
+compact; publisher stopped 10 minutes → presence worded last-known,
+heartbeat neither acts nor routes on it.
+
+## 28. Self-model loop: act, record, learn (`actions_retention_days`)
+
+Her actions are part of her continuity now. Every path that does something —
+or refuses to — writes one row to the `actions` table in the same SQLite
+database (`sc/workspace.py`, plumbing in `sc/selfmodel.py`), so "what have
+you done today?", "why did you do that?" and "what are you working on?" are
+answered from the record, never from the model's memory of itself. No HA
+changes, no new scripts, topics or services; the table is additive
+(`CREATE TABLE IF NOT EXISTS`), so an older build opens the same database
+and ignores it. Back up the DB before deploying anyway, as with sections
+24–27.
+
+**Who writes what.** One execution, one row; failures and refusals are rows
+too. `actor` says which path acted:
+
+| actor | path |
+|---|---|
+| `rule` | rules-parser command turns in `sc/brain.py`: house and media commands incl. misses ("nothing was changed"), download confirm resolutions and cancellations, explicit follow-up promises, parser/task failures |
+| `decide` / `heartbeat` | `sc/agency.py` (section 26, unchanged) |
+| `tool` | typed tool executions (`sc/tools.py:run_tool`), read-only tools included, timeouts and crashes included |
+| `task` | registry task outcomes (`sc/tasks.py`): speak, request_media, scenes, shopping, bins, Tapline — refusal, confirmation asked, pending yes/no/expired, executor result. A task run through a tool or a rules turn is logged here once, not again by the caller |
+| `job` | background job outcomes (`sc/jobs.py`): research/skill/summary done, failed, put back, unknown kind |
+| `watcher` | a download watch reaching its terminal state (`sc/requests.py`), exactly once because the notice claim is the gate |
+| `clock` | a timer ringing (the one extension past the plan's list; a ring is something she did) |
+
+Test/unknown-origin turns write nothing (section 26's sealing, applied to
+the log too). Rows are kept `actions_retention_days` (default 90), pruned on
+insert. **Privacy:** the owner sees every action; anyone else only actions
+that were for them — in the why/what answers, the open-loops answer and the
+prompt block alike. There is no off switch: recording is part of acting.
+
+**Open loops.** `open_loops_store` holds promises: a download to announce
+(written when the watch is created, closed when its terminal notice is
+claimed), research to report back (the `later` tool; closed when the job
+finishes), and explicit untimed promises — "remind me about the plumber
+quote", "follow up on the quote" — due tomorrow. Timed reminders stay with
+the timer tool, which actually rings; questions promise nothing. Pending
+confirmations and live timers/downloads/research join them in
+`WorkStore.open_loops()`, which now feeds both the heartbeat prompt
+(confirmations and promises due within a day included) and the rules answer
+to "what are you working on?" — running download with progress, timers due,
+pending confirmations, promises, queued research, privacy-scoped per
+person. Nothing open is said plainly, not padded.
+
+**Earlier today.** Owner-alone turns carry a compact "Earlier today you did
+these things" block (latest five consequential actions; read-only lookups
+and housekeeping jobs are recorded but not shown). Anyone else in the talk
+means no block at all, and it is the first block trimmed under prompt
+pressure (`sc/context.py`), so it costs a voice turn nothing when the
+prompt is tight.
+
+**Learning from outcomes.** Nightly reflection sees a compact summary of
+the day's recorded actions alongside the conversation (counts by actor,
+failures first, bounded lines); the guard does not move — at most
+`mind_self_max_changed` (3) self-note lines a night, whatever the actions
+say. Lesson extraction sees the recorded action a correction is about
+(matched in code, cited as `(action #id)` on the lesson's applies line), so
+"pause, don't turn off" after a heartbeat turn-off becomes a lesson grounded
+in that record. A weak match cites nothing rather than the wrong action.
+
+**Setup (Jack, once).** None required. Optional: `actions_retention_days`
+in `/etc/sc/sc.toml` if 90 days of action history is too much or too little.
+
+**Verify live:** ask "what have you done today?" after a house command, a
+speak announcement and a refused guest task — all three should be there,
+worded from the record; ask Amy the same and she should see only her own;
+start a download and ask "what are you working on?" mid-download (progress
+shown), then again after the ready announcement (loop closed); say "remind
+me about the bins" and check it appears in the heartbeat's open loops and
+the working-on answer, and that "remind me about the bins at 6pm" still
+sets a ringing timer instead; correct a heartbeat action and check the next
+morning's lesson cites the action id; watch a tight voice prompt trim the
+earlier-today block first (`prompt trimmed` in the turn log).
+
+## 29. Dashboard surfacing: one Cortana state (`sc-apps`, Phase 8)
+
+The house can see what she is doing. sc-apps now publishes ONE truthful
+Cortana sensor, `sensor.cortana_status` (ready / degraded / down),
+retained on MQTT `sc/state/cortana`, beside the per-app sensors. It
+lives in sc-apps, not sc-core, on purpose: sc-apps is independent of the
+brain, so it can still say "down" when sc-core cannot speak for itself.
+Derivation is one function (`sc/apps.py:derive_cortana`) over the app
+probes, sc-core's `/healthz` (model + memory health, active turn) and a
+read-only look at her task tables (download watches, open loops,
+pending confirmations, next timer) — so no dashboard probe can
+contradict another, and the Orin view's brain/model tiles and
+"16 of 17 up" roll-up stop being Cortana's state. Rules: not running
+and not answering health is **down**; running but not answering, model
+not answering, memory problem, or task tables unreadable is
+**degraded** with a plain reason; health answering ok is **ready** even
+if a unit probe disagrees (started by hand, model served elsewhere) —
+health is the stronger evidence she works. A failed download is a task
+outcome she already notices about, never "degraded". Attributes carry
+`current_task` (active turn first, then downloading title + progress,
+then waiting confirmation / open loops), `open_loops`, `downloading`,
+`recently_added` (ready, last 7 days), `ready_recent` (last day),
+`model` (named once) and `updated`. All published wording is plain
+household language: app `detail`/`state` attributes are now Running /
+Not answering / Stopped / Off on purpose, with no HTTP codes anywhere
+in either payload.
+
+**Setup (Jack, once).** Deploy the updated `sc/apps.py` and restart
+sc-apps. Defaults read health at `http://127.0.0.1:8770/healthz` and
+task tables at `/var/lib/sc/sc.db`; set `SC_CORTANA_HEALTH_URL` /
+`SC_DB_PATH` in the sc-apps unit environment if `sc.toml` moved them.
+sc-apps needs read access to the database file (check the unit's user).
+No new MQTT bridge topic: `sc/state/#` and `homeassistant/+/sc_orin/#`
+already cross. HA side — template sensors, Home attention strip
+(fire ban, download ready, phone low), Movies downloading/recently
+added, System Cortana card, Tapline last-tap card, Ask Cortana rename,
+labelled nav, collapsed empty rooms — is paste-ready YAML in
+`deploy/home-assistant/dashboard/`, for the KEEP generator **inputs**
+(KEEP and its dashboards live outside this repo; never paste into
+generated build output).
+
+**Verify live:** `sensor.cortana_status` appears and matches "what are
+you working on?"; stop sc-core and it says down within one poll
+(~30 s), stop only the model and it says degraded in plain words; a
+voice-requested film appears in Movies as downloading, then recently
+added, and on Home's attention strip for a day; the fire and
+phone-battery placeholder entities in `template-sensors.yaml` point at
+the real Today-banner and phone entities; `sensor.tapline_last_tap`
+exists with the result attribute the card reads; the KEEP generator
+inputs location is confirmed and HA serves regenerated output; no
+household screen says KEEP, ATHENA or Orin, or shows an HTTP code.
+
+
+## 30. Multi-model swapping: vision and decision roles (Phase 9)
+
+One model is resident (chat, Qwen3 4B). A task whose registry record
+declares `model_role = "vision"` or `"decision"` borrows the Orin:
+`sc/modelswap.py` queues the request, never swaps while a turn is
+generating (a task borrow is the designed exception — generation is
+paused on its result, so chat pauses ~15–30 s while the vision model
+loads), swaps through the existing model-picker API (`sc-model use`,
+test answer and rollback reused), runs the task, and swaps back to chat
+after `model_swap_idle_s` (default 120) with an empty queue. A failed
+swap leaves chat resident and the task refuses honestly.
+
+**Vision.** `look_at_camera` (household tier): allowlisted camera →
+`script.keep_cortana_snapshot` in HA saves a JPEG to the shared snapshot
+dir → swap to Qwen3-VL-2B (mmproj vision encoder) → one bounded
+description → actions-log memory + spoken answer if a room was named →
+swap back on idle. `vision_cameras` ships **empty**: she can look at no
+camera until Jack lists one (`"front door:camera.front_door"`, optional
+extra `:trigger_entity` fields), and the HA script carries the same
+allowlist as a second gate. Selective inference: the optional
+`automation.cortana_vision_trigger.yaml` (ships disabled) lets cheap
+motion/person entities gate when she looks at all.
+
+**Models.** `models.conf` gains an optional `mmproj=FILE` token after
+CTX; a vision model whose encoder file is missing is not offered.
+`deploy/v3/fetch-vision-model.sh` downloads Qwen3-VL-2B Q4_K_M + Q8_0
+mmproj (~1.6 GB, size + sha256 verified, NVMe space checked) — Jack
+runs it off-peak; it first checks the pinned llama.cpp container is
+b6887+ and stops with a clear message otherwise (SmolVLM2 fallback is
+documented in the script header). Nothing downloads automatically.
+
+**Decision triage** is an experiment behind `decision_triage = false`.
+Rules stay the heartbeat triage. `tools/decision_bench.py` scores rules
+vs the small decision model (Qwen3 0.6B candidate) on labelled events;
+flip the flag only if it wins on accuracy without more false alarms.
+The score threshold (0.85) is enforced in code, not trusted to the model.
+
+**Status.** `sensor.cortana_status` gains `model_role`, `model_status`
+("Cortana is looking…" while vision is resident) and `last_model_swap`;
+the System card shows them. Kokoro TTS is out of scope (future).
+
+**Setup (Jack, once).** Merge/deploy in stack order; run
+`fetch-vision-model.sh --check-only`, then off-peak for real; add the
+`qwen3-vl-2b` line to `/etc/sc/models.conf`; install the snapshot script
+in HA with `allowed_cameras` mirroring `vision_cameras`; set
+`vision_cameras` + shared `vision_snapshot_dir`; restart sc-core,
+sc-model-picker, sc-apps.
+
+**Verify live:** pinned llama.cpp build ≥ b6887; `/opt/sc/models` is on
+the NVMe with headroom; snapshot dir is writable by HA and readable by
+the Orin (and in HA's `allowlist_external_dirs`); "what's at the front
+door?" swaps, answers, speaks, and chat is back within ~2 min; a
+non-allowlisted camera is refused; dashboard shows "Cortana is
+looking…" during the borrow; decision bench run before any flag flip.

@@ -1,0 +1,50 @@
+# KEEP: Cortana snapshot — paste into Home Assistant (Settings > Automations &
+# scenes > Scripts > Add script > Edit in YAML), or merge into scripts.yaml as
+# `keep_cortana_snapshot:`. Phase 9 vision (runbook section 30).
+#
+# Cortana (sc/tasks.py look_at_camera) sends {entity_id, filename} over MQTT;
+# KEEP's "run her commands" automation calls this script with those fields.
+# The camera allowlist lives in sc.toml (vision_cameras, ships empty) AND
+# below — both must list a camera before she can look at it. Edit
+# `allowed_cameras` to exactly the cameras Jack allowlisted, nothing more.
+#
+# VERIFY LIVE: `snapshot_dir` must be a directory BOTH Home Assistant can
+# write and the Orin can read (shared mount), matching vision_snapshot_dir in
+# sc.toml. HA's allowlist_external_dirs must include it for camera.snapshot.
+alias: "KEEP: Cortana snapshot"
+description: >-
+  Save a JPEG snapshot from one allowlisted camera for Cortana to look at.
+  Called by KEEP's "run her commands" automation, not by hand.
+icon: mdi:camera-outline
+mode: single
+fields:
+  entity_id:
+    name: Camera
+    description: camera entity (must be allowlisted below and in sc.toml)
+    required: true
+    selector:
+      entity:
+        domain: camera
+  filename:
+    name: Filename
+    description: JPEG filename to write in the shared snapshot directory
+    required: true
+    selector:
+      text:
+variables:
+  # Jack's camera allowlist — mirror of vision_cameras in sc.toml. Empty
+  # means she can look at nothing, which is how this ships.
+  allowed_cameras: []
+  snapshot_dir: "/config/cortana-snapshots"
+sequence:
+  - if:
+      - condition: template
+        value_template: "{{ entity_id not in allowed_cameras }}"
+    then:
+      - stop: "Camera not allowlisted for Cortana"
+        error: true
+  - action: camera.snapshot
+    target:
+      entity_id: "{{ entity_id }}"
+    data:
+      filename: "{{ snapshot_dir }}/{{ filename }}"

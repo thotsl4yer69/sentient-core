@@ -1,6 +1,10 @@
 # Models sc-llm can serve, one loaded at a time (sc-model lists and switches them; the LABEL is what
 # Home Assistant's model picker shows). Copy to /etc/sc/models.conf.
-# Columns: ID  FILE (in /opt/sc/models)  CONTEXT  LABEL...
+# Columns: ID  FILE (in /opt/sc/models)  CONTEXT  [mmproj=FILE]  LABEL...
+# Phase 9 role models: vision carries mmproj= (its vision-encoder GGUF; both files
+# must be present or the picker won't offer it). Fetch with
+# deploy/v3/fetch-vision-model.sh (off-peak; ~1.6 GB). Decision model is for the
+# flagged-off triage experiment. Neither is resident: chat swaps back after idle.
 # Qwen3 8B Q4_K_M (official Qwen GGUF, 4.8 GB) does NOT fit on the 8 GB Orin Nano beside sc-stt,
 # sc-core and the media apps (tested 2026-12-15): its 4.4 GB GPU weight buffer plus KV/compute buffers
 # need ~5.1 GB of physically free RAM, the Orin has ~4.9 GB at best, and a near-miss load hung the
@@ -12,9 +16,15 @@
 # qwen3-8b         Qwen3-8B-Q4_K_M.gguf                                   4096  Qwen3 8B
 gemma4-e2b         gemma-4-E2B_q4_0-it.gguf                               4096  Gemma 4 E2B
 huihui-qwen3-4b    Huihui-Qwen3-4B-Instruct-2507-abliterated-Q4_K_M.gguf  4096  Qwen3 4B Instruct (default)
+# Qwen3.5 4B (March 2026, hybrid Gated DeltaNet + attention: a quarter of the layers keep a KV cache,
+# so context costs far less RAM than Qwen3 4B). Fetched by deploy/v3/orin-models.sh add (models.pins).
+qwen35-4b             Qwen3.5-4B-Q4_K_M.gguf                                   4096  Qwen3.5 4B
+qwen35-4b-uncensored  Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf    4096  Qwen3.5 4B Uncensored
 qwen25-3b          qwen2.5-3b-instruct-q4_k_m.gguf                        4096  Qwen2.5 3B
 qwen25-coder-3b    qwen2.5-coder-3b-instruct-q4_k_m.gguf                  4096  Qwen2.5 Coder 3B
 llama32-3b         llama-3.2-3b-instruct-q4_k_m.gguf                      4096  Llama 3.2 3B
 granite42-3b       granite-4.2-3b-q4_k_m.gguf                             4096  Granite 4.2 3B
 qwen3-4b-thinking  qwen3-4b-q4_k_m.gguf                                   4096  Qwen3 4B Thinking (typed chat only, ~20 s to answer)
 starcoder2-3b      starcoder2-3b-q4_0.gguf                                4096  StarCoder2 3B (code completion, not chat)
+qwen3-vl-2b        Qwen3VL-2B-Instruct-Q4_K_M.gguf                      8192  mmproj=mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf Qwen3 VL 2B (vision)
+qwen3-0.6b         Qwen3-0.6B-Q8_0.gguf                                  4096  Qwen3 0.6B (decision triage, flagged off)

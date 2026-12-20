@@ -1,0 +1,99 @@
+# Cortana dashboard template sensors (Phase 8) — paste-ready HA package.
+#
+# Install: put this file in your HA packages folder (e.g.
+# config/packages/cortana_dashboard.yaml) with packages enabled, or merge
+# the `template:` block into configuration.yaml. Then restart HA / reload
+# template entities. See README.md in this folder first.
+#
+# VERIFY LIVE and edit the three placeholder entity ids below — they are
+# the only house-specific guesses in this file:
+#   * fire:  binary_sensor.keep_total_fire_ban (tomorrow) and
+#     sensor.keep_fire (the Phase 4 fact sensor whose state reads as the
+#     fire danger fact). Point these at whatever feeds the Today view's
+#     fire banner today.
+#   * phone: sensor.jack_phone_battery — the companion-app battery sensor
+#     for Jack's phone (often sensor.<phone>_battery_level).
+# Everything Cortana-side comes from sensor.cortana_status, published by
+# sc-apps (sc/apps.py): state ready|degraded|down, attributes label,
+# reason, current_task, open_loops, downloading, recently_added,
+# ready_recent. No other Cortana probe should be shown beside it.
+
+template:
+  - sensor:
+      # One attention list for the Home strip: fire ban, download ready,
+      # phone low, and Cortana herself not ready. State = how many items;
+      # the strip card hides itself when this is 0.
+      - name: Cortana attention
+        unique_id: cortana_attention
+        icon: mdi:alert-circle-outline
+        state: >-
+          {% set ns = namespace(items=[]) %}
+          {% if is_state('binary_sensor.keep_total_fire_ban', 'on') %}
+            {% set ns.items = ns.items + ['Total fire ban tomorrow'] %}
+          {% elif states('sensor.keep_fire') | lower is search('high|extreme|catastrophic') %}
+            {% set ns.items = ns.items + ['Fire danger ' ~ states('sensor.keep_fire')] %}
+          {% endif %}
+          {% for d in state_attr('sensor.cortana_status', 'ready_recent') or [] %}
+            {% set ns.items = ns.items + [d.title ~ ' is ready to watch'] %}
+          {% endfor %}
+          {% set battery = states('sensor.jack_phone_battery') | float(-1) %}
+          {% if 0 <= battery < 20 %}
+            {% set ns.items = ns.items + ['Phone battery ' ~ battery | round(0) | int ~ '%'] %}
+          {% endif %}
+          {% if states('sensor.cortana_status') in ['degraded', 'down'] %}
+            {% set ns.items = ns.items + ['Cortana is ' ~ states('sensor.cortana_status')
+               ~ (': ' ~ state_attr('sensor.cortana_status', 'reason')
+                  if state_attr('sensor.cortana_status', 'reason') else '')] %}
+          {% endif %}
+          {{ ns.items | length }}
+        attributes:
+          items: >-
+            {% set ns = namespace(items=[]) %}
+            {% if is_state('binary_sensor.keep_total_fire_ban', 'on') %}
+              {% set ns.items = ns.items + ['Total fire ban tomorrow'] %}
+            {% elif states('sensor.keep_fire') | lower is search('high|extreme|catastrophic') %}
+              {% set ns.items = ns.items + ['Fire danger ' ~ states('sensor.keep_fire')] %}
+            {% endif %}
+            {% for d in state_attr('sensor.cortana_status', 'ready_recent') or [] %}
+              {% set ns.items = ns.items + [d.title ~ ' is ready to watch'] %}
+            {% endfor %}
+            {% set battery = states('sensor.jack_phone_battery') | float(-1) %}
+            {% if 0 <= battery < 20 %}
+              {% set ns.items = ns.items + ['Phone battery ' ~ battery | round(0) | int ~ '%'] %}
+            {% endif %}
+            {% if states('sensor.cortana_status') in ['degraded', 'down'] %}
+              {% set ns.items = ns.items + ['Cortana is ' ~ states('sensor.cortana_status')
+                 ~ (': ' ~ state_attr('sensor.cortana_status', 'reason')
+                    if state_attr('sensor.cortana_status', 'reason') else '')] %}
+            {% endif %}
+            {{ ns.items }}
+        availability: >-
+          {{ states('sensor.cortana_status') not in ['unknown', 'unavailable'] }}
+
+      # Her current task as its own sensor, for chips/glance cards that
+      # cannot read attributes. Empty string when she is idle or down.
+      - name: Cortana current task
+        unique_id: cortana_current_task
+        icon: mdi:account-voice
+        state: >-
+          {{ state_attr('sensor.cortana_status', 'current_task') or '' }}
+        availability: >-
+          {{ states('sensor.cortana_status') not in ['unknown', 'unavailable'] }}
+
+      # Downloading titles as one line, for the Movies view header/chip.
+      - name: Cortana downloading
+        unique_id: cortana_downloading
+        icon: mdi:download
+        state: >-
+          {% set d = state_attr('sensor.cortana_status', 'downloading') or [] %}
+          {{ d | length }}
+        attributes:
+          titles: >-
+            {% set d = state_attr('sensor.cortana_status', 'downloading') or [] %}
+            {{ d | map(attribute='title') | list }}
+          headline: >-
+            {% set d = state_attr('sensor.cortana_status', 'downloading') or [] %}
+            {% if d %}Downloading {{ d | map(attribute='title') | join(', ') }}
+            {%- else %}Nothing downloading{% endif %}
+        availability: >-
+          {{ states('sensor.cortana_status') not in ['unknown', 'unavailable'] }}

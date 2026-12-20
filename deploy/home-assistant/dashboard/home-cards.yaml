@@ -1,0 +1,69 @@
+# Home view cards (Phase 8): Ask Cortana, the attention strip, and the
+# Tapline last-tap card. Paste each card into the Home view — or, if Home
+# is KEEP-generated, put them in the KEEP generator INPUTS that produce
+# the Home view and regenerate. Never paste into generated build output:
+# the next regeneration would silently drop them (see README.md).
+#
+# Naming: household UI says "Ask Cortana" everywhere. KEEP / ATHENA /
+# Orin are operator names and belong only on the System views.
+
+# ── Ask Cortana ──────────────────────────────────────────────────────────
+# Replaces the "Ask KEEP" button. Opens Assist; the pipeline behind it is
+# Cortana (sc-agent). VERIFY LIVE: if your HA version wants a pipeline_id
+# here, add it under tap_action (Settings > Voice assistants > Cortana).
+- type: button
+  name: Ask Cortana
+  icon: mdi:account-voice
+  show_state: false
+  tap_action:
+    action: assist
+
+# ── Attention strip ──────────────────────────────────────────────────────
+# Only renders when something needs attention (fire ban / high fire
+# danger, a download ready in the last day, phone battery under 20%,
+# Cortana degraded/down). Fed by sensor.cortana_attention
+# (template-sensors.yaml), which reads the same notice/state data she
+# speaks from — the strip and her voice cannot disagree.
+- type: conditional
+  conditions:
+    - condition: numeric_state
+      entity: sensor.cortana_attention
+      above: 0
+  card:
+    type: markdown
+    title: Needs attention
+    content: >-
+      {% for item in state_attr('sensor.cortana_attention', 'items') or [] %}
+      - {{ item }}
+      {% endfor %}
+
+# ── Tapline last tap ─────────────────────────────────────────────────────
+# Card only — no Tapline changes. ASSUMED sensor, VERIFY LIVE:
+# sensor.tapline_last_tap (Tapline's HA package sensor; state = last
+# sticker/routine tapped). Result wording is read from whichever of the
+# common attributes the package publishes (result / status / outcome);
+# if none exist the card shows the tap and when, and nothing invented.
+# Check the real attribute names in Developer Tools > States and trim
+# the fallback chain to match.
+- type: conditional
+  conditions:
+    - condition: state
+      entity: sensor.tapline_last_tap
+      state_not: unknown
+    - condition: state
+      entity: sensor.tapline_last_tap
+      state_not: unavailable
+  card:
+    type: markdown
+    title: Last tap
+    content: >-
+      {% set tap = states('sensor.tapline_last_tap') %}
+      {% set result = state_attr('sensor.tapline_last_tap', 'result')
+           or state_attr('sensor.tapline_last_tap', 'status')
+           or state_attr('sensor.tapline_last_tap', 'outcome') %}
+      **{{ tap }}**{% if result %} — {{ result }}{% endif %}
+      {% set when = state_attr('sensor.tapline_last_tap', 'last_tap_at')
+           or state_attr('sensor.tapline_last_tap', 'timestamp') %}
+      {% if when %}
+      {{ when }}
+      {% endif %}

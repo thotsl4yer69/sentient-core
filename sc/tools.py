@@ -21,7 +21,9 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sc.home import Catalog, norm
-from sc.memory_gate import as_told
+from sc.memory_gate import OWNER, accept, as_told, provenance_label
+from sc.selfmodel import log_action
+from sc.tasks import Registry, TaskContext, available_tasks
 
 logger = logging.getLogger("sc.tools")
 
@@ -36,6 +38,7 @@ class ToolContext:
     timezone: str
     work: object | None = None    # sc.workspace.WorkStore
     knowledge: object | None = None  # sc.knowledge.Knowledge
+    origin: str = OWNER           # turn origin (sc/memory_gate.py); test/unknown write nothing
 
     @property
     def tz(self) -> ZoneInfo:
@@ -410,12 +413,36 @@ async def t_house_state(args: dict, ctx: ToolContext) -> ToolResult:
     cat = home.catalog if home is not None else None
     if cat is None:
         return ToolResult(False, "Home Assistant isn't connected, so I can't read the house.")
-    hits = _match_items(cat, str(args.get("what", "")))
+    what = str(args.get("what", ""))
+    # Presence is household data (Phase 6): person items and who's-home
+    # readings are owner/household only, whatever the model asked the tool.
+    role = ctx.brain.tasks.role(ctx.speaker) if getattr(ctx.brain, "tasks", None) else "anyone"
+    presence_visible = role in ("owner", "household")
+    wants_presence = bool(re.search(r"\b(?:home|presence|who|person|people|away|occupied|occupancy)\b",
+                                    what.lower()))
+    if wants_presence and not presence_visible:
+        return ToolResult(False, "I don't share who's home outside the household.")
+    hits = _match_items(cat, what)
     lines = []
-    if cat.mode and (not str(args.get("what", "")).strip() or "mode" in str(args.get("what", "")).lower()):
+    if cat.mode and (not what.strip() or "mode" in what.lower()):
         lines.append(f"House Mode is {cat.mode}")
+    if wants_presence and presence_visible:
+        from sc.home import render_occupancy, render_presence
+
+        settings = getattr(ctx.brain, "settings", None)
+        lines.append(render_presence(
+            cat, ctx.now,
+            debounce_s=float(getattr(settings, "presence_debounce_s", 120.0)),
+            stale_s=float(getattr(settings, "presence_stale_s", 300.0))).rstrip("."))
+        occupancy = render_occupancy(
+            cat, ctx.now, stale_s=float(getattr(settings, "presence_stale_s", 300.0)))
+        if occupancy:
+            lines.append(occupancy.rstrip("."))
     for item in hits[:12]:
-        if item.domain == "script":
+        if item.domain == "script" or (item.domain == "person" and not presence_visible):
+            continue
+        if not presence_visible and item.domain == "binary_sensor" \
+                and (item.device_class == "occupancy" or "occupancy" in item.id):
             continue
         state = item.state or "unknown"
         extra = f", playing {item.title}" if item.title else ""
@@ -434,13 +461,57 @@ async def t_house_do(args: dict, ctx: ToolContext) -> ToolResult:
     if home is None or home.catalog is None:
         return ToolResult(False, "Home Assistant isn't connected, so nothing was changed.")
     choice = str(args.get("action", ""))
-    tool = next((t for t in build_tools(home.catalog) if t.id == choice), None)
+    tool = next((t for t in build_tools(home.catalog, getattr(ctx.brain, 'settings', None)) if t.id == choice), None)
     if tool is None:
         return ToolResult(False, f"'{choice}' isn't something KEEP lets me do right now.")
     wait = ctx.brain.settings.home_wait_voice_s if ctx.kind == "voice" else ctx.brain.settings.home_wait_chat_s
     note = await home.run(tool.command, ctx.speaker, wait)
     done = not re.search(r"\b(NOT|didn't|couldn't|failed|refused|no answer|isn't)\b", note)
     return ToolResult(done, note, data={"action": choice})
+
+
+def task_registry(ctx: ToolContext) -> Registry:
+    """The brain's task registry (sc/tasks.py), or one built from settings
+    for callers that don't carry it (tests)."""
+    reg = getattr(ctx.brain, "tasks", None)
+    return reg if reg is not None else Registry(getattr(ctx.brain, "settings", None))
+
+
+def task_context(ctx: ToolContext, *, source: str = "tool") -> TaskContext:
+    brain = ctx.brain
+    settings = getattr(brain, "settings", None)
+    wait = 4.0
+    if settings is not None:
+        wait = settings.home_wait_voice_s if ctx.kind == "voice" else settings.home_wait_chat_s
+    return TaskContext(person=ctx.speaker, settings=settings,
+                       home=getattr(brain, "home", None),
+                       speaker=getattr(brain, "speaker", None),
+                       requests=getattr(brain, "requests", None),
+                       work=ctx.work if ctx.work is not None else getattr(brain, "work", None),
+                       wait=wait, now=ctx.now, source=source, origin=ctx.origin,
+                       swap=getattr(brain, "swap", None), llm=getattr(brain, "llm", None),
+                       remember=getattr(brain, "_remember_observation", None))
+
+
+async def t_task(name: str, args: dict, ctx: ToolContext) -> ToolResult:
+    """Run one registered task (sc/tasks.py) through the uniform path: the
+    registry checks enabled/tier/who/args in code, confirm-tier tasks create
+    their pending action (or, for request_media, its own confirm echo), and
+    the executor's honest note comes back. The model only picked the task."""
+    outcome = await task_registry(ctx).run(name, dict(args), task_context(ctx))
+    return ToolResult(outcome.ok, outcome.note, data=outcome.data)
+
+
+async def t_speak(args: dict, ctx: ToolContext) -> ToolResult:
+    """Speak a message through one house speaker (the speak task). Kept as a
+    named tool function; the work is the registry's."""
+    return await t_task("speak", args, ctx)
+
+
+async def t_request_media(args: dict, ctx: ToolContext) -> ToolResult:
+    """Start a movie/TV download request (the request_media task). This never
+    downloads by itself: it confirms the exact title/year with Jack first."""
+    return await t_task("request_media", args, ctx)
 
 
 async def t_timer(args: dict, ctx: ToolContext) -> ToolResult:
@@ -490,18 +561,24 @@ async def t_note(args: dict, ctx: ToolContext) -> ToolResult:
     if args.get("op", "save") == "save":
         if len(text) < 3:
             return ToolResult(False, "There was nothing to note.")
-        nid = await asyncio.to_thread(work.add_note, ctx.speaker, text, now=ctx.now)
+        if not accept(ctx.origin):
+            return ToolResult(False, "This is a test or unrecognised-origin turn, so I haven't saved that note.")
+        nid = await asyncio.to_thread(work.add_note, ctx.speaker, text, now=ctx.now, origin=ctx.origin)
         return ToolResult(True, f"Saved the note: \"{text}\".", data={"note": nid})
     notes = await asyncio.to_thread(work.find_notes, ctx.session, text, k=5)
     if not notes:
         return ToolResult(False, f"No notes match '{text}'." if text else "There are no notes yet.")
     tz = ctx.tz
     return ToolResult(True, " | ".join(
-        f"({datetime.fromtimestamp(n.ts, tz).strftime('%-d %b')}) {n.text}" for n in notes))
+        f"({provenance_label(getattr(n, 'origin', 'unknown'), speaker=n.owner, viewer=ctx.speaker, source=n.source)}"
+        f" on {datetime.fromtimestamp(n.ts, tz).strftime('%-d %b %Y')}): {n.text}" for n in notes))
 
 
 async def t_recall(args: dict, ctx: ToolContext) -> ToolResult:
-    """Search what she knows: facts, past talks, notes and remembered sayings, all privacy-filtered."""
+    """Search what she knows: facts, past talks, notes and remembered sayings, all
+    privacy-filtered and labelled with where each came from and when (Phase 5), so
+    "how do you know that?" is answered from the record: "you told me on 3 Dec",
+    "I researched this on 5 Dec", "from your notes", never a bare assertion."""
     q = " ".join(str(args.get("query", "")).split())
     if not q:
         return ToolResult(False, "Nothing to search for.")
@@ -512,23 +589,27 @@ async def t_recall(args: dict, ctx: ToolContext) -> ToolResult:
     if mind is not None:
         try:
             facts = await asyncio.to_thread(mind.facts.recall, ctx.session, q, k=4, min_score=0.3)
-            out += [f"fact: {f.text}" for f in facts]
+            out += [f"{provenance_label(getattr(f, 'origin', 'unknown'), speaker=f.subject, viewer=ctx.speaker)}"
+                    f" on {datetime.fromtimestamp(f.ts, tz).strftime('%-d %b %Y')}: {f.text}" for f in facts]
         except Exception:
             logger.exception("recall facts failed")
         learn = getattr(mind, "learn", None)
         if learn is not None:
             try:
                 eps = await asyncio.to_thread(learn.search_episodes, ctx.session, q, k=2)
-                out += [f"past talk ({datetime.fromtimestamp(e.started, tz).strftime('%-d %b')}): {e.summary}"
-                        for e in eps]
+                out += [f"past talk on {datetime.fromtimestamp(e.started, tz).strftime('%-d %b %Y')}"
+                        + ("" if getattr(e, "origin", OWNER) == OWNER else " (source not recorded)")
+                        + f": {e.summary}" for e in eps]
             except Exception:
                 logger.exception("recall episodes failed")
     if ctx.work is not None:
         notes = await asyncio.to_thread(ctx.work.find_notes, ctx.session, q, k=3)
-        out += [f"note ({datetime.fromtimestamp(n.ts, tz).strftime('%-d %b')}): {n.text}" for n in notes]
+        out += [f"{provenance_label(getattr(n, 'origin', 'unknown'), speaker=n.owner, viewer=ctx.speaker, source=n.source)}"
+                f" on {datetime.fromtimestamp(n.ts, tz).strftime('%-d %b %Y')}: {n.text}" for n in notes]
     try:
         mems = await asyncio.to_thread(brain.store.recall, ctx.session, q, k=4, min_score=0.35)
-        out += [f"{m.speaker.capitalize()} said ({datetime.fromtimestamp(m.ts, tz).strftime('%-d %b')}): {as_told(m.text)}"
+        out += [f"{provenance_label(getattr(m, 'origin', 'unknown'), speaker=m.speaker, viewer=ctx.speaker)}"
+                f" on {datetime.fromtimestamp(m.ts, tz).strftime('%-d %b %Y')}: {as_told(m.text)}"
                 for m in mems]
     except Exception:
         logger.exception("recall memories failed")
@@ -555,8 +636,17 @@ async def t_later(args: dict, ctx: ToolContext) -> ToolResult:
     task = " ".join(str(args.get("task", "")).split())[:300]
     if work is None or len(task) < 6:
         return ToolResult(False, "I couldn't start that in the background.")
+    if not accept(ctx.origin):
+        return ToolResult(False, "This is a test or unrecognised-origin turn, so I haven't queued that job.")
     jid = work.add_job("research", {"task": task, "participants": list(ctx.session.participants)},
-                       owner=ctx.speaker, now=ctx.now)
+                       owner=ctx.speaker, now=ctx.now, origin=ctx.origin)
+    if jid is None:
+        return ToolResult(False, "I couldn't start that in the background.")
+    try:  # a promise to report back: an open loop until the job finishes (Phase 7)
+        work.add_open_loop("follow_up", ctx.speaker, f"Look into: {task}",
+                           ref=f"job:{jid}", now=ctx.now)
+    except Exception:
+        logger.exception("open loop write failed")
     return ToolResult(True, f"Started on it in the background (job {jid}); the answer will come as a notice "
                             f"and be saved as a note.", data={"job": jid})
 
@@ -568,6 +658,12 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 
 _S = {"type": "string"}
+
+
+def _task_runner(name: str):
+    async def run(args: dict, ctx: ToolContext) -> ToolResult:
+        return await t_task(name, args, ctx)
+    return run
 
 
 def registry(ctx: ToolContext) -> list[Tool]:
@@ -590,10 +686,22 @@ def registry(ctx: ToolContext) -> list[Tool]:
     if home is not None and home.catalog is not None:
         tools.append(Tool("house_state", "read what is on, off or playing in the house right now",
                           _obj({"what": {"type": "string", "maxLength": 60}}, ["what"]), t_house_state, "house"))
-        actions = [t.id for t in build_tools(home.catalog)]
+        actions = [t.id for t in build_tools(home.catalog, getattr(brain, 'settings', None))]
         if actions:
             tools.append(Tool("house_do", "change one thing in the house (KEEP's allowed actions only)",
                               _obj({"action": {"type": "string", "enum": actions}}, ["action"]), t_house_do, "house"))
+    # Task tools come from the registry (sc/tasks.py): name, purpose and arg
+    # schema are the task record's, offered only when the task is registered,
+    # enabled, not never-tier, this person may ask, and its executor is
+    # available right now (KEEP script in the catalog, Radarr configured).
+    reg = task_registry(ctx)
+    available = available_tasks(task_context(ctx))
+    for task in reg.offered(ctx.speaker):
+        if task.name not in available:
+            continue
+        tools.append(Tool(task.name, task.description, task.args,
+                          _task_runner(task.name),
+                          "house" if task.name == "speak" else "task"))
     if ctx.work is not None and getattr(brain, "bus", None) is not None:
         tools.append(Tool("timer", "set, list or cancel a timer or reminder",
                           _obj({"op": {"type": "string", "enum": ["set", "list", "cancel"]},
@@ -615,18 +723,34 @@ def registry(ctx: ToolContext) -> list[Tool]:
 
 
 async def run_tool(tool: Tool, args: dict, ctx: ToolContext, *, timeout_s: float = 10.0) -> ToolResult:
-    """Run one tool; an exception or a timeout is a failed result, never a crash. One retry on a crash."""
+    """Run one tool; an exception or a timeout is a failed result, never a crash. One retry on a crash.
+
+    Every execution is one actions row (actor ``tool``, Phase 7) — including
+    read-only tools and failures — except a registry task outcome, which the
+    registry already logged as actor ``task`` (its result carries the task
+    name in ``data``); one execution, one row. Test/unknown origins write
+    nothing (sc/selfmodel.py)."""
+    def record(res: ToolResult) -> ToolResult:
+        if not res.data.get("task"):
+            log_action(ctx.work if ctx.work is not None else getattr(ctx.brain, "work", None),
+                       actor="tool", person=ctx.speaker,
+                       intent=f"{tool.name} {args}", task=tool.name,
+                       entity=str(res.data.get("action") or res.data.get("entity") or ""),
+                       result=res.text, now=ctx.now, origin=ctx.origin,
+                       settings=getattr(ctx.brain, "settings", None))
+        return res
+
     for attempt in (1, 2):
         started = time.monotonic()
         try:
             res = await asyncio.wait_for(tool.run(args, ctx), timeout_s)
             logger.info("tool %s %s -> %s (%.2fs)", tool.name, args, "ok" if res.ok else "failed",
                         time.monotonic() - started)
-            return res
+            return record(res)
         except asyncio.TimeoutError:
-            return ToolResult(False, f"{tool.name} took too long.")
+            return record(ToolResult(False, f"{tool.name} took too long."))
         except Exception as exc:
             logger.exception("tool %s crashed (attempt %d)", tool.name, attempt)
             if attempt == 2:
-                return ToolResult(False, f"{tool.name} failed: {type(exc).__name__}.")
-    return ToolResult(False, f"{tool.name} failed.")
+                return record(ToolResult(False, f"{tool.name} failed: {type(exc).__name__}."))
+    return record(ToolResult(False, f"{tool.name} failed."))

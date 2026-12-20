@@ -1,0 +1,34 @@
+# Selective inference for Phase 9 vision — OPTIONAL, ships disabled.
+# Cheap motion/person detection gates the expensive VLM: HA only asks Cortana
+# to look when a trigger entity fires, instead of her watching continuously.
+# Paste into automations.yaml, fill in ONE trigger entity + camera per copy,
+# and only then enable it. The camera must also be in vision_cameras
+# (sc.toml) and allowed_cameras (script.keep_cortana_snapshot.yaml).
+#
+# How it reaches her: the notice automation pattern — publish to
+# sc/cortana/notice so she can decide/speak; she still swaps to the vision
+# model herself through the look_at_camera task. Cooldown stops a busy
+# driveway from queueing swaps all day.
+alias: "KEEP: Cortana vision trigger (disabled template)"
+description: >-
+  When the trigger entity fires, ask Cortana to look at the camera.
+  Disabled until Jack fills it in and turns it on.
+mode: single
+trigger:
+  - platform: state
+    entity_id: binary_sensor.REPLACE_WITH_PERSON_OR_MOTION_ENTITY
+    to: "on"
+condition:
+  # Cooldown: at most one look per 10 minutes from this automation.
+  - condition: template
+    value_template: >-
+      {{ this.attributes.last_triggered is none or
+         (now() - this.attributes.last_triggered).total_seconds() > 600 }}
+action:
+  - action: mqtt.publish
+    data:
+      topic: "sc/cortana/notice"
+      payload: >-
+        {"kind": "vision_trigger", "camera": "REPLACE_WITH_CAMERA_NAME",
+         "text": "Motion at the REPLACE_WITH_CAMERA_NAME camera; look if it matters."}
+initial_state: false

@@ -17,11 +17,15 @@ class CoreUnavailable(Exception):
 
 
 class CoreClient:
-    def __init__(self, url: str, token: str, speaker: str, participants: tuple[str, ...]):
+    def __init__(self, url: str, token: str, speaker: str, participants: tuple[str, ...],
+                 origin: str | None = None):
         self.url = url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
         self.speaker = speaker
         self.participants = tuple(participants) or (speaker,)
+        # Downgrade-only marking (sc/memory_gate.py): the voice test passes "test"
+        # so its turn is never logged or remembered; real voice passes None.
+        self.origin = origin
         self._http: aiohttp.ClientSession | None = None
         self.turn_id: str | None = None
 
@@ -44,6 +48,8 @@ class CoreClient:
             "sc_speaker": self.speaker,
             "sc_participants": list(self.participants),
         }
+        if self.origin:
+            body["sc_origin"] = self.origin
         self.turn_id = None
         try:
             http = await self._session()

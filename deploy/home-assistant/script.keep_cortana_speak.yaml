@@ -1,0 +1,151 @@
+# KEEP: Cortana speak — paste into Home Assistant (Settings > Automations & scenes >
+# Scripts > Add script > Edit in YAML), or merge into your scripts.yaml as
+# `keep_cortana_speak:` with the body below. See README.md in this folder first.
+#
+# Cortana (sc/speak.py) sends {target, text, speak_via, volume, room} over MQTT;
+# KEEP's "run her commands" automation calls this script with those fields as
+# variables and answers on sc/home/result as soon as the announcement is QUEUED
+# (not when it finishes speaking — a long sentence would otherwise time out her
+# 4-second voice wait and she would wrongly report failure).
+#
+# speak_via branches:
+#   alexa    Alexa Media Player announce (Alexa's voice). The only path an Echo
+#            accepts: Echoes cannot play arbitrary audio URLs. Ducks current media.
+#   tts      tts.speak with HA Piper (Cortana's Piper voice) to a player that
+#            supports arbitrary audio (Sonos, Cast, Kodi...).
+#   announce media_player.play_media with a Piper TTS media source and
+#            announce: true (ducks/pauses and resumes where the player supports it).
+#
+# VERIFY LIVE before relying on this: the notify entity ids in `notify_by_target`
+# and the Piper TTS entity id `tts_entity` differ per install. Check them in
+# Developer Tools > States and edit the variables below. Nothing else should need
+# editing; the speaker allowlist is the second gate after sc-core's own guardrails.
+alias: "KEEP: Cortana speak"
+description: >-
+  Speak a short message through one allowlisted house speaker for Cortana.
+  Called by KEEP's "run her commands" automation, not by hand.
+icon: mdi:bullhorn-outline
+mode: queued
+max: 4
+fields:
+  target:
+    name: Target speaker
+    description: media_player entity to speak through (must be allowlisted below)
+    required: true
+    selector:
+      entity:
+        domain: media_player
+  text:
+    name: Text
+    description: What to say (240 characters at most; sc-core enforces this too)
+    required: true
+    selector:
+      text:
+  speak_via:
+    name: Speak via
+    description: alexa (Echo announce), tts (Piper tts.speak), announce (Piper media source)
+    required: false
+    default: alexa
+    selector:
+      select:
+        options: [alexa, tts, announce]
+  volume:
+    name: Volume
+    description: 0-1, capped at 0.7 here as well as in sc-core (tts/announce only)
+    required: false
+    default: 0.5
+    selector:
+      number:
+        min: 0
+        max: 1
+        step: 0.05
+  room:
+    name: Room
+    description: Canonical room name from sc-core, for logs
+    required: false
+    selector:
+      text:
+variables:
+  # The speaker allowlist. Keep this in step with sc/media.py SPEAKERS and
+  # sc/speak.py ROOM_BY_ENTITY. A target outside this list is refused here even
+  # if sc-core sent it: KEEP stays the allowlist.
+  allowed_targets:
+    - media_player.bathroom
+    - media_player.downstairs
+    - media_player.upstairs
+    - media_player.jack_s_2nd_echo_pop
+    - media_player.home_theater
+    - media_player.lounge_party_time
+  # VERIFY LIVE: Alexa Media Player notify entity per Echo/group. The group
+  # (lounge_party_time) may need the Alexa group's notify entity instead; test
+  # whether it announces to every member or misbehaves, and record the result
+  # in the runbook (deploy/v3/README.md section 23).
+  notify_by_target:
+    media_player.bathroom: notify.alexa_media_bathroom
+    media_player.downstairs: notify.alexa_media_downstairs
+    media_player.upstairs: notify.alexa_media_upstairs
+    media_player.jack_s_2nd_echo_pop: notify.alexa_media_jack_s_2nd_echo_pop
+    media_player.home_theater: notify.alexa_media_home_theater
+    media_player.lounge_party_time: notify.alexa_media_lounge_party_time
+  # VERIFY LIVE: HA Piper TTS entity. Set its voice to match Cortana's local
+  # Piper voice (en_GB-alba-medium) if available, so she is one person everywhere;
+  # the Assist pipeline's en_GB cori is a different voice.
+  tts_entity: tts.piper
+  capped_volume: "{{ [volume | float(0.5), 0.7] | min }}"
+sequence:
+  - if:
+      - condition: template
+        value_template: >-
+          {{ target not in allowed_targets or not text or text | length > 240 }}
+    then:
+      - stop: "Cortana speak refused: target not allowlisted, or text empty/too long"
+        error: true
+  - choose:
+      # Alexa announce on an Echo. Volume is not set here: the Echo uses its own
+      # announce volume, and changing media volume would not restore reliably
+      # after a queued announcement. VERIFY LIVE what volume it lands at.
+      - conditions:
+          - condition: template
+            value_template: "{{ speak_via | default('alexa') == 'alexa' }}"
+        sequence:
+          - action: "{{ notify_by_target[target] }}"
+            data:
+              message: "{{ text }}"
+              data:
+                type: announce
+                method: all
+      # Piper through tts.speak (non-Echo players).
+      - conditions:
+          - condition: template
+            value_template: "{{ speak_via == 'tts' }}"
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: "{{ target }}"
+            data:
+              volume_level: "{{ capped_volume }}"
+          - action: tts.speak
+            target:
+              entity_id: "{{ tts_entity }}"
+            data:
+              media_player_entity_id: "{{ target }}"
+              message: "{{ text }}"
+              cache: false
+      # Piper TTS media source with announce:true (duck/pause and resume).
+      - conditions:
+          - condition: template
+            value_template: "{{ speak_via == 'announce' }}"
+        sequence:
+          - action: media_player.play_media
+            target:
+              entity_id: "{{ target }}"
+            data:
+              media_content_id: >-
+                {{ 'media-source://tts/' ~ tts_entity ~ '?message=' ~ (text | urlencode) }}
+              media_content_type: music
+              announce: true
+              extra:
+                volume: "{{ capped_volume }}"
+    default:
+      - stop: "Cortana speak refused: unknown speak_via"
+        error: true

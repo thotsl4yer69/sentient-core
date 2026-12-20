@@ -13,7 +13,9 @@ services/memory.py):
 * ``memory:core``           — hash of curated facts, JSON values
 
 Everything in the legacy store came from one user, so it is imported as that
-user's private memory. Only what the person said (``user_msg``) and core facts
+user's private memory, with origin ``import`` (Phase 5): recallable and labelled
+as imported, but excluded from fact consolidation, and never passed off as
+something they told Cortana directly. Only this module mints that origin. Only what the person said (``user_msg``) and core facts
 become memories; old assistant replies do not. Running it twice is harmless:
 near-duplicates heard by the same person are refreshed, not duplicated.
 
@@ -50,6 +52,7 @@ from pathlib import Path
 
 from sc.config import load_settings
 from sc.memory import MemoryStore, Session, people
+from sc.memory_gate import IMPORT
 
 logger = logging.getLogger("sc.migrate")
 
@@ -132,7 +135,7 @@ def run(redis_client, store: MemoryStore, owner: str, *, dry_run: bool) -> Repor
                 report.skipped += 1
                 continue
             if not dry_run:
-                store.remember(session, who[0], text, now=ts or None)
+                store.remember(session, who[0], text, now=ts or None, origin=IMPORT)
             report.episodic_imported += 1
         except (ValueError, TypeError) as exc:
             report.errors += 1
@@ -147,7 +150,7 @@ def run(redis_client, store: MemoryStore, owner: str, *, dry_run: bool) -> Repor
             value = _decode(raw_val)
         text = _core_text(key, value)
         if not dry_run:
-            store.remember(session, who[0], text, importance=0.9)
+            store.remember(session, who[0], text, importance=0.9, origin=IMPORT)
         report.core_imported += 1
     return report
 
@@ -212,7 +215,7 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
         if memory_db is not None and not conversations:
             report.conversations_not_imported = m.execute("SELECT count(*) FROM conversations").fetchone()[0]
         if memory_db is not None and conversations:
-            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, id"):
+            for ts, text in m.execute("SELECT ts, user_text FROM conversations ORDER BY ts, rowid"):
                 report.episodic_seen += 1
                 text = str(text or "").strip()
                 if _PROBE.search(text):
@@ -222,10 +225,10 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
                     report.skipped += 1
                     continue
                 if not dry_run:
-                    store.remember(session, who[0], text, now=_when(ts))
+                    store.remember(session, who[0], text, now=_when(ts), origin=IMPORT)
                 report.episodic_imported += 1
         if memory_db is not None:
-            for key, value, source, ts in m.execute("SELECT key, value, source, ts FROM facts ORDER BY ts, id"):
+            for key, value, source, ts in m.execute("SELECT key, value, source, ts FROM facts ORDER BY ts, rowid"):
                 report.core_seen += 1
                 if source not in ("explicit", "observed") or not key or value is None or str(value).strip() == "":
                     report.skipped += 1
@@ -233,20 +236,20 @@ def run_athena(memory_db: Path | None, explicit_db: Path | None, store: MemorySt
                 text = _core_text(str(key), _maybe_json(value))
                 if not dry_run:
                     store.remember(session, who[0], text, importance=0.9 if source == "explicit" else 0.5,
-                                   now=_when(ts))
+                                   now=_when(ts), origin=IMPORT)
                 report.core_imported += 1
             if m.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='summaries'").fetchone():
                 report.summaries_not_imported = m.execute("SELECT count(*) FROM summaries").fetchone()[0]
         if explicit_db is not None:
             for key, value, status, ts in e.execute(
-                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, id"):
+                    "SELECT key, value, status, created_at FROM records ORDER BY created_at, rowid"):
                 report.explicit_seen += 1
                 if status != "active" or not key or value is None:
                     report.skipped += 1
                     continue
                 if not dry_run:
                     store.remember(session, who[0], _core_text(str(key), _maybe_json(value)),
-                                   importance=0.9, now=_when(ts))
+                                   importance=0.9, now=_when(ts), origin=IMPORT)
                 report.explicit_imported += 1
     finally:
         for db in dbs:

@@ -11,6 +11,15 @@ the one loaded model does the work with grammar-constrained JSON.
 * Self block: once a night, from the owner-alone conversations of the last day, the model may
   change at most a few lines of her own notes on working with the owner. Every version is kept.
 * "Forget that ..." from a person retires the closest matching fact they can see.
+* Phase 7: reflection also sees a compact summary of the day's recorded action
+  outcomes (sc/selfmodel.py), and lesson extraction sees the action record a
+  correction is about, cited on the lesson. The guards do not move: at most
+  ``mind_self_max_changed`` self-note lines a night, whatever the actions say.
+
+Provenance (Phase 5): consolidation and learning only ever see owner-origin lines
+(sc/facts.py:pending, sc/learn.py), and every fact/lesson/episode they write carries
+that origin. Assist talk stays recallable in session, labelled, but never becomes a
+fact or lesson about Jack — the accepted cost of Assist identity collapse.
 """
 
 from __future__ import annotations
@@ -38,7 +47,8 @@ from sc.learn import (
 )
 from sc.llm import LLMError
 from sc.memory import Session, asks_about_self, is_small_talk
-from sc.memory_gate import grounded
+from sc.memory_gate import OWNER, grounded
+from sc.selfmodel import action_summary, correction_evidence
 from sc.turns import Turn, TurnPreempted, TurnRejected
 
 logger = logging.getLogger("sc.mind")
@@ -246,7 +256,13 @@ class Mind:
                            + "\n".join(episode_line(e, self.tz) for e in eps))
         related = self.facts.recall(session, text, k=top_k, min_score=s.mind_facts_min_score)
         shown = {ln for block in out for ln in block.splitlines()}
-        extra = [f"- {f.text}" for f in related if f"- {f.text}" not in shown]
+        extra = []
+        for f in related:
+            if f"- {f.text}" in shown:
+                continue
+            when = datetime.fromtimestamp(f.ts, self.tz).strftime("%-d %b %Y")
+            src = "from what they told you" if f.origin == OWNER else "source not recorded"
+            extra.append(f"- {f.text} (saved {when}, {src})")
         if extra:
             out.append("## Facts that may be relevant (may be out of date)\n" + "\n".join(extra))
         return out
@@ -318,20 +334,34 @@ class Mind:
                 try:
                     if op["op"] == "add":
                         fid = await asyncio.to_thread(self.facts.add, op["subject"], subjects, op["text"],
-                                                      sources=sources)
+                                                      sources=sources, origin=p.origin)
                     elif op["op"] == "update":
                         fid = await asyncio.to_thread(self.facts.add, op["subject"], subjects, op["text"],
-                                                      sources=sources, replaces=candidates[op["ref"] - 1].id)
+                                                      sources=sources, replaces=candidates[op["ref"] - 1].id,
+                                                      origin=p.origin)
                     else:
                         fid = await asyncio.to_thread(self.facts.retire, [candidates[op["ref"] - 1].id])
                     if fid:
                         applied += 1
                 except Exception:  # one bad op must not lose the rest
                     logger.exception("consolidation op failed: %s", op)
-            await asyncio.to_thread(self.facts.mark, p.session.id, max(sources))
+            await asyncio.to_thread(self.facts.mark, p.session.id,
+                                    max([*sources, p.scanned_upto]))
             logger.info("consolidated %s: %d line(s) -> %d op(s)", p.session.id, len(p.lines), len(ops))
         self.last_run["consolidate"] = time.time()
         return applied
+
+    def _action_rows(self, *, since: float | None = None, limit: int = 25) -> list:
+        work = getattr(self.brain, "work", None)
+        if work is None:
+            return []
+        try:
+            return work.recent_actions(person=self.settings.mind_owner,
+                                       owner=self.settings.mind_owner,
+                                       limit=limit, since=since)
+        except Exception:
+            logger.exception("actions read for reflection failed")
+            return []
 
     async def reflect_once(self, now: float | None = None) -> str:
         """Nightly: maybe revise the self block. Returns what happened (for logs and tests)."""
@@ -347,8 +377,10 @@ class Mind:
                           for role, text in lines)
         rules = SELF_RULES.format(name=s.assistant_name, owner=s.mind_owner.capitalize(),
                                   max_chars=s.mind_self_max_chars, max_changed=s.mind_self_max_changed)
+        summary = action_summary(self._action_rows(since=now - 86400.0), tz=self.tz)
+        day = convo + (f"\n\n{summary}" if summary else "")
         messages = [{"role": "system", "content": rules},
-                    {"role": "user", "content": f"Your notes now:\n{old or '(none yet)'}\n\nThe day:\n{convo}"}]
+                    {"role": "user", "content": f"Your notes now:\n{old or '(none yet)'}\n\nThe day:\n{day}"}]
         turn = Turn(kind="background", user="mind-reflect")
         extra = {"response_format": {"type": "json_schema", "json_schema": {"name": "notes", "schema": SELF_SCHEMA}}}
         try:
@@ -363,7 +395,8 @@ class Mind:
             logger.info("self block kept: %s", reason)
             return f"kept: {reason}"
         why = " ".join(str(data.get("why", "")).split())[:120]
-        version = await asyncio.to_thread(self.facts.set_block, SELF_BLOCK, accepted, reason=f"{reason}; {why}")
+        version = await asyncio.to_thread(self.facts.set_block, SELF_BLOCK, accepted,
+                                          reason=f"{reason}; {why}", origin=OWNER)
         logger.info("self block v%d: %s", version, reason)
         return f"updated v{version}: {reason}"
 
@@ -378,9 +411,11 @@ class Mind:
             turn = Turn(kind="background", user="mind-lesson")
             extra = {"response_format": {"type": "json_schema",
                                          "json_schema": {"name": "lesson", "schema": LESSON_SCHEMA}}}
+            evidence = correction_evidence(self._action_rows(), c.text, c.before) or ""
             try:
                 raw = await self.brain.engine.complete(
-                    turn, lesson_prompt(s.assistant_name, s.mind_owner, c.before, c.text),
+                    turn, lesson_prompt(s.assistant_name, s.mind_owner, c.before, c.text,
+                                        evidence=evidence),
                     max_tokens=min(160, s.background_max_tokens), temperature=0.0, extra=extra)
             except (TurnRejected, TurnPreempted, LLMError) as exc:
                 logger.info("lesson from %s deferred: %s", c.session_id, exc)
@@ -388,7 +423,12 @@ class Mind:
                 return done
             got = parse_lesson(raw)
             if got:
-                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], got[1], source=c.message_id)
+                applies = got[1]
+                cited = re.search(r"\(#(\d+),", evidence)
+                if cited:  # the lesson cites the action record it came from
+                    applies = f"{applies[:56]} (action #{cited.group(1)})".strip()
+                lid = await asyncio.to_thread(self.learn.add_lesson, s.mind_owner, got[0], applies,
+                                              source=c.message_id, origin=c.origin)
                 logger.info("lesson %d: %s", lid, got[0])
                 done["lessons"] += 1
             await asyncio.to_thread(self.learn.mark_lessons, c.session_id, c.message_id)
@@ -411,7 +451,7 @@ class Mind:
             elif summary == "":
                 await asyncio.to_thread(self.learn.mark_episode, q.session.id)
             else:
-                await asyncio.to_thread(self.learn.add_episode, q.session, summary)
+                await asyncio.to_thread(self.learn.add_episode, q.session, summary, origin=OWNER)
                 done["episodes"] += 1
         self.last_run["learn"] = time.time()
         return done

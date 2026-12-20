@@ -1,0 +1,60 @@
+# Cortana notice — replaces/extends the runbook section 21 example automation.
+# Paste into Home Assistant (Settings > Automations & scenes > Add automation >
+# Edit in YAML). See README.md in this folder first.
+#
+# sc-core publishes notices on MQTT sc/cortana/notice as
+# {text, ts, by: "cortana", kind, room, priority, speak, target, speak_via, volume}.
+# Every notice becomes a persistent notification. A notice is also SPOKEN, through
+# script.keep_cortana_speak in its room, only when sc-core set speak: true — its
+# guardrails (08:00-22:00, max 4 proactive a day, presence, volume cap) already
+# ran there. The time/presence conditions below are a second gate in case a notice
+# was queued or an older sc-core published it; timers/alerts (priority: high)
+# speak at any hour. Older notices without the new fields only notify.
+alias: Cortana notice
+description: >-
+  Show Cortana's notices, and speak the ones sc-core marked speak: true in
+  their room through KEEP's speak script.
+triggers:
+  - trigger: mqtt
+    topic: sc/cortana/notice
+conditions: []
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Cortana
+      message: "{{ trigger.payload_json.text }}"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.speak | default(false) | bool
+             and trigger.payload_json.target | default('') != '' }}
+      # Quiet hours, second gate: proactive speech 08:00-22:00 unless high priority.
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.priority | default('normal') == 'high'
+             or (now().hour >= 8 and now().hour < 22) }}
+      # Presence, second gate (Phase 6): if household person entities exist
+      # and none says home (and at least one is known away), don't speak to
+      # an empty house. Anyone home passes — a notice routed to an occupied
+      # room must not be blocked because Jack specifically is out. No person
+      # entities, or all unknown/unavailable, passes: unknown is not nobody
+      # home, and sc-core's own gating (which also routes by occupancy and
+      # refuses stale presence) is the first gate.
+      - condition: template
+        value_template: >-
+          {% set people = states.person | list %}
+          {% set home = people | selectattr('state', 'eq', 'home') | list | length %}
+          {% set known = people | rejectattr('state', 'in', ['unknown', 'unavailable'])
+             | list | length %}
+          {{ trigger.payload_json.priority | default('normal') == 'high'
+             or home > 0 or known == 0 }}
+    then:
+      - action: script.keep_cortana_speak
+        data:
+          target: "{{ trigger.payload_json.target }}"
+          text: "{{ trigger.payload_json.text }}"
+          speak_via: "{{ trigger.payload_json.speak_via | default('alexa') }}"
+          volume: "{{ trigger.payload_json.volume | default(0.5) }}"
+          room: "{{ trigger.payload_json.room | default('lounge') }}"
+mode: queued
+max: 10
