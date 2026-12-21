@@ -3,7 +3,8 @@
   The ATHENA PC's side of moving the media stack off the Orin (docs/media-move.md).
 
 .DESCRIPTION
-  1. Installs Sonarr, Radarr, Prowlarr and qBittorrent with winget (each is skipped if already there).
+  1. Installs Jellyfin, Sonarr, Radarr, Prowlarr and qBittorrent with winget (each is skipped if already
+     there), and opens Jellyfin's port 8096 to the home network so the TV and Home Assistant reach it.
   2. Copies the Orin's film archive into Jellyfin's movie folder over SSH (sftp, resumable: run it
      again after a drop and it carries on), then checks file count and bytes against the Orin.
   3. Prints the few steps left to do in each app's web page.
@@ -44,6 +45,7 @@ $ArchivePath = $ArchivePath.TrimEnd('/')
 # Package ids as winget lists them [VERIFY]: each is looked up first, and a missing one stops the
 # script before anything is installed.
 $apps = [ordered]@{
+  'Jellyfin'    = 'Jellyfin.Server'
   'Sonarr'      = 'TeamSonarr.Sonarr'
   'Radarr'      = 'TeamRadarr.Radarr'
   'Prowlarr'    = 'TeamProwlarr.Prowlarr'
@@ -63,6 +65,14 @@ if (-not $SkipInstall) {
     if ($PSCmdlet.ShouldProcess($name, "winget install $id")) {
       winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements
       if ($LASTEXITCODE -ne 0) { throw "winget couldn't install $name ($id)" }
+    }
+  }
+  # Jellyfin listens on 8096; the TV, Kodi and Home Assistant reach it from the home network only.
+  if (-not (Get-NetFirewallRule -DisplayName 'Jellyfin 8096 (home network)' -ErrorAction SilentlyContinue)) {
+    if ($PSCmdlet.ShouldProcess('Windows Firewall', 'allow TCP 8096 from the local subnet')) {
+      New-NetFirewallRule -DisplayName 'Jellyfin 8096 (home network)' -Direction Inbound -Protocol TCP -LocalPort 8096 `
+        -RemoteAddress LocalSubnet -Action Allow -Profile Private, Domain | Out-Null
+      Say 'Jellyfin port 8096 opened to the home network'
     }
   }
 }
@@ -107,7 +117,8 @@ if (-not $SkipCopy) {
 # ── 3. what's left, by hand ──────────────────────────────────────────────
 Say 'Done here. Left to do (docs/media-move.md has the detail):'
 @(
-  "Jellyfin (http://localhost:8096): Dashboard > Libraries > Movies, add the folder under $Library, scan.",
+  "Jellyfin (http://localhost:8096): finish the first-run wizard (your own login), then Dashboard > Libraries > Movies, add the folder under $Library, scan.",
+  'Home Assistant: Settings > Devices & services > Jellyfin > Reconfigure to http://192.168.1.168:8096 with that login.',
   'Prowlarr (http://localhost:9696): System > Backup on the Orin''s Prowlarr, then Restore it here.',
   "Radarr (http://localhost:7878): root folder $Library, then Library Import; add Prowlarr and qBittorrent.",
   'Sonarr (http://localhost:8989): same, with the TV folder; add Prowlarr and qBittorrent.',

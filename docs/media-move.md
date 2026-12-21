@@ -39,8 +39,9 @@ ATHENA and KEEP stop listing them instead of showing them red.
 
 ## Step 5: the apps on the ATHENA PC
 
-- **Jellyfin** (`http://localhost:8096`): Dashboard › Libraries › Movies › add the folder that the copy
-  made under `D:\Media\Movies`, then scan.
+- **Jellyfin** (`http://localhost:8096`): on 21 Dec nothing answered on ATHENA's port 8096, so the setup
+  script now installs Jellyfin and opens 8096 to the home network. Finish its first-run wizard with your own
+  login, then Dashboard › Libraries › Movies › add the folder that the copy made under `D:\Media\Movies`, then scan.
 - **Prowlarr** (`http://localhost:9696`):
   - On the Orin's Prowlarr (`http://192.168.1.160:9696`), System › Backup › Backup Now, then download it.
   - Here, System › Backup › Restore that file. The indexers carry over, and Prowlarr keeps no film paths.
