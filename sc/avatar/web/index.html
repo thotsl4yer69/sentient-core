@@ -2,80 +2,104 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0e0b16">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#0a0c0f">
+<meta name="color-scheme" content="dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>ATHENA</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23170f24' stroke='%2370e2ff' stroke-width='2'/%3E%3Ctext x='16' y='22' font-size='16' text-anchor='middle' fill='%23ffb3e6' font-family='sans-serif'%3EA%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0c0f'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23ffb020' stroke-width='2.5'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="athena.css?v=__REV__">
 <script type="importmap">{"imports":{"three":"./vendor/three/three.module.min.js","three/addons/":"./vendor/three/addons/"}}</script>
 </head>
 <body>
-<main id="app">
-  <section id="stage" aria-label="ATHENA">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+</svg>
+
+<main id="stage" aria-label="ATHENA">
+  <div id="viewport">
+    <img id="poster" alt="" hidden>
     <canvas id="avatar" aria-label="Cortana, ATHENA's 3D avatar"></canvas>
-    <header id="top">
-      <div class="wordmark">ATHENA<span>Cortana · on the Orin</span></div>
-      <div class="chips">
-        <span class="chip" id="chip-model" title="The model Cortana is thinking with">…</span>
-        <span class="chip" id="chip-orin" title="Orin memory and temperature">…</span>
-        <span class="chip state" id="chip-state" role="status">Connecting</span>
-      </div>
-    </header>
     <div id="loading" role="status">Loading ATHENA…</div>
-    <div class="stage-controls">
-      <button id="view" title="Change framing">Full view</button>
-      <button id="sound" aria-pressed="true" title="Spoken replies">🔊 Voice on</button>
-      <button id="moves-btn" hidden title="Moves (or just ask: “jump”, “dance”, “turn around”…)">✨ Moves</button>
-      <button id="avatar-btn" title="Change avatar (one is loaded at a time)">👤 Avatar</button>
+  </div>
+
+  <header id="top">
+    <div class="brand">
+      <span class="wordmark">ATHENA</span>
+      <span class="state" id="chip-state" data-s="offline" role="status">Connecting</span>
     </div>
-    <div id="moves-menu" hidden></div>
-    <div id="avatar-panel" hidden>
-      <div class="side-head"><span class="eyebrow">AVATAR</span><span class="muted">one loaded at a time</span></div>
-      <div id="avatar-grid"></div>
-      <div id="orb-colors" hidden aria-label="Orb colour"></div>
-      <button type="button" id="avatar-add" hidden title="Add a .vrm file you downloaded (its licence must let anyone use it)">＋ Add avatar (.vrm)</button>
-      <input type="file" id="avatar-file" accept=".vrm" hidden>
-      <p id="avatar-status" role="status"></p>
+    <div class="meta">
+      <span id="chip-model" title="The model Cortana is thinking with">…</span>
+      <span id="chip-orin" title="Orin memory, temperature and GPU load"></span>
     </div>
+    <button type="button" id="settings-btn" class="icon" aria-label="Settings" aria-haspopup="dialog"><svg><use href="#i-gear"/></svg></button>
+  </header>
+
+  <section id="chat" aria-label="Chat with Cortana">
+    <div id="messages" role="log" aria-live="polite">
+      <p class="welcome">Talk to Cortana. Hold the mic to speak, or type below.</p>
+    </div>
+    <form id="composer" autocomplete="off">
+      <button type="button" id="mic" aria-label="Hold to talk, or tap to start and tap to stop"><svg><use href="#i-mic"/></svg></button>
+      <label class="sr-only" for="input">Message Cortana</label>
+      <textarea id="input" rows="1" maxlength="4000" placeholder="Message Cortana" enterkeyhint="send"></textarea>
+      <button type="submit" id="send" aria-label="Send"><svg><use href="#i-send"/></svg></button>
+      <button type="button" id="stop" aria-label="Stop" hidden><svg><use href="#i-stop"/></svg></button>
+    </form>
+  </section>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="sheet-head">
+    <h2 id="settings-title">Settings</h2>
+    <button type="button" id="settings-close" class="icon" aria-label="Close settings"><svg><use href="#i-close"/></svg></button>
+  </div>
+
+  <section class="group">
+    <h3>Voice and view</h3>
+    <div class="row">
+      <button type="button" id="sound" class="toggle" aria-pressed="true">Spoken replies</button>
+      <button type="button" id="view">Half view</button>
+      <button type="button" id="clear">New chat</button>
+    </div>
+    <p id="mic-note" class="hint" hidden>The microphone only works on the secure address. <a id="mic-link" href="https://192.168.1.160:8781/">Open it</a>.</p>
   </section>
 
-  <aside id="side">
-    <section id="chat" aria-label="Chat with Cortana">
-      <div class="side-head"><span class="eyebrow">LET’S TALK</span><button id="clear" class="link" title="Start a new conversation on this screen">New chat</button></div>
-      <div id="messages" role="log" aria-live="polite">
-        <p class="welcome">Ask Cortana anything: the house, the Orin, or just talk. Replies are spoken in her voice. Ask her to jump, dance, kneel, wave or turn around.</p>
-      </div>
-      <form id="composer" autocomplete="off">
-        <label class="sr-only" for="input">Message Cortana</label>
-        <textarea id="input" rows="1" maxlength="4000" placeholder="Ask Cortana…" enterkeyhint="send"></textarea>
-        <button type="button" id="mic" title="Hold to talk (needs the https address)">🎙</button>
-        <button type="submit" id="send">Send</button>
-        <button type="button" id="stop" hidden>Stop</button>
-      </form>
-    </section>
+  <section class="group">
+    <h3>Model</h3>
+    <div class="row">
+      <select id="models" aria-label="Model"></select>
+      <button type="button" id="use-model">Use</button>
+    </div>
+    <p class="hint">One model is loaded at a time. A switch takes up to a minute, and Cortana can't answer during it. <span id="model-summary"></span></p>
+    <p id="model-status" role="status"></p>
+  </section>
 
-    <details id="model-drawer">
-      <summary><span class="eyebrow">MODEL</span> <span id="model-summary">…</span></summary>
-      <p class="hint">One model is loaded at a time (the Orin has 8 GB). Switching takes about a minute; Cortana answers again when it is done. KEEP’s model picker shows the same choice.</p>
-      <div class="model-row">
-        <select id="models" aria-label="Model"></select>
-        <button id="use-model">Use this model</button>
-      </div>
-      <p id="model-status" role="status"></p>
-    </details>
+  <section class="group">
+    <h3>Avatar</h3>
+    <div id="avatar-grid"></div>
+    <div id="orb-colors" hidden aria-label="Orb colour"></div>
+    <button type="button" id="avatar-add" hidden>Add an avatar (.vrm)</button>
+    <input type="file" id="avatar-file" accept=".vrm" hidden>
+    <p id="avatar-status" role="status"></p>
+  </section>
 
-    <section id="apps" aria-label="Orin apps">
-      <div class="side-head"><span class="eyebrow">ORIN APPS</span><span id="apps-summary" class="muted"></span></div>
-      <div id="app-grid"></div>
-      <div id="svc-row"></div>
-      <nav id="links">
-        <a id="keep-link" href="http://192.168.1.143/keep-home/0" target="_blank" rel="noopener">KEEP · house dashboard ↗</a>
-        <a id="mic-link" href="https://192.168.1.160:8781/" target="_blank" rel="noopener">Voice (https) ↗</a>
-      </nav>
-    </section>
-  </aside>
-</main>
+  <section class="group" id="moves-group" hidden>
+    <h3>Moves</h3>
+    <p class="hint">Or just ask: "jump", "dance", "turn around".</p>
+    <div id="moves-menu"></div>
+  </section>
+
+  <section class="group">
+    <h3>Orin</h3>
+    <p id="apps-summary" class="hint"></p>
+    <a id="keep-link" class="button" href="http://192.168.1.143/keep-home/orin">Open KEEP</a>
+  </section>
+</dialog>
 <script type="module" src="athena.mjs?v=__REV__"></script>
 </body>
 </html>

@@ -1,0 +1,3 @@
+# A USB sound card (speakerphone, USB mic): start sc-voice when one is plugged in, so the voice loop
+# only runs when there is a microphone. The Orin's own HDA/APE cards are not USB and don't match.
+SUBSYSTEM=="sound", KERNEL=="card[0-9]*", SUBSYSTEMS=="usb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="sc-voice.service"

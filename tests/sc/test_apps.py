@@ -14,14 +14,18 @@ from sc.apps import (
     APPS,
     AVAIL,
     CORTANA_STATE,
+    RETIRED,
     STATE,
     App,
     Reporter,
     check,
     derive_cortana,
     discovery,
+    hidden,
     http_probe,
+    listed,
     read_loops,
+    removals,
 )
 
 WEB = App("web", "Web", "mdi:web", 1)
@@ -40,8 +44,9 @@ def test_ids_unique_and_entities_named():
     disc = discovery()
     assert len(disc) == len(APPS) + 2
     names = {p["default_entity_id"] for p in disc.values()}
-    assert "binary_sensor.orin_app_gods_eye" in names and "sensor.orin_apps_up" in names
+    assert "binary_sensor.orin_app_iptv" in names and "sensor.orin_apps_up" in names
     assert "sensor.cortana_status" in names
+    assert not set(RETIRED) & set(ids)
     for p in disc.values():
         assert p["availability"] == [{"topic": AVAIL}]
         assert p["state_topic"] in (STATE, CORTANA_STATE)
@@ -82,7 +87,7 @@ def test_publishes_on_change_only_then_resends():
     http, unit = probes(up)
     fake = lambda state, now=None: {"state": "ready", "updated": 1}
     rep = Reporter(lambda t, p, r: sent.append((t, p)), (WEB, SVC, IDLE), http, unit,
-                   cortana=fake)
+                   cortana=fake, gone=[])
     rep.announce()
     assert len(sent) == 5
     sent.clear()
@@ -124,6 +129,29 @@ def test_http_probe_real_server(server, path, up):
 def test_http_probe_nothing_listening():
     ok, detail = http_probe(App("t", "T", "mdi:x", 1))
     assert not ok and detail == "Not answering"
+
+
+def test_retired_and_moved_apps_are_removed_from_home_assistant(tmp_path):
+    hide = tmp_path / "apps.hide"
+    hide.write_text("# moved to the ATHENA PC\nsonarr\nradarr  # with Jellyfin\n\nnot_an_app\n")
+    assert hidden(hide) == {"sonarr", "radarr", "not_an_app"}
+    assert hidden(tmp_path / "missing") == frozenset()
+    gone = hidden(hide)
+    assert {a.id for a in listed(hide=gone)} == {a.id for a in APPS} - {"sonarr", "radarr"}
+    topics = removals(hide=gone)
+    assert "homeassistant/binary_sensor/sc_orin/app_sonarr/config" in topics
+    assert "homeassistant/binary_sensor/sc_orin/app_gods_eye/config" in topics  # retired
+    assert not any("not_an_app" in t for t in topics)  # only ids sc-apps ever announced
+    sent: list[tuple[str, str]] = []
+    rep = Reporter(lambda t, p, r: sent.append((t, p)), listed(hide=gone), *probes({}), gone=topics)
+    rep.announce()
+    cleared = [t for t, p in sent if p == ""]
+    assert cleared == topics and sent[: len(topics)] == [(t, "") for t in topics]  # cleared before announcing
+
+
+def test_waiting_for_hardware_is_expected_idle_not_down():
+    by_id = {a.id: a for a in APPS}
+    assert by_id["voice"].idle_note and by_id["sdr"].idle_note
 
 
 # ── Phase 8: one truthful Cortana state ──────────────────────────────────

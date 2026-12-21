@@ -18,6 +18,7 @@ from sc.avatar.server import (
     Config,
     chosen_avatar,
     clean_chat,
+    gpu_load,
     list_avatars,
     list_moves,
     load_token,
@@ -652,6 +653,51 @@ def test_without_a_state_folder_avatars_still_switch(web):
         conn.request("POST", "/api/avatars/upload?name=a.vrm", body=make_vrm())
         assert conn.getresponse().status == 503
         conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_gpu_load_reads_the_tegra_sysfs_value(tmp_path):
+    assert gpu_load(tmp_path) is None  # not a Jetson
+    f = tmp_path / "devices" / "platform" / "17000000.gpu" / "load"
+    f.parent.mkdir(parents=True)
+    f.write_text("436\n")
+    assert gpu_load(tmp_path) == 43.6
+
+
+def test_page_stays_and_where_names_the_one_address(web, tmp_path):
+    # 21 Dec 2026: a server redirect sent the ATHENA PC (no Tailscale) to an address it couldn't open.
+    # Now every page load answers where it is, and /where.json lets the page move only when it can.
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, canonical="https://nano.tail1.ts.net:8781/")
+    server = make_server(cfg, apps=AppStatus(check=lambda: {"_summary": {"text": ""}}))
+    _serve(server)
+    port = server.server_address[1]
+
+    def get(path, host=f"192.168.1.160:{port}"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", path, headers={"Host": host})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp, body
+
+    try:
+        assert get("/")[0].status == 200
+        assert get("/index.html")[0].status == 200
+        assert get("/?here")[0].status == 200
+        r, body = get("/where.json")
+        assert r.status == 200 and json.loads(body) == {"url": "https://nano.tail1.ts.net:8781/"}
+        assert get("/athena.mjs")[0].status == 200 and get("/healthz")[0].status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0)
+    server = make_server(cfg, apps=AppStatus(check=lambda: {"_summary": {"text": ""}}))
+    _serve(server)
+    port = server.server_address[1]
+    try:
+        assert json.loads(get("/where.json")[1]) == {"url": ""}
     finally:
         server.shutdown()
         server.server_close()

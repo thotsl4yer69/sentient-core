@@ -1,12 +1,23 @@
-// ATHENA screen: Cortana chat (sc-core), spoken replies with lip sync, model picker, Orin apps.
+// ATHENA screen: Cortana on the Orin. The avatar fills the screen, the chat sits over it, and everything
+// else (voice, model, avatar, moves, the link to KEEP) is in Settings. The Orin's apps live in KEEP.
 import { Avatar, Speaker } from './avatar.mjs';
 import { licence, lighten, postJson, readGlb, upload } from './avatars.mjs';
 import { isOrb, ORB_COLOR_KEY, ORB_COLORS, OrbStage } from './orb-stage.mjs';
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const HISTORY_KEY = 'athena.history.v1';
+const settings = $('settings');
+const HISTORY_KEY = 'athena.history.v2';
 const MAX_TURNS = 16;
+
+// This address used to serve the AIRI page, which left ~170 keys in this browser (some named like API
+// keys), and athena.history.v1 holds old test chats. Only ATHENA's own settings are kept.
+if (localStorage.getItem('athena.cleaned') !== '2') {
+  for (const k of Object.keys(localStorage)) {
+    if (!k.startsWith('athena.') || k === 'athena.history.v1') localStorage.removeItem(k);
+  }
+  localStorage.setItem('athena.cleaned', '2');
+}
 
 // ── avatar + voice ────────────────────────────────────────────────────────
 const views = ['portrait', 'bust', 'full'];
@@ -21,10 +32,17 @@ const [avatarList, moveList] = await Promise.all([
 const known = avatarList.avatars.map(a => a.url);
 let modelUrl = params.get('model') || (avatarList.can_add ? avatarList.default : localStorage.getItem('athena.avatar'));
 if (!modelUrl || (known.length && !known.includes(modelUrl))) modelUrl = avatarList.default;
-const onstatus = s => { $('loading').textContent = s; };
+// While the model downloads (a 7 MB avatar takes ~40 s over the Orin's WiFi), show its picture.
+const poster = $('poster');
+const thumb = avatarList.avatars.find(a => a.url === modelUrl && a.thumb);
+if (thumb) { poster.src = `api/avatar-thumb?url=${encodeURIComponent(modelUrl)}`; poster.hidden = false; }
+const onstatus = s => {
+  $('loading').textContent = s;
+  if (!s) poster.classList.add('gone');
+};
 // A .orb preset is the 2D fairy orb: no 3D model, so the WebGL canvas and the framing button go.
 const avatar = isOrb(modelUrl)
-  ? new OrbStage($('stage'), { model: modelUrl, color: localStorage.getItem(ORB_COLOR_KEY), onstatus })
+  ? new OrbStage($('viewport'), { model: modelUrl, color: localStorage.getItem(ORB_COLOR_KEY), onstatus })
   : new Avatar($('avatar'), { model: modelUrl, view, onstatus });
 if (avatar.kind === 'orb') { $('avatar').style.display = 'none'; $('view').hidden = true; }
 const speaker = new Speaker(avatar, {
@@ -40,7 +58,7 @@ $('view').onclick = () => {
 };
 paintView();
 function paintSound() {
-  $('sound').textContent = speaker.enabled ? '🔊 Voice on' : '🔈 Voice off';
+  $('sound').textContent = speaker.enabled ? 'Spoken replies: on' : 'Spoken replies: off';
   $('sound').setAttribute('aria-pressed', String(speaker.enabled));
 }
 $('sound').onclick = () => {
@@ -84,6 +102,7 @@ function save() { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice
 $('clear').onclick = () => {
   history = []; save();
   messages.querySelectorAll('.msg').forEach(e => e.remove());
+  settings.close();
 };
 
 // Reasoning models may stream <think>…</think>: never shown or spoken.
@@ -135,17 +154,15 @@ function screenNote(found) {
 async function doMove(name) {
   try { await avatar.play(name); } catch (e) { console.warn('move', name, e); }
 }
-// the Moves menu on the stage
+// the Moves list in Settings (a tap closes Settings so the move can be seen)
 if (MOVES.length && avatar.kind === 'vrm') {
-  const menu = $('moves-menu');
-  menu.replaceChildren(...MOVES.map(m => {
+  $('moves-menu').replaceChildren(...MOVES.map(m => {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = m.name.replace(/-/g, ' ');
-    b.onclick = () => { speaker.unlock(); doMove(m.name); };
+    b.onclick = () => { speaker.unlock(); settings.close(); doMove(m.name); };
     return b;
   }));
-  $('moves-btn').hidden = false;
-  $('moves-btn').onclick = () => { menu.hidden = !menu.hidden; $('avatar-panel').hidden = true; };
+  $('moves-group').hidden = false;
 }
 
 let abort = null;
@@ -240,13 +257,27 @@ $('input').addEventListener('input', grow);
 $('stop').onclick = () => { abort?.abort(); speaker.stop(); };
 
 // ── microphone (browsers allow it on https only) ──────────────────────────
-const httpsUrl = `https://${location.hostname}:8781/`;
+// Hold to talk; a quick tap starts it and a second tap stops it.
+let httpsUrl = `https://${location.hostname}:8781/`;
 $('mic-link').href = httpsUrl;
-if (location.protocol === 'https:') $('mic-link').hidden = true;
-let rec = null, chunks = [];
+$('mic-note').hidden = window.isSecureContext;
+// The one address (SC_AVATAR_URL, Tailscale's): go there only if this device can reach it, so a PC or
+// phone without Tailscale keeps the address it opened instead of landing on an error page.
+(async () => {
+  try {
+    const w = await (await fetch('where.json', { cache: 'no-store' })).json();
+    if (!w.url) return;
+    const want = new URL(w.url);
+    httpsUrl = w.url; $('mic-link').href = w.url;
+    if (new URLSearchParams(location.search).has('here') || (location.host === want.host && location.protocol === want.protocol)) return;
+    await fetch(new URL('healthz', want), { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(2500) });
+    location.replace(w.url);
+  } catch { /* not reachable from here: stay */ }
+})();
+let rec = null, chunks = [], pressedAt = 0;
 async function micStart() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    bubble('cortana', `The microphone only works on the https address: ${httpsUrl} (accept the Orin's certificate once).`);
+    bubble('cortana', `The microphone only works on the secure address: ${httpsUrl}`);
     return;
   }
   speaker.unlock(); speaker.stop();
@@ -258,6 +289,7 @@ async function micStart() {
     rec.onstop = async () => {
       stream.getTracks().forEach(t => t.stop());
       $('mic').classList.remove('rec');
+      if (!chunks.length) { setState('ready'); return; }
       setState('thinking');
       const form = new FormData();
       form.append('file', new Blob(chunks, { type: rec.mimeType || 'audio/webm' }), 'speech.webm');
@@ -274,11 +306,21 @@ async function micStart() {
   } catch (e) { bubble('cortana', `Microphone: ${e.message}`); }
 }
 function micStop() { if (rec && rec.state === 'recording') rec.stop(); }
-$('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStart());
+const recording = () => rec && rec.state === 'recording';
+$('mic').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (recording()) { micStop(); return; }
+  pressedAt = performance.now();
+  micStart();
+});
+const release = () => { if (recording() && performance.now() - pressedAt > 450) micStop(); };
+$('mic').addEventListener('pointerup', release);
+$('mic').addEventListener('pointercancel', release);
+$('mic').addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); recording() ? micStop() : micStart(); } });
 
 // ── avatar picker: one avatar loaded at a time ───────────────────────────
 {
-  const panel = $('avatar-panel'), grid = $('avatar-grid'), note = $('avatar-status');
+  const grid = $('avatar-grid'), note = $('avatar-status');
   let list = avatarList.avatars, canAdd = !!avatarList.can_add, switching = false;
   const say = t => { note.textContent = t; };
   function card(a) {
@@ -388,7 +430,7 @@ $('mic').onclick = () => (rec && rec.state === 'recording' ? micStop() : micStar
     $('avatar-add').disabled = false;
   };
   $('avatar-add').onclick = () => $('avatar-file').click();
-  $('avatar-btn').onclick = () => { panel.hidden = !panel.hidden; $('moves-menu').hidden = true; if (!panel.hidden) refresh(); };
+  settings.addEventListener('open-settings', refresh);
   paint();
 }
 
@@ -408,7 +450,7 @@ async function loadModels() {
   sel.value = sel.matches(':focus') && keep ? keep : (models.current || '');
   const cur = models.models.find(m => m.id === models.current);
   $('chip-model').textContent = cur ? cur.label.replace(/\s*\(.*\)$/, '') : 'no model';
-  $('model-summary').textContent = cur ? cur.label : '—';
+  $('model-summary').textContent = cur ? `Loaded now: ${cur.label}.` : '';
   $('model-status').textContent = models.status && models.status !== 'Ready' ? models.status : '';
   $('use-model').disabled = models.busy;
   clearTimeout(loadModels.t);
@@ -427,30 +469,13 @@ $('use-model').onclick = async () => {
   setTimeout(loadModels, 1500);
 };
 
-// ── Orin apps + status ────────────────────────────────────────────────────
+// ── Orin status (the apps themselves are on KEEP's Orin tab) ─────────────
 async function loadApps() {
   try {
-    const r = await fetch('api/apps', { cache: 'no-store' });
-    const j = await r.json();
-    const grid = $('app-grid');
-    grid.replaceChildren(...j.apps.filter(a => a.url).map(a => {
-      const el = document.createElement('a');
-      el.className = 'app'; el.href = a.url; el.target = '_blank'; el.rel = 'noopener';
-      el.title = `${a.name}: ${a.detail}`;
-      el.innerHTML = `<b><span class="dot ${a.up ? 'up' : 'down'}"></span></b><small></small>`;
-      el.querySelector('b').append(a.name); el.querySelector('small').textContent = a.up ? 'open ↗' : (a.note || 'down');
-      return el;
-    }));
-    $('svc-row').replaceChildren(...j.apps.filter(a => !a.url).map(a => {
-      const s = document.createElement('span');
-      s.title = a.note || a.detail;
-      s.innerHTML = `<span class="dot ${a.up ? 'up' : (a.note ? '' : 'down')}"></span>`;
-      s.append(a.name);
-      return s;
-    }));
-    $('apps-summary').textContent = j.summary || '';
-  } catch { $('apps-summary').textContent = 'status unavailable'; }
-  setTimeout(loadApps, 20000);
+    const j = await fetch('api/apps', { cache: 'no-store' }).then(r => r.json());
+    $('apps-summary').textContent = j.summary ? `Services: ${j.summary}. Details and controls are on KEEP's Orin tab.` : '';
+  } catch { $('apps-summary').textContent = 'Service status is not available right now.'; }
+  setTimeout(loadApps, 60000);
 }
 async function loadStatus() {
   try {
@@ -459,13 +484,22 @@ async function loadStatus() {
     online = !!j.core;
     if (j.keep_url) $('keep-link').href = j.keep_url;
     const parts = [];
-    if (j.mem_total_gb) parts.push(`RAM ${j.mem_used_gb.toFixed(1)}/${j.mem_total_gb.toFixed(1)} GB`);
+    if (j.mem_total_gb) parts.push(`RAM ${j.mem_used_gb.toFixed(1)} of ${j.mem_total_gb.toFixed(1)} GB`);
+    if (j.gpu_pct != null) parts.push(`GPU ${Math.round(j.gpu_pct)}%`);
     if (j.temp_c) parts.push(`${Math.round(j.temp_c)}°C`);
-    $('chip-orin').textContent = parts.join(' · ') || 'Orin';
+    $('chip-orin').textContent = parts.join(' · ');
   } catch { online = false; }
   if (!busy && !speaker.playing) setState(online ? 'ready' : 'offline');
   setTimeout(loadStatus, 15000);
 }
+
+// ── settings sheet ────────────────────────────────────────────────────────
+$('settings-btn').onclick = () => { settings.showModal(); settings.dispatchEvent(new Event('open-settings')); };
+$('settings-close').onclick = () => settings.close();
+settings.addEventListener('click', e => { // a tap on the dimmed screen outside the sheet closes it
+  const r = settings.getBoundingClientRect();
+  if (e.target === settings && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) settings.close();
+});
 loadStatus(); loadModels(); loadApps();
 
 window.__athena = { avatar, speaker, send, findMove, moves: MOVES, history: () => history };

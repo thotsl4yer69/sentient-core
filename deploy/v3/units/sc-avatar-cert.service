@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew ATHENA's Tailscale certificate (restarts sc-avatar only when it changed)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sc-avatar-cert
+SyslogIdentifier=sc-avatar-cert
