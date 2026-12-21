@@ -16,6 +16,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "v3" / "media-move.sh"
 CID = "ab" * 32
+JID = "cd" * 32  # the Orin's own Jellyfin container
 
 SS = r"""#!/bin/bash
 # ss -ltnpH "sport = :PORT"
@@ -25,6 +26,7 @@ case $port in
   7878) echo 'LISTEN 0 4096 *:7878 *:* users:(("Radarr",pid=102,fd=3))' ;;
   9091) echo 'LISTEN 0 4096 *:9091 *:* users:(("transmission-da",pid=104,fd=3))' ;;
   8097) echo 'LISTEN 0 4096 *:8097 *:* users:(("python3",pid=105,fd=3))' ;;
+  8096) echo 'LISTEN 0 4096 *:8096 *:* users:(("jellyfin",pid=106,fd=3))' ;;
 esac
 """
 SYSTEMCTL = r"""#!/bin/bash
@@ -72,7 +74,8 @@ class MediaMoveTest(unittest.TestCase):
         for pid, cg in ((101, "0::/system.slice/sonarr.service\n"),
                         (102, f"0::/system.slice/docker-{CID}.scope\n"),
                         (104, "0::/system.slice/transmission-daemon.service\n"),
-                        (105, "0::/system.slice/movies.service\n")):
+                        (105, "0::/system.slice/movies.service\n"),
+                        (106, f"0::/system.slice/docker-{JID}.scope\n")):
             (proc / str(pid)).mkdir(parents=True)
             (proc / str(pid) / "cgroup").write_text(cg)
             (proc / str(pid) / "cmdline").write_text("x")
@@ -123,6 +126,7 @@ class MediaMoveTest(unittest.TestCase):
         hide = (self.etc / "apps.hide").read_text().split()
         self.assertTrue({"sonarr", "radarr", "prowlarr", "transmission"} <= set(hide))
         self.assertNotIn("movies.service", (self.state / "calls").read_text())  # archive untouched
+        self.assertNotIn(JID, (self.state / "calls").read_text())  # the Orin's Jellyfin too
         self.assertTrue((self.root / "nvme" / "media" / "movies" / "Heat (1995).mkv").exists())
         self.assertIn("systemctl restart sc-apps.service", (self.state / "calls").read_text())
 
@@ -139,6 +143,16 @@ class MediaMoveTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("systemctl disable --now movies.service", (self.state / "calls").read_text())
         self.assertNotIn("movies", (self.etc / "apps.hide").read_text().split())
+        self.assertIn("docker stop " + JID, (self.state / "calls").read_text())
+        self.assertIn("Jellyfin (Orin copy): stopping container", r.stdout)
+        hide = (self.etc / "apps.hide").read_text().split()
+        self.assertNotIn("jellyfin", hide)
+        self.assertNotIn("archive", hide)  # names with spaces stay one entry
+
+    def test_inventory_lists_the_orins_jellyfin(self):
+        r = self._run("inventory")
+        self.assertRegex(r.stdout, r"Jellyfin \(Orin copy\)\s+:8096\s+docker container")
+        self.assertRegex(r.stdout, r"Movie archive\s+:8097")
 
 
 if __name__ == "__main__":

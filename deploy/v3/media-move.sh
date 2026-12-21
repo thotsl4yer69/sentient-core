@@ -6,7 +6,8 @@
 #   sudo bash deploy/v3/media-move.sh retire --dry-run   say what it would stop, change nothing
 #   sudo bash deploy/v3/media-move.sh retire             stop and disable Sonarr, Radarr, Prowlarr and
 #                                                        Transmission here, hide them from the Orin's status
-#   sudo bash deploy/v3/media-move.sh retire --archive   also the movie archive on :8097 (only once KEEP's
+#   sudo bash deploy/v3/media-move.sh retire --archive   also the movie archive on :8097 and the Orin's own copy
+#                                                        of Jellyfin on :8096 (only once KEEP's
 #                                                        "play a movie" uses Jellyfin)
 #   sudo bash deploy/v3/media-move.sh rollback [DIR]     start them again exactly as they were
 #
@@ -23,9 +24,10 @@ BACKUPS=${SC_MEDIA_BACKUPS:-$NVME/backups/media-move}
 PROC=${SC_PROC:-/proc}
 HIDE=$ETC/apps.hide
 
-# id:port:name. The archive (movies) is only touched with --archive.
+# id:port:name, with _ for a space in the name. The archive (movies) and the Orin's copy of Jellyfin are
+# only touched with --archive: ATHENA's Jellyfin replaces both once it plays the films.
 APPS="sonarr:8989:Sonarr radarr:7878:Radarr prowlarr:9696:Prowlarr transmission:9091:Transmission"
-ARCHIVE="movies:8097:Movie archive"
+ARCHIVE="movies:8097:Movie_archive jellyfin:8096:Jellyfin_(Orin_copy)"
 
 DRY=0; CMD=""; ARG=""; WITH_ARCHIVE=0
 for a in "$@"; do
@@ -77,8 +79,9 @@ describe() {  # describe KIND REF: one line about how it is started and where it
 inventory() {
   local spec id port name pid o
   say "media apps on this Orin:"
-  for spec in $APPS "$ARCHIVE"; do
+  for spec in $APPS $ARCHIVE; do
     IFS=: read -r id port name <<<"$spec"
+    name=${name//_/ }
     pid=$(pid_on "$port")
     if [[ -z $pid ]]; then printf '  %-15s :%-5s nothing listening\n' "$name" "$port"; continue; fi
     read -r -a o <<<"$(owner "$pid")"
@@ -107,6 +110,7 @@ retire() {
   if [[ -f $HIDE ]]; then run cp -a "$HIDE" "$B/apps.hide"; else run touch "$B/no-apps.hide"; fi
   for spec in $list; do
     IFS=: read -r id port name <<<"$spec"
+    name=${name//_/ }
     pid=$(pid_on "$port")
     if [[ -z $pid ]]; then say "$name (:$port): not running, nothing to stop"; hidden="$hidden $id"; continue; fi
     read -r -a o <<<"$(owner "$pid")"
@@ -128,7 +132,7 @@ retire() {
     [[ ${o[0]} == process ]] || hidden="$hidden $id"
   done
   for id in $hidden; do
-    [[ $id == movies ]] && continue  # the archive is not one of sc-apps' entries
+    [[ $id == movies || $id == jellyfin ]] && continue  # not sc-apps entries
     if ! grep -qx "$id" "$HIDE" 2>/dev/null; then
       if (( DRY )); then echo "  would add $id to $HIDE"; else echo "$id" >> "$HIDE"; fi
     fi
