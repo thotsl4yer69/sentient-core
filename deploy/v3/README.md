@@ -15,6 +15,17 @@ Four services on the one Jetson Orin Nano 8 GB, nothing in the cloud:
 as its first model (small and quick to fetch); run `cortana-upgrade.sh` or `sc-model use huihui-qwen3-4b`
 after it to get the default. Qwen3 8B does not fit (section 11).
 
+## What is live right now: `tools/orin_status.py`
+
+Read-only, one paste. Several sessions deploy to this Orin, so check before assuming:
+```sh
+cd /mnt/orin-ai/sentient-core && sudo python3 tools/orin_status.py --fetch
+```
+It names the commit the installed package really is (hashing /opt/sc/venv's files against recent
+commits, so hand edits show up), the newest run and RESULT of each deploy script, every sc-* unit,
+the model and memory cap, which of Cortana's task tables exist, Wi-Fi/Ethernet and whether Home
+Assistant answers. It prints no tokens or memories and changes nothing.
+
 ## Status on nano-desktop (192.168.1.160), 2026-12-13
 
 - **Cutover done 2026-12-12** with `tools/nanob_cutover.sh go`: install, text test, enable at
