@@ -17,16 +17,20 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "v3" / "media-move.sh"
 CID = "ab" * 32
 JID = "cd" * 32  # the Orin's own Jellyfin container
+PID_C = "ef" * 32  # Prowlarr, published through docker-proxy
 
 SS = r"""#!/bin/bash
-# ss -ltnpH "sport = :PORT"
+# ss -ltn[p]H "sport = :PORT"; without -p, or with $FAKE_STATE/nopid, no users:() part (as for non-root)
 port=${2##*:}
+out() { if [[ $1 == *p* && ! -f $FAKE_STATE/nopid ]]; then echo "$2"; else echo "${2%% users:*}"; fi; }
+flags=$1
 case $port in
-  8989) echo 'LISTEN 0 4096 *:8989 *:* users:(("Sonarr",pid=101,fd=3))' ;;
-  7878) echo 'LISTEN 0 4096 *:7878 *:* users:(("Radarr",pid=102,fd=3))' ;;
-  9091) echo 'LISTEN 0 4096 *:9091 *:* users:(("transmission-da",pid=104,fd=3))' ;;
-  8097) echo 'LISTEN 0 4096 *:8097 *:* users:(("python3",pid=105,fd=3))' ;;
-  8096) echo 'LISTEN 0 4096 *:8096 *:* users:(("jellyfin",pid=106,fd=3))' ;;
+  9696) out "$flags" 'LISTEN 0 4096 0.0.0.0:9696 0.0.0.0:* users:(("docker-proxy",pid=107,fd=4))' ;;
+  8989) out "$flags" 'LISTEN 0 4096 *:8989 *:* users:(("Sonarr",pid=101,fd=3))' ;;
+  7878) out "$flags" 'LISTEN 0 4096 *:7878 *:* users:(("Radarr",pid=102,fd=3))' ;;
+  9091) out "$flags" 'LISTEN 0 4096 *:9091 *:* users:(("transmission-da",pid=104,fd=3))' ;;
+  8097) out "$flags" 'LISTEN 0 4096 *:8097 *:* users:(("python3",pid=105,fd=3))' ;;
+  8096) out "$flags" 'LISTEN 0 4096 *:8096 *:* users:(("jellyfin",pid=106,fd=3))' ;;
 esac
 """
 SYSTEMCTL = r"""#!/bin/bash
@@ -45,12 +49,14 @@ exit 0
 DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$FAKE_STATE/calls"
 case $1 in
-  inspect) if [[ $3 == "{{.Name}}"* ]]; then
+  ps) echo "efefefefefef 0.0.0.0:9696->9696/tcp, :::9696->9696/tcp" ;;
+  inspect) if [[ $3 == "{{.Id}}" ]]; then [[ $4 == efefefefefef ]] && printf 'ef%.0s' {1..32} && echo
+           elif [[ $3 == "{{.Name}}"* ]]; then
              echo "/radarr image lscr.io/linuxserver/radarr, restart unless-stopped, mounts: /mnt/orin-ai/media->/data"
-           else cat "$FAKE_STATE/docker.restart"; fi ;;
-  update) echo "${2#--restart=}" > "$FAKE_STATE/docker.restart" ;;
-  stop) echo stopped > "$FAKE_STATE/docker.run" ;;
-  start) echo running > "$FAKE_STATE/docker.run" ;;
+           else cat "$FAKE_STATE/docker.$4.restart"; fi ;;
+  update) echo "${2#--restart=}" > "$FAKE_STATE/docker.$3.restart" ;;
+  stop) echo stopped > "$FAKE_STATE/docker.$2.run" ;;
+  start) echo running > "$FAKE_STATE/docker.$2.run" ;;
 esac
 """
 
@@ -64,7 +70,8 @@ class MediaMoveTest(unittest.TestCase):
         self.state.mkdir()
         (self.state / "sonarr.service.enabled").write_text("enabled\n")
         (self.state / "transmission-daemon.service.enabled").write_text("enabled\n")
-        (self.state / "docker.restart").write_text("unless-stopped\n")
+        (self.state / f"docker.{CID}.restart").write_text("unless-stopped\n")
+        (self.state / f"docker.{PID_C}.restart").write_text("always\n")
         bin_ = self.root / "bin"
         bin_.mkdir()
         for name, body in (("ss", SS), ("systemctl", SYSTEMCTL), ("docker", DOCKER)):
@@ -75,7 +82,8 @@ class MediaMoveTest(unittest.TestCase):
                         (102, f"0::/system.slice/docker-{CID}.scope\n"),
                         (104, "0::/system.slice/transmission-daemon.service\n"),
                         (105, "0::/system.slice/movies.service\n"),
-                        (106, f"0::/system.slice/docker-{JID}.scope\n")):
+                        (106, f"0::/system.slice/docker-{JID}.scope\n"),
+                        (107, "0::/system.slice/docker.service\n")):
             (proc / str(pid)).mkdir(parents=True)
             (proc / str(pid) / "cgroup").write_text(cg)
             (proc / str(pid) / "cmdline").write_text("x")
@@ -102,7 +110,7 @@ class MediaMoveTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("systemd unit sonarr.service (enabled)", r.stdout)
         self.assertIn("docker container radarr image lscr.io/linuxserver/radarr", r.stdout)
-        self.assertRegex(r.stdout, r"Prowlarr\s+:9696\s+nothing listening")
+        self.assertRegex(r.stdout, r"Prowlarr\s+:9696\s+docker container")
         self.assertIn("systemd unit movies.service", r.stdout)
         self.assertIn("1 films", r.stdout)
         self.assertFalse((self.state / "calls").exists() and "disable" in (self.state / "calls").read_text())
@@ -121,8 +129,8 @@ class MediaMoveTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self._st("sonarr.service.enabled"), "disabled")
         self.assertEqual(self._st("transmission-daemon.service.enabled"), "disabled")
-        self.assertEqual(self._st("docker.restart"), "no")
-        self.assertEqual(self._st("docker.run"), "stopped")
+        self.assertEqual(self._st(f"docker.{CID}.restart"), "no")
+        self.assertEqual(self._st(f"docker.{CID}.run"), "stopped")
         hide = (self.etc / "apps.hide").read_text().split()
         self.assertTrue({"sonarr", "radarr", "prowlarr", "transmission"} <= set(hide))
         self.assertNotIn("movies.service", (self.state / "calls").read_text())  # archive untouched
@@ -134,8 +142,8 @@ class MediaMoveTest(unittest.TestCase):
         self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
         self.assertEqual(self._st("sonarr.service.enabled"), "enabled")
         self.assertEqual(self._st("sonarr.service.run"), "running")
-        self.assertEqual(self._st("docker.restart"), "unless-stopped")
-        self.assertEqual(self._st("docker.run"), "running")
+        self.assertEqual(self._st(f"docker.{CID}.restart"), "unless-stopped")
+        self.assertEqual(self._st(f"docker.{CID}.run"), "running")
         self.assertEqual((self.etc / "apps.hide").read_text(), "# moved off the Orin\n")
 
     def test_archive_only_with_the_flag(self):
@@ -143,16 +151,34 @@ class MediaMoveTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("systemctl disable --now movies.service", (self.state / "calls").read_text())
         self.assertNotIn("movies", (self.etc / "apps.hide").read_text().split())
-        self.assertIn("docker stop " + JID, (self.state / "calls").read_text())
-        self.assertIn("Jellyfin (Orin copy): stopping container", r.stdout)
-        hide = (self.etc / "apps.hide").read_text().split()
-        self.assertNotIn("jellyfin", hide)
-        self.assertNotIn("archive", hide)  # names with spaces stay one entry
+        self.assertNotIn(JID, (self.state / "calls").read_text())  # Jellyfin and the films stay on the Orin
+        self.assertNotIn("archive", (self.etc / "apps.hide").read_text().split())  # names with spaces stay whole
 
-    def test_inventory_lists_the_orins_jellyfin(self):
+    def test_published_port_finds_the_container_not_docker(self):
+        # Prowlarr's port is held by docker-proxy (cgroup docker.service); docker ps maps it to the container.
+        r = self._run("retire")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = (self.state / "calls").read_text()
+        self.assertIn("docker stop " + PID_C, calls)
+        self.assertNotIn("docker.service", calls)
+        self.assertEqual(self._st(f"docker.{PID_C}.run"), "stopped")
+        u = self._run("rollback")
+        self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+        self.assertEqual(self._st(f"docker.{PID_C}.run"), "running")
+        self.assertEqual(self._st(f"docker.{PID_C}.restart"), "always")
+
+    def test_inventory_without_sudo_says_listening(self):
+        (self.state / "nopid").write_text("1")
         r = self._run("inventory")
-        self.assertRegex(r.stdout, r"Jellyfin \(Orin copy\)\s+:8096\s+docker container")
-        self.assertRegex(r.stdout, r"Movie archive\s+:8097")
+        self.assertRegex(r.stdout, r"Sonarr\s+:8989\s+listening \(run with sudo")
+        self.assertRegex(r.stdout, r"Prowlarr\s+:9696\s+docker container")
+
+    def test_archive_inside_a_bigger_service_is_left_running(self):
+        (self.root / "proc" / "105" / "cgroup").write_text("0::/system.slice/operator-console.service\n")
+        r = self._run("retire", "--archive")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("does more than films: left running", r.stdout + r.stderr)
+        self.assertNotIn("operator-console", (self.state / "calls").read_text())
 
 
 if __name__ == "__main__":

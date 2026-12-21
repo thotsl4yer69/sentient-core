@@ -17,25 +17,37 @@ Why move it:
 The Home Assistant Pi also runs a **second** copy of Radarr, Prowlarr and qBittorrent as add-ons, with
 a stopped Jellyfin add-on. That Pi already loses power about 48 times a day, so those add-ons go too.
 
-## Order
+## Decision on 21 Dec 2026: films and Jellyfin stay on the Orin
+
+Jack's call: "leave the films on the orin, i dont have space on the pc rn". The inventory that day found
+371 GB (121 files) in `/mnt/orin-ai/media/movies`, the Orin on Wi-Fi only, and no torrent client running on
+the Orin (Transmission not listening, the downloads folder empty). So Sonarr, Radarr and Prowlarr sit idle
+there while holding about 520 MB. Jellyfin (660 MB), the films and Home Assistant's Jellyfin link stay as
+they are.
 
 | # | Where | Step | Who |
 |---|-------|------|-----|
-| 1 | ATHENA PC | Set it never to sleep (Settings › System › Power › Screen and sleep › Never) | Jack |
-| 2 | Orin | Plug in Ethernet. Wi-Fi would take days for the archive (see the size in step 3) | Jack |
-| 3 | Orin | `bash deploy/v3/media-move.sh inventory` (read-only): how each app runs, the archive folder and its size | Jack runs, Claude reads |
-| 4 | ATHENA PC | `deploy\athena-pc\media-setup.ps1 -ArchivePath <folder from 3> -WhatIf`, then without `-WhatIf` (as Administrator) | Jack |
-| 5 | ATHENA PC | The four apps' web pages (below) | Jack, or Claude in his Chrome |
-| 6 | Home Assistant | Its Jellyfin integration still points at the Orin's own Jellyfin (`192.168.1.160:8096`). Settings › Devices & services › Jellyfin › Reconfigure to `http://192.168.1.168:8096` with the Jellyfin login, then point "KEEP: play a movie" and the Watch tab at Jellyfin | Jack signs in; Claude does the KEEP side |
-| 7 | Orin | `sudo bash deploy/v3/media-move.sh retire --dry-run`, then `retire` | Jack |
-| 8 | Orin | Once a film plays from ATHENA's Jellyfin on the TV: `retire --archive` (the :8097 archive and the Orin's own Jellyfin on :8096) | Jack |
-| 9 | Home Assistant | Stop and uninstall the Radarr, Prowlarr, qBittorrent and Jellyfin add-ons on the Pi | Jack, or Claude on his yes |
-| 10 | Orin | After a week with nothing missing, delete the old config folders and the archive copy | Jack |
+| 1 | Orin | `sudo bash deploy/v3/media-move.sh inventory` (read-only; sudo shows which container owns each port) | Jack runs, Claude reads |
+| 2 | Orin | Prowlarr (`http://192.168.1.160:9696`): System › Backup › Backup Now, download it to ATHENA. Same in Sonarr and Radarr | Jack |
+| 3 | Orin | `sudo bash deploy/v3/media-move.sh retire --dry-run`, then `retire`: stops Sonarr, Radarr, Prowlarr (and Transmission if it runs), keeps their config | Jack |
+| 4 | Orin | `sudo bash deploy/v3/orin-status` or `free -m`: about 520 MB more free | Jack |
+| 5 | ATHENA PC | Later, once it has disk space for downloads: `deploy\athena-pc\media-setup.ps1 -WhatIf`, then without `-WhatIf` (as Administrator), and restore the backups from step 2 | Jack |
 
-`retire` and `rollback` stop and start apps. They never delete files. Each run keeps a backup in
-`/mnt/orin-ai/backups/media-move/<time>`, and `sudo bash deploy/v3/media-move.sh rollback` starts
-everything again exactly as it was. Apps that `retire` stops are written to `/etc/sc/apps.hide`, so
-ATHENA and KEEP stop listing them instead of showing them red.
+`retire` never stops `docker.service`, Jellyfin, or a service that does more than films (the :8097 archive is
+served by `operator-console.service`, so `--archive` leaves it running). `sudo bash deploy/v3/media-move.sh
+rollback` starts everything again exactly as it was.
+
+The rest of this page is the full move, for when ATHENA has room for the films.
+
+## Full move (when ATHENA has room)
+
+| # | Where | Step | Who |
+|---|-------|------|-----|
+| 1 | Orin | Plug in Ethernet. Wi-Fi sends ~115 KB/s: 371 GB would take weeks | Jack |
+| 2 | ATHENA PC | `media-setup.ps1 -ArchivePath /mnt/orin-ai/media/movies -WhatIf`, then without `-WhatIf` | Jack |
+| 3 | ATHENA PC | Install Jellyfin, add the copied folder as the Movies library | Jack |
+| 4 | Home Assistant | Reconfigure the Jellyfin integration to ATHENA, point "KEEP: play a movie" at Jellyfin | Jack signs in; Claude does KEEP |
+| 5 | Orin | Stop the Orin's Jellyfin container and the archive by hand once a film plays from ATHENA | Jack |
 
 ## Step 5: the apps on the ATHENA PC
 

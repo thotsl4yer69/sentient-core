@@ -3,23 +3,23 @@
   The ATHENA PC's side of moving the media stack off the Orin (docs/media-move.md).
 
 .DESCRIPTION
-  1. Installs Jellyfin, Sonarr, Radarr, Prowlarr and qBittorrent with winget (each is skipped if already
-     there), and opens Jellyfin's port 8096 to the home network so the TV and Home Assistant reach it.
-  2. Copies the Orin's film archive into Jellyfin's movie folder over SSH (sftp, resumable: run it
+  1. Installs Sonarr, Radarr, Prowlarr and qBittorrent with winget (each is skipped if already there).
+  2. Only with -ArchivePath: copies the Orin's film archive here over SSH (sftp, resumable: run it
      again after a drop and it carries on), then checks file count and bytes against the Orin.
+     Since 21 Dec 2026 the films and Jellyfin stay on the Orin (this PC has no room), so leave it out.
   3. Prints the few steps left to do in each app's web page.
 
   Nothing on the Orin is changed. Run it in PowerShell as Administrator:
-    powershell -ExecutionPolicy Bypass -File deploy\athena-pc\media-setup.ps1 -ArchivePath /mnt/orin-ai/media/movies -WhatIf
-    powershell -ExecutionPolicy Bypass -File deploy\athena-pc\media-setup.ps1 -ArchivePath /mnt/orin-ai/media/movies
-  ArchivePath is the folder `bash deploy/v3/media-move.sh inventory` printed on the Orin.
+    powershell -ExecutionPolicy Bypass -File deploy\athena-pc\media-setup.ps1 -WhatIf
+    powershell -ExecutionPolicy Bypass -File deploy\athena-pc\media-setup.ps1
+  Add -ArchivePath /mnt/orin-ai/media/movies only if the films should move here too.
 
 .PARAMETER Library
   Where the films go on this PC (Jellyfin's movie library). Default D:\Media\Movies.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-  [Parameter(Mandatory)] [string] $ArchivePath,
+  [string] $ArchivePath = '',
   [string] $OrinHost = '192.168.1.160',
   [string] $OrinUser = 'nano',
   [string] $Library = 'D:\Media\Movies',
@@ -40,12 +40,12 @@ foreach ($tool in 'ssh', 'sftp') {
 }
 $remote = "$OrinUser@$OrinHost"
 $ArchivePath = $ArchivePath.TrimEnd('/')
+if (-not $ArchivePath) { $SkipCopy = $true }
 
 # ── 1. the apps ──────────────────────────────────────────────────────────
 # Package ids as winget lists them [VERIFY]: each is looked up first, and a missing one stops the
 # script before anything is installed.
 $apps = [ordered]@{
-  'Jellyfin'    = 'Jellyfin.Server'
   'Sonarr'      = 'TeamSonarr.Sonarr'
   'Radarr'      = 'TeamRadarr.Radarr'
   'Prowlarr'    = 'TeamProwlarr.Prowlarr'
@@ -65,14 +65,6 @@ if (-not $SkipInstall) {
     if ($PSCmdlet.ShouldProcess($name, "winget install $id")) {
       winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements
       if ($LASTEXITCODE -ne 0) { throw "winget couldn't install $name ($id)" }
-    }
-  }
-  # Jellyfin listens on 8096; the TV, Kodi and Home Assistant reach it from the home network only.
-  if (-not (Get-NetFirewallRule -DisplayName 'Jellyfin 8096 (home network)' -ErrorAction SilentlyContinue)) {
-    if ($PSCmdlet.ShouldProcess('Windows Firewall', 'allow TCP 8096 from the local subnet')) {
-      New-NetFirewallRule -DisplayName 'Jellyfin 8096 (home network)' -Direction Inbound -Protocol TCP -LocalPort 8096 `
-        -RemoteAddress LocalSubnet -Action Allow -Profile Private, Domain | Out-Null
-      Say 'Jellyfin port 8096 opened to the home network'
     }
   }
 }
@@ -117,8 +109,6 @@ if (-not $SkipCopy) {
 # ── 3. what's left, by hand ──────────────────────────────────────────────
 Say 'Done here. Left to do (docs/media-move.md has the detail):'
 @(
-  "Jellyfin (http://localhost:8096): finish the first-run wizard (your own login), then Dashboard > Libraries > Movies, add the folder under $Library, scan.",
-  'Home Assistant: Settings > Devices & services > Jellyfin > Reconfigure to http://192.168.1.168:8096 with that login.',
   'Prowlarr (http://localhost:9696): System > Backup on the Orin''s Prowlarr, then Restore it here.',
   "Radarr (http://localhost:7878): root folder $Library, then Library Import; add Prowlarr and qBittorrent.",
   'Sonarr (http://localhost:8989): same, with the TV folder; add Prowlarr and qBittorrent.',

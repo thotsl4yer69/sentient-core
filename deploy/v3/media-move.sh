@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # media-move.sh: the Orin's side of moving the media stack to the ATHENA PC (Jellyfin's machine).
 #
-#   bash deploy/v3/media-move.sh inventory               read-only: what serves each media port, where
+#   sudo bash deploy/v3/media-move.sh inventory          read-only (sudo lets it see who owns each port): what serves each media port, where
 #                                                        its config lives, the archive folder and its size
 #   sudo bash deploy/v3/media-move.sh retire --dry-run   say what it would stop, change nothing
 #   sudo bash deploy/v3/media-move.sh retire             stop and disable Sonarr, Radarr, Prowlarr and
 #                                                        Transmission here, hide them from the Orin's status
-#   sudo bash deploy/v3/media-move.sh retire --archive   also the movie archive on :8097 and the Orin's own copy
-#                                                        of Jellyfin on :8096 (only once KEEP's
+#   sudo bash deploy/v3/media-move.sh retire --archive   also a films-only archive server on :8097 (only once KEEP's
 #                                                        "play a movie" uses Jellyfin)
 #   sudo bash deploy/v3/media-move.sh rollback [DIR]     start them again exactly as they were
 #
@@ -24,10 +23,10 @@ BACKUPS=${SC_MEDIA_BACKUPS:-$NVME/backups/media-move}
 PROC=${SC_PROC:-/proc}
 HIDE=$ETC/apps.hide
 
-# id:port:name, with _ for a space in the name. The archive (movies) and the Orin's copy of Jellyfin are
-# only touched with --archive: ATHENA's Jellyfin replaces both once it plays the films.
+# id:port:name, with _ for a space in the name. The archive (movies) is only touched with --archive, and only
+# when a films-only unit serves it. Jellyfin and the films stay on the Orin (Jack, 21 Dec 2026).
 APPS="sonarr:8989:Sonarr radarr:7878:Radarr prowlarr:9696:Prowlarr transmission:9091:Transmission"
-ARCHIVE="movies:8097:Movie_archive jellyfin:8096:Jellyfin_(Orin_copy)"
+ARCHIVE="movies:8097:Movie_archive"
 
 DRY=0; CMD=""; ARG=""; WITH_ARCHIVE=0
 for a in "$@"; do
@@ -47,8 +46,29 @@ warn() { printf '\033[33m[media-move]\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m[media-move] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 run()  { if (( DRY )); then printf '  would run: %s\n' "$*"; else "$@"; fi; }
 
-pid_on() {  # the PID listening on TCP port $1, or nothing
+pid_on() {  # the PID listening on TCP port $1, or nothing (ss shows other users' PIDs only to root)
   ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2 || true
+}
+
+listening() {  # something listens on TCP port $1, whoever owns it
+  [[ -n $(ss -ltnH "sport = :$1" 2>/dev/null) ]]
+}
+
+container_on() {  # the full ID of the Docker container that publishes port $1, or nothing.
+  # A published port is held by docker-proxy, whose cgroup is docker.service: never the container's own.
+  command -v docker >/dev/null 2>&1 || return 0
+  local id
+  id=$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null | grep -E "[:]$1->|^[0-9a-f]+ $1/tcp" | head -n 1 | cut -d' ' -f1 || true)
+  [[ -n $id ]] && docker inspect --format '{{.Id}}' "$id" 2>/dev/null || true
+}
+
+find_app() {  # find_app PORT -> "docker ID" | "unit NAME" | "process PID" | "listening" | nothing
+  local port=$1 cid pid
+  cid=$(container_on "$port")
+  if [[ -n $cid ]]; then echo "docker $cid"; return; fi
+  pid=$(pid_on "$port")
+  if [[ -n $pid ]]; then owner "$pid"; return; fi
+  if listening "$port"; then echo "listening"; fi
 }
 
 owner() {  # owner PID -> "unit NAME" | "docker ID" | "process PID"
@@ -57,6 +77,7 @@ owner() {  # owner PID -> "unit NAME" | "docker ID" | "process PID"
   id=$(grep -oE 'docker[-/]([0-9a-f]{64})' <<<"$cg" | head -n 1 | grep -oE '[0-9a-f]{64}' || true)
   if [[ -n $id ]]; then echo "docker $id"; return; fi
   unit=$(grep -oE '[^/]+\.service' <<<"$cg" | tail -n 1 || true)
+  case $unit in docker.service|containerd.service) unit="" ;; esac  # never the app: stopping it stops every container
   if [[ -n $unit ]]; then echo "unit $unit"; return; fi
   echo "process $pid"
 }
@@ -82,13 +103,13 @@ inventory() {
   for spec in $APPS $ARCHIVE; do
     IFS=: read -r id port name <<<"$spec"
     name=${name//_/ }
-    pid=$(pid_on "$port")
-    if [[ -z $pid ]]; then printf '  %-15s :%-5s nothing listening\n' "$name" "$port"; continue; fi
-    read -r -a o <<<"$(owner "$pid")"
+    read -r -a o <<<"$(find_app "$port")"
+    if [[ -z ${o[0]:-} ]]; then printf '  %-15s :%-5s nothing listening\n' "$name" "$port"; continue; fi
+    if [[ ${o[0]} == listening ]]; then printf '  %-15s :%-5s listening (run with sudo to see which program)\n' "$name" "$port"; continue; fi
     printf '  %-15s :%-5s %s\n' "$name" "$port" "$(describe "${o[0]}" "${o[1]}")"
-    if [[ $id == movies ]]; then
+    if [[ $id == movies && ${o[0]} != docker ]]; then
       local cwd
-      cwd=$(readlink "$PROC/$pid/cwd" 2>/dev/null || true)
+      cwd=$(readlink "$PROC/$(pid_on "$port")/cwd" 2>/dev/null || true)
       [[ -n $cwd ]] && printf '  %-21s serves from %s\n' "" "$cwd"
     fi
   done
@@ -111,9 +132,12 @@ retire() {
   for spec in $list; do
     IFS=: read -r id port name <<<"$spec"
     name=${name//_/ }
-    pid=$(pid_on "$port")
-    if [[ -z $pid ]]; then say "$name (:$port): not running, nothing to stop"; hidden="$hidden $id"; continue; fi
-    read -r -a o <<<"$(owner "$pid")"
+    read -r -a o <<<"$(find_app "$port")"
+    if [[ -z ${o[0]:-} ]]; then say "$name (:$port): not running, nothing to stop"; hidden="$hidden $id"; continue; fi
+    if [[ $id == movies && ${o[0]} == unit && ! ${o[1]} =~ (movie|archive|film) ]]; then
+      warn "$name (:$port) is served by ${o[1]}, which does more than films: left running. Stop the archive in it yourself."
+      continue
+    fi
     case ${o[0]} in
       unit)
         state=$(systemctl is-enabled "${o[1]}" 2>/dev/null || true)
@@ -126,13 +150,15 @@ retire() {
         (( DRY )) || echo "docker ${o[1]} ${state:-no}" >> "$B/stopped"
         run docker update --restart=no "${o[1]}"
         run docker stop "${o[1]}" ;;
+      listening)
+        warn "$name (:$port) is listening but its owner can't be seen: left running" ;;
       *)
         warn "$name (:$port) is a bare process (${o[1]}), not a unit or container: stop it yourself; left running" ;;
     esac
-    [[ ${o[0]} == process ]] || hidden="$hidden $id"
+    [[ ${o[0]} == process || ${o[0]} == listening ]] || hidden="$hidden $id"
   done
   for id in $hidden; do
-    [[ $id == movies || $id == jellyfin ]] && continue  # not sc-apps entries
+    [[ $id == movies ]] && continue  # the archive is not one of sc-apps' entries
     if ! grep -qx "$id" "$HIDE" 2>/dev/null; then
       if (( DRY )); then echo "  would add $id to $HIDE"; else echo "$id" >> "$HIDE"; fi
     fi
