@@ -30,7 +30,7 @@ they are.
 | 1 | Orin | `sudo bash deploy/v3/media-move.sh inventory` (read-only; sudo shows which container owns each port) | Jack runs, Claude reads |
 | 2 | Orin | Prowlarr (`http://192.168.1.160:9696`): System › Backup › Backup Now, download it to ATHENA. Same in Sonarr and Radarr | Jack |
 | 3 | Orin | `sudo bash deploy/v3/media-move.sh retire --dry-run`, then `retire`: stops Sonarr, Radarr, Prowlarr (and Transmission if it runs), keeps their config | Jack |
-| 4 | Orin | `sudo bash deploy/v3/orin-status` or `free -m`: about 520 MB more free | Jack |
+| 4 | Orin | `free -m`: about 520 MB more available | Jack |
 | 5 | ATHENA PC | Later, once it has disk space for downloads: `deploy\athena-pc\media-setup.ps1 -WhatIf`, then without `-WhatIf` (as Administrator), and restore the backups from step 2 | Jack |
 
 `retire` never stops `docker.service`, Jellyfin, or a service that does more than films (the :8097 archive is
