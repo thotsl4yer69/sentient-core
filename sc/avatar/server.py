@@ -45,9 +45,9 @@ Environment (sc-avatar.service sets these):
                       microphone on HTTPS. Plain HTTP on SC_AVATAR_PORT keeps working.
     SC_AVATAR_CA      the CA certificate offered at /ca.crt (default /etc/sc/tls/ca.crt)
     SC_AVATAR_URL     the one address ATHENA should be opened at (e.g. https://nano-desktop.<tailnet>.ts.net:8781/,
-                      with a Tailscale certificate): a page load at any other address is sent there. The API
-                      and files still answer everywhere. Empty (the default): no redirect. ?here keeps a
-                      browser on the address it used (for a device without Tailscale).
+                      with a Tailscale certificate), served at /where.json. The page moves itself there only
+                      when this device can reach it, so a device without Tailscale stays where it is. Empty
+                      (the default): the page stays. ?here keeps a browser on the address it used.
     SC_AVATAR_STATE   where added avatars and the chosen avatar are kept (default $STATE_DIRECTORY, which
                       sc-avatar.service's StateDirectory= sets to /var/lib/sc-avatar); unwritable = the
                       screen can still switch avatars, but not add or remove them or remember the choice
@@ -79,7 +79,7 @@ from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("sc.avatar")
 
@@ -616,31 +616,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", "/")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
-            elif path in ("/", "/index.html") and self._elsewhere():
-                self.send_response(302)
-                self.send_header("Location", self.server.cfg.canonical)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+            elif path == "/where.json":
+                # The page moves itself to SC_AVATAR_URL only when this device can reach it. A server
+                # redirect stranded devices without Tailscale on an address they can't open (21 Dec 2026).
+                self._json(200, {"url": self.server.cfg.canonical})
             else:
                 self._static(unquote(path.lstrip("/")))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-
-    def _elsewhere(self) -> bool:
-        """Is this page load at another address than SC_AVATAR_URL (and not asked to stay)?"""
-        want = self.server.cfg.canonical
-        if not want or self.command not in ("GET", "HEAD"):
-            return False
-        if "here" in parse_qs(urlsplit(self.path).query, keep_blank_values=True):
-            return False
-        u = urlsplit(want)
-        scheme = "https" if self.server.https else "http"
-        port = u.port or (443 if u.scheme == "https" else 80)
-        host = (self.headers.get("Host") or "").lower()
-        hname, _, hport = host.rpartition(":") if host.count(":") == 1 else (host, "", "")
-        here_port = int(hport) if hport.isdigit() else (443 if scheme == "https" else 80)
-        return not (u.scheme == scheme and (u.hostname or "") == hname and port == here_port)
 
     def _ca(self) -> None:
         ca = self.server.cfg.ca_cert

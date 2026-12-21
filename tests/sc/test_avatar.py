@@ -666,7 +666,9 @@ def test_gpu_load_reads_the_tegra_sysfs_value(tmp_path):
     assert gpu_load(tmp_path) == 43.6
 
 
-def test_page_loads_move_to_the_one_address_but_the_api_does_not(web, tmp_path):
+def test_page_stays_and_where_names_the_one_address(web, tmp_path):
+    # 21 Dec 2026: a server redirect sent the ATHENA PC (no Tailscale) to an address it couldn't open.
+    # Now every page load answers where it is, and /where.json lets the page move only when it can.
     cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, canonical="https://nano.tail1.ts.net:8781/")
     server = make_server(cfg, apps=AppStatus(check=lambda: {"_summary": {"text": ""}}))
     _serve(server)
@@ -676,27 +678,26 @@ def test_page_loads_move_to_the_one_address_but_the_api_does_not(web, tmp_path):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         conn.request("GET", path, headers={"Host": host})
         resp = conn.getresponse()
-        resp.read()
+        body = resp.read()
         conn.close()
-        return resp
+        return resp, body
 
     try:
-        r = get("/")
-        assert r.status == 302 and r.getheader("Location") == "https://nano.tail1.ts.net:8781/"
-        assert get("/index.html").status == 302
-        assert get("/?here").status == 200  # a device without Tailscale can stay
-        assert get("/athena.mjs").status == 200 and get("/healthz").status == 200
+        assert get("/")[0].status == 200
+        assert get("/index.html")[0].status == 200
+        assert get("/?here")[0].status == 200
+        r, body = get("/where.json")
+        assert r.status == 200 and json.loads(body) == {"url": "https://nano.tail1.ts.net:8781/"}
+        assert get("/athena.mjs")[0].status == 200 and get("/healthz")[0].status == 200
     finally:
         server.shutdown()
         server.server_close()
-    # opened at the address itself (plain HTTP here, so an http address): no redirect loop
-    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0, canonical="http://nano.tail1.ts.net:8780/")
+    cfg = Config(web=web, token=TOKEN, host="127.0.0.1", port=0)
     server = make_server(cfg, apps=AppStatus(check=lambda: {"_summary": {"text": ""}}))
     _serve(server)
     port = server.server_address[1]
     try:
-        assert get("/", host="nano.tail1.ts.net:8780").status == 200
-        assert get("/", host="NANO.tail1.ts.net:8780").status == 200
+        assert json.loads(get("/where.json")[1]) == {"url": ""}
     finally:
         server.shutdown()
         server.server_close()

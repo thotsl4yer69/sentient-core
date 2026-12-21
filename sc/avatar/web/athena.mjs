@@ -258,9 +258,22 @@ $('stop').onclick = () => { abort?.abort(); speaker.stop(); };
 
 // ── microphone (browsers allow it on https only) ──────────────────────────
 // Hold to talk; a quick tap starts it and a second tap stops it.
-const httpsUrl = `https://${location.hostname}:8781/`;
+let httpsUrl = `https://${location.hostname}:8781/`;
 $('mic-link').href = httpsUrl;
 $('mic-note').hidden = window.isSecureContext;
+// The one address (SC_AVATAR_URL, Tailscale's): go there only if this device can reach it, so a PC or
+// phone without Tailscale keeps the address it opened instead of landing on an error page.
+(async () => {
+  try {
+    const w = await (await fetch('where.json', { cache: 'no-store' })).json();
+    if (!w.url) return;
+    const want = new URL(w.url);
+    httpsUrl = w.url; $('mic-link').href = w.url;
+    if (new URLSearchParams(location.search).has('here') || (location.host === want.host && location.protocol === want.protocol)) return;
+    await fetch(new URL('healthz', want), { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(2500) });
+    location.replace(w.url);
+  } catch { /* not reachable from here: stay */ }
+})();
 let rec = null, chunks = [], pressedAt = 0;
 async function micStart() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
