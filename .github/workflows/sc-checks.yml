@@ -29,14 +29,14 @@ jobs:
         run: python -m sc.embed --fetch
       - name: Lint
         run: |
-          python -m ruff check sc tests/sc tools/sc_acceptance.py tools/model_smoke.py tests/unit/test_orin_models.py
+          python -m ruff check sc tests/sc tools/sc_acceptance.py tools/model_smoke.py tests/unit/test_orin_models.py tests/unit/test_orin_ram.py
           shellcheck -S warning deploy/v3/install.sh deploy/v3/make-cert.sh deploy/v3/sc-backup.sh deploy/v3/verify-units.sh \
-            deploy/v3/cortana-everything.sh deploy/v3/library-no-blackbox.sh deploy/v3/orin-models.sh tools/nanob_cutover.sh tools/cutover_preflight.sh
+            deploy/v3/cortana-everything.sh deploy/v3/library-no-blackbox.sh deploy/v3/orin-models.sh deploy/v3/orin-ram.sh tools/nanob_cutover.sh tools/cutover_preflight.sh
           bash -n deploy/v3/install.sh
       - name: Tests (sc)
         run: python -m pytest -q -rs tests/sc --ignore=tests/sc/test_voice_loop.py
       - name: Tests (deploy survives a dropped SSH session and a kill mid-eval)
-        run: python -m pytest -q -rs tests/unit/test_cortana_everything.py tests/unit/test_library_no_blackbox.py tests/unit/test_orin_models.py
+        run: python -m pytest -q -rs tests/unit/test_cortana_everything.py tests/unit/test_library_no_blackbox.py tests/unit/test_orin_models.py tests/unit/test_orin_ram.py
       - name: Tests (backup tool, run as a normal user and as root)
         run: |
           python -m pytest -q -rs tests/unit/test_orin_backup.py

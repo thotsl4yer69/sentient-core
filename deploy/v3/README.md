@@ -1223,3 +1223,22 @@ the Orin (and in HA's `allowlist_external_dirs`); "what's at the front
 door?" swaps, answers, speaks, and chat is back within ~2 min; a
 non-allowlisted camera is refused; dashboard shows "Cortana is
 looking…" during the borrow; decision bench run before any flag flip.
+
+### Turn the Orin's desktop off for RAM (`orin-ram.sh`, 2026-12-21)
+
+The Orin's own desktop (GNOME and X) holds RAM that sc-llm and Cortana could use: NVIDIA puts the upper
+bound at about 865 MB. ATHENA is served over the network at `:8780`, so it keeps working with the desktop off;
+only a monitor plugged into the Orin itself goes to a text login. Audio, Bluetooth and printing are left alone.
+
+```bash
+cd /mnt/orin-ai/sentient-core
+sudo bash deploy/v3/orin-ram.sh report              # read-only: free RAM, the desktop's share, services
+sudo bash deploy/v3/orin-ram.sh --dry-run headless  # what it would change
+sudo bash deploy/v3/orin-ram.sh headless            # boot to text mode, stop the display manager, check
+sudo bash deploy/v3/orin-ram.sh desktop             # put the desktop back from the newest backup
+```
+
+`headless` saves the boot target and the running display managers to `/mnt/orin-ai/backups/orin-ram/<time>`,
+then checks that every `sc-*` service that ran before still runs and that ATHENA answers. If either check fails
+it puts the desktop back by itself and prints `RESULT: ROLLED BACK`; otherwise `RESULT: PASS` with free RAM
+before and after.
