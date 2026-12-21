@@ -13,7 +13,8 @@ in one paste, and changes nothing:
   2. Deploys: the newest run of each deploy script (from its backup folder), and the last RESULT line
      of its log when there is one.
   3. Services: every sc-* unit, active and enabled, with anything off that should be on called out.
-  4. Model and memory: the loaded model, sc-llm's memory cap, free RAM.
+  4. Model and memory: the loaded model, sc-llm's memory cap, free RAM, and RAM per service: each sc-* unit
+     (systemd's own count), each Docker container, and the biggest other programs (desktop, media apps).
   5. Cortana's database: which task tables exist (Phases 2-9 add them), opened read-only.
   6. Network: Wi-Fi bitrate and whether Ethernet has a cable, and whether Home Assistant answers.
 
@@ -226,6 +227,50 @@ def model_section() -> list[str]:
     return lines
 
 
+def _mb(n: float) -> str:
+    return f"{n / 1048576:,.0f} MB"
+
+
+PROC = Path(os.environ.get("SC_PROC", "/proc"))
+
+
+def ram_section(proc: Path = PROC, top: int = 12) -> list[str]:
+    """RAM per service, largest first: systemd units, Docker containers, then other programs by name."""
+    rows: list[tuple[int, str]] = []
+    units = sorted({p.stem for p in UNITDIR.glob("sc-*.service")} | set(CORE_UNITS))
+    for u in units:
+        v = systemctl("show", "-p", "MemoryCurrent", "--value", f"{u}.service")
+        if v.isdigit() and int(v) > 0:
+            rows.append((int(v), f"{u} (unit)"))
+    stats = run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"], timeout=40)
+    units_mult = {"b": 1, "kib": 1024, "mib": 1048576, "gib": 1073741824, "kb": 1000, "mb": 1000**2, "gb": 1000**3}
+    for line in stats.splitlines():
+        name, _, use = line.partition("\t")
+        m = re.match(r"\s*([\d.]+)\s*([KMG]i?B|B)", use, re.IGNORECASE)
+        if m:
+            rows.append((int(float(m.group(1)) * units_mult[m.group(2).lower()]), f"{name} (container)"))
+    # Everything else: resident memory per program name, skipping what the units and containers already hold.
+    seen_cg = ("/system.slice/sc-", "/docker/", "docker-", "/system.slice/docker")
+    by_name: dict[str, int] = {}
+    for d in proc.glob("[0-9]*"):
+        try:
+            cg = (d / "cgroup").read_text()
+            if any(x in cg for x in seen_cg):
+                continue
+            status = (d / "status").read_text()
+        except OSError:
+            continue
+        name = re.search(r"^Name:\s*(.+)$", status, re.MULTILINE)
+        rss = re.search(r"^VmRSS:\s*(\d+) kB", status, re.MULTILINE)
+        if name and rss:
+            by_name[name.group(1)] = by_name.get(name.group(1), 0) + int(rss.group(1)) * 1024
+    rows += [(v, f"{k} (program)") for k, v in by_name.items()]
+    rows.sort(reverse=True)
+    if not rows:
+        return ["no per-service numbers (run with sudo on the Orin)"]
+    return [f"{_mb(n):>9}  {label}" for n, label in rows[:top]]
+
+
 def db_section() -> list[str]:
     if not DB.exists():
         return [f"{DB}: not found"]
@@ -271,7 +316,8 @@ def main(argv: list[str] | None = None) -> int:
     code, facts = code_section(a.fetch)
     sections = [("Code", code), ("Deploys", deploys_section())]
     svc, problems = services_section()
-    sections += [("Services", svc), ("Model and memory", model_section()), ("Cortana's database", db_section()),
+    sections += [("Services", svc), ("Model and memory", model_section()), ("RAM per service, largest first", ram_section()),
+                 ("Cortana's database", db_section()),
                  ("Network", network_section())]
     for title, lines in sections:
         print(f"\n-- {title}")

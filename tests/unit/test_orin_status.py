@@ -21,7 +21,10 @@ unit=${@: -1}
 case $1 in
   is-active) [[ $unit == sc-stt.service || $unit == sc-voice.service ]] && { echo inactive; exit 3; }; echo active ;;
   is-enabled) echo enabled ;;
-  show) echo "SC_LLM_MEMORY=3300m SC_OTHER=1" ;;
+  show) case $3 in
+          MemoryCurrent) [[ $unit == sc-core.service ]] && echo 524288000 || echo "[not set]" ;;
+          *) echo "SC_LLM_MEMORY=3300m SC_OTHER=1" ;;
+        esac ;;
 esac
 """
 
@@ -79,13 +82,24 @@ class OrinStatusTest(unittest.TestCase):
         bin_.mkdir()
         (bin_ / "systemctl").write_text(SYSTEMCTL)
         (bin_ / "systemctl").chmod(0o755)
+        (bin_ / "docker").write_text('#!/bin/bash\nprintf "sc-llm\\t2.8GiB / 3.223GiB\\nradarr\\t312.5MiB / 7.4GiB\\n"\n')
+        (bin_ / "docker").chmod(0o755)
+        proc = self.root / "proc"
+        for pid, name, kb, cg in (("101", "gnome-shell", 400000, "0::/user.slice/user-1000.slice"),
+                                  ("102", "Xorg", 120000, "0::/user.slice"),
+                                  ("103", "python3", 900000, "0::/system.slice/sc-core.service"),
+                                  ("104", "Sonarr", 250000, "0::/system.slice/sonarr.service")):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "status").write_text(f"Name:\t{name}\nVmRSS:\t   {kb} kB\n")
+            (proc / pid / "cgroup").write_text(cg + "\n")
+        self.proc = proc
         self.bin = bin_
 
     def report(self) -> str:
         env = dict(os.environ, SC_REPO=str(self.repo), SC_PKG_DIR=str(self.pkg), SC_BACKUPS=str(self.backups),
                    SC_DB=str(self.db), SC_UNIT_DIR=str(self.units), SC_ETC=str(self.root / "etc"),
                    SC_HA_URL="http://127.0.0.1:1/", SC_HEALTH_URL="http://127.0.0.1:1/healthz",
-                   SC_WIFI_IF="nope0", PATH=f"{self.bin}:{os.environ['PATH']}")
+                   SC_WIFI_IF="nope0", SC_PROC=str(self.proc), PATH=f"{self.bin}:{os.environ['PATH']}")
         r = subprocess.run([sys.executable, str(TOOL)], check=False, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
@@ -116,6 +130,18 @@ class OrinStatusTest(unittest.TestCase):
         self.assertIn("not created yet: pending_actions", out)
         self.assertIn("Home Assistant http://127.0.0.1:1/: no answer", out)
         self.assertIn("Cortana health: no answer", out)
+
+    def test_ram_per_service(self):
+        out = self.report()
+        sec = out.split("-- RAM per service, largest first", 1)[1].split("-- ", 1)[0]
+        lines = [ln.strip() for ln in sec.strip().splitlines()]
+        self.assertTrue(lines[0].endswith("sc-llm (container)"), lines)
+        self.assertIn("2,867 MB  sc-llm (container)", lines[0])
+        self.assertTrue(any(ln.endswith("sc-core (unit)") and "500 MB" in ln for ln in lines), lines)
+        self.assertTrue(any(ln.endswith("gnome-shell (program)") for ln in lines), lines)
+        self.assertTrue(any(ln.endswith("Sonarr (program)") for ln in lines), lines)
+        self.assertFalse(any("python3" in ln for ln in lines), lines)  # counted under its unit already
+        self.assertTrue(any(ln.endswith("radarr (container)") for ln in lines), lines)
 
     def test_read_only(self):
         before = self.db.read_bytes()
