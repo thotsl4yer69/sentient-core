@@ -17,6 +17,13 @@ Presence and occupancy ride the same catalog (Phase 6). The contract KEEP publis
                   "amy": "not_home"},
      "occupancy": {"lounge": {"state": "on", "since": <epoch>}, "bedroom": "off"}}
 
+``rooms`` is optional too: the house's rooms as KEEP names them, each with its
+floor and the other words people use for it, so "the family room" finds Green
+Room's speaker and Cortana knows which rooms are upstairs:
+
+    "rooms": [{"name": "Green Room", "floor": "First Floor",
+               "aliases": ["Family room"]}, ...]
+
 ``presence`` values may be a bare state string or an object; ``person.*`` catalog
 items count too. Only "home" is home: "not_home" and zone names are away, and
 "unknown"/"unavailable" are honestly unknown — never quietly read as nobody
@@ -40,7 +47,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sc.bus import Bus
 
@@ -198,6 +205,31 @@ def _occupancy_entry(room: str, raw) -> RoomOccupancy:
 
 
 @dataclass
+class Room:
+    name: str
+    floor: str = ""
+    aliases: list[str] = field(default_factory=list)
+
+    @property
+    def words(self) -> list[str]:
+        """Every normalised word for this room: its name first, then aliases."""
+        out = [norm(self.name)] + [norm(a) for a in self.aliases]
+        return [w for i, w in enumerate(out) if w and w not in out[:i]]
+
+
+def _room_entry(raw) -> Room | None:
+    if isinstance(raw, str):
+        raw = {"name": raw}
+    if not isinstance(raw, dict) or not str(raw.get("name") or "").strip():
+        return None
+    aliases = raw.get("aliases") or []
+    if not isinstance(aliases, list):
+        aliases = []
+    return Room(name=str(raw["name"]).strip(), floor=str(raw.get("floor") or "").strip(),
+                aliases=[str(a).strip() for a in aliases if str(a).strip()])
+
+
+@dataclass
 class Catalog:
     items: list[Item]
     modes: list[str]
@@ -211,6 +243,23 @@ class Catalog:
     presence_detail: dict[str, PersonPresence] = field(default_factory=dict)
     # Room occupancy, only when sensors exist and KEEP publishes them.
     occupancy: dict[str, RoomOccupancy] = field(default_factory=dict)
+    # The house's rooms (floor plan), only when KEEP publishes them.
+    rooms: list[Room] = field(default_factory=list)
+
+    def room(self, name: str) -> Room | None:
+        """The room a name or alias stands for, or None."""
+        key = norm(name)
+        for r in self.rooms:
+            if key and key in r.words:
+                return r
+        return None
+
+    def floors(self) -> list[tuple[str, list[str]]]:
+        """Rooms grouped by floor, in the order KEEP published them."""
+        out: dict[str, list[str]] = {}
+        for r in self.rooms:
+            out.setdefault(r.floor or "Other", []).append(r.name)
+        return list(out.items())
 
     @property
     def anyone_home(self) -> bool | None:
@@ -239,8 +288,20 @@ class Catalog:
                         device_class=str(raw.get("device_class") or "").lower(),
                         since=_epoch(raw.get("since") or raw.get("last_changed")),
                         last_seen=_epoch(raw.get("last_seen") or raw.get("last_seen_home")))
-            item.aliases = _aliases(item)
             items.append(item)
+        rooms = [r for r in (_room_entry(x) for x in data.get("rooms") or []
+                             if isinstance(data.get("rooms"), list)) if r]
+        by_word = {w: r for r in rooms for w in r.words}
+        for item in items:
+            room = by_word.get(norm(item.area)) if item.area else None
+            item.aliases = _aliases(item)
+            if room:  # "family room speaker" for the Green Room's speaker
+                for other in room.words:
+                    if other == norm(item.area):
+                        continue
+                    for a in _aliases(replace(item, area=other))[1:]:
+                        if a not in item.aliases:
+                            item.aliases.append(a)
         detail: dict[str, PersonPresence] = {}
         raw_presence = data.get("presence")
         if isinstance(raw_presence, dict):
@@ -277,7 +338,7 @@ class Catalog:
                    mode=str(data.get("mode") or ""),
                    ts=float(data.get("ts") or time.time()),
                    presence={name: p.state for name, p in detail.items()},
-                   presence_detail=detail, occupancy=occupancy)
+                   presence_detail=detail, occupancy=occupancy, rooms=rooms)
 
     def of(self, *domains: str) -> list[Item]:
         return [i for i in self.items if i.domain in domains]
@@ -718,6 +779,9 @@ class HomeControl:
                  "doesn't confirm."]
         if cat.mode:
             lines.append(f"House Mode: {cat.mode}.")
+        if cat.rooms:
+            lines.append("Rooms: " + "; ".join(f"{floor}: {', '.join(names)}"
+                                               for floor, names in cat.floors()) + ".")
         # Presence itself lives in the prompt's "Right now" (presence_line),
         # so it isn't repeated here; occupancy and catalog freshness are
         # house state and belong with the house. Freshness is only spelled

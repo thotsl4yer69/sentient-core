@@ -188,3 +188,62 @@ async def test_turn_runs_the_command_and_tells_the_model(tmp_path, encoder, toke
     # The log keeps the person's words, not the note.
     assert next(m.content for m in store.history(store.open_session(["jack"], idle_s=1800), 4)) == "movie mode"
     store.close()
+
+
+# The floor plan Jack sent on 21 Dec 2026, as KEEP publishes it.
+ROOMS = [
+    {"name": "Lounge", "floor": "Ground Floor", "aliases": ["Living room"]},
+    {"name": "Kitchen", "floor": "Ground Floor", "aliases": []},
+    {"name": "Main Bedroom", "floor": "First Floor", "aliases": ["Bedroom", "Master bedroom"]},
+    {"name": "Green Room", "floor": "First Floor", "aliases": ["Family room"]},
+    {"name": "Workshop", "floor": "First Floor", "aliases": ["Work room", "Extra bedroom"]},
+]
+
+
+def with_rooms() -> Catalog:
+    data = json.loads(json.dumps(KEEP))
+    data["ts"] = time.time()
+    data["rooms"] = ROOMS
+    data["items"].append({"id": "media_player.green_echo", "name": "Echo Dot", "area": "Green Room",
+                          "state": "idle"})
+    data["items"].append({"id": "light.workshop", "name": "Bench", "area": "Workshop", "state": "off"})
+    return Catalog.parse(json.dumps(data))
+
+
+def test_rooms_are_parsed_by_floor():
+    c = with_rooms()
+    assert c.floors() == [("Ground Floor", ["Lounge", "Kitchen"]),
+                          ("First Floor", ["Main Bedroom", "Green Room", "Workshop"])]
+    assert c.room("family room").name == "Green Room"
+    assert c.room("living room").name == "Lounge"
+    assert c.room("attic") is None
+
+
+def test_room_aliases_find_devices():
+    c = with_rooms()
+    assert parse("pause the family room speaker", c).entity == "media_player.green_echo"
+    assert parse("turn on the work room light", c).entity == "light.workshop"
+    assert parse("pause the green room speaker", c).entity == "media_player.green_echo"
+
+
+def test_no_rooms_published_changes_nothing():
+    c = cat()
+    assert c.rooms == [] and c.floors() == []
+    bad = Catalog.parse(json.dumps({**KEEP, "rooms": "nope"}))
+    assert bad.rooms == []
+    odd = Catalog.parse(json.dumps({**KEEP, "rooms": [{"name": ""}, 7, "Foyer",
+                                                      {"name": "Dining", "aliases": "x"}]}))
+    assert [(r.name, r.aliases) for r in odd.rooms] == [("Foyer", []), ("Dining", [])]
+
+
+def test_rooms_line_in_the_prompt():
+    class Bus:
+        def subscribe(self, *a):
+            pass
+
+    home = HomeControl(Bus())
+    home._on_catalog("sc/home/catalog", json.dumps({**KEEP, "ts": time.time(), "rooms": ROOMS}).encode())
+    assert "Rooms: Ground Floor: Lounge, Kitchen; First Floor: Main Bedroom, Green Room, Workshop." \
+        in home.describe()
+    home._on_catalog("sc/home/catalog", json.dumps({**KEEP, "ts": time.time()}).encode())
+    assert "Rooms:" not in home.describe()
